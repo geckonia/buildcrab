@@ -3171,6 +3171,65 @@ impl std::fmt::Display for StepsError {
 
 impl std::error::Error for StepsError {}
 
+/// Resolve a directory below `root` in the root
+/// context execution sees: symlink components resolve
+/// inside the root, so an in-root absolute link such
+/// as `/var/run -> /run` enumerates the build root's
+/// `/run`, never the host's. Unresolvable shapes
+/// (missing component, unreadable link, hop limit)
+/// return `None`: the plain join would follow an
+/// earlier absolute link onto the host.
+pub fn resolve_dir_in_root(
+    root: &std::path::Path,
+    relative: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let mut queue: VecDeque<std::ffi::OsString> = relative
+        .components()
+        .map(|component| component.as_os_str().to_owned())
+        .collect();
+    let mut current = root.to_path_buf();
+    let mut hops = 0usize;
+    while let Some(component) = queue.pop_front() {
+        if component == "." {
+            continue;
+        }
+        if component == ".." {
+            if current != root {
+                current.pop();
+            }
+            continue;
+        }
+        let next = current.join(&component);
+        let Ok(metadata) = std::fs::symlink_metadata(&next) else {
+            return None;
+        };
+        if metadata.file_type().is_symlink() {
+            hops += 1;
+            if hops > 40 {
+                return None;
+            }
+            let Ok(target) = std::fs::read_link(&next) else {
+                return None;
+            };
+            if target.is_absolute() {
+                current = root.to_path_buf();
+            }
+            let mut rest: VecDeque<std::ffi::OsString> = target
+                .components()
+                .filter(|component| !matches!(component, Component::RootDir))
+                .map(|component| component.as_os_str().to_owned())
+                .collect();
+            rest.extend(queue);
+            queue = rest;
+            continue;
+        }
+        current = next;
+    }
+    Some(current)
+}
+
 /// Expand a step's declared argv globs against its
 /// workdir below `root` (the prepared root as the
 /// executor sees it on the host). Literal entries
@@ -3182,17 +3241,21 @@ pub fn expand_step_argv_globs(step: &Step, root: &std::path::Path) -> Step {
     if !step.expand_argv_globs {
         return step.clone();
     }
-    let dir = root.join(step.effective_workdir().relative());
-    let names: Vec<String> = std::fs::read_dir(&dir)
+    let dir = resolve_dir_in_root(
+        root,
+        std::path::Path::new(step.effective_workdir().relative()),
+    );
+    let mut names: Vec<String> = dir
+        .as_deref()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {
-            let mut names: Vec<String> = entries
+            entries
                 .filter_map(|entry| entry.ok())
                 .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect();
-            names.sort();
-            names
+                .collect()
         })
         .unwrap_or_default();
+    names.sort();
     let mut args = Vec::new();
     for arg in step.command.args() {
         let matched: Vec<&String> = match arg.as_literal() {
@@ -4885,6 +4948,36 @@ mod tests {
                 "{epoch} {epoch_mtime}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_workdir_resolves_absolute_symlink_in_root() {
+        let root = capture_root("glob-in-root");
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        std::fs::create_dir_all(root.join("var")).unwrap();
+        std::fs::write(root.join("run/in-root.rpm"), b"x").unwrap();
+        std::os::unix::fs::symlink("/run", root.join("var/run")).unwrap();
+        let dir = resolve_dir_in_root(&root, std::path::Path::new("var/run"));
+        assert_eq!(dir.as_deref(), Some(root.join("run").as_path()));
+        let names: Vec<String> = std::fs::read_dir(dir.as_ref().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["in-root.rpm"]);
+        // Missing leaf below an absolute link resolves
+        // to nothing, never the host subdir.
+        assert_eq!(
+            resolve_dir_in_root(&root, std::path::Path::new("var/run/systemd")),
+            None
+        );
+        // Loop never resolves.
+        std::os::unix::fs::symlink("/loop", root.join("loop")).unwrap();
+        assert_eq!(
+            resolve_dir_in_root(&root, std::path::Path::new("loop")),
+            None
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

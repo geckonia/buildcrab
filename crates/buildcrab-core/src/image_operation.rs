@@ -1371,8 +1371,8 @@ fn introspect(
             .create_new(true)
             .open(&container)
             .map_err(|error| io_error("cannot create", &container, &error))?;
-        std::io::copy(&mut source, &mut out)
-            .map_err(|error| io_error("cannot read", archive, &error))?;
+        copy_expanded_bounded(&mut source, &mut out, TOOL_FILE_CAP)
+            .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
     } else {
         return Err(format!("unsupported archive name {}", archive.display()));
     }
@@ -1447,13 +1447,24 @@ fn introspect(
     } else {
         host_query(ctx)?
     };
+    parse_package_records(&text, query)
+}
+
+/// Split rpm query lines into records. Only the last
+/// field may carry free text (summary, license), so
+/// split at most `fields - 1` times: a `|` inside the
+/// summary round-trips instead of aborting the step.
+fn parse_package_records(
+    text: &str,
+    query: PackageQuery,
+) -> Result<Vec<serde_json::Value>, String> {
     let fields = query.fields();
     let mut records = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
             continue;
         }
-        let values: Vec<&str> = line.split('|').collect();
+        let values: Vec<&str> = line.splitn(fields.len(), '|').collect();
         if values.len() != fields.len() {
             return Err(format!("rpm query line is not a package record: {line}"));
         }
@@ -2655,6 +2666,17 @@ mod tests {
         .unwrap();
         assert_eq!(copied, 1200);
         assert_eq!(out.len(), 1200);
+    }
+
+    #[test]
+    fn package_record_summary_may_contain_pipes() {
+        let records = parse_package_records(
+            "demo|(none)|1.0|1|x86_64|A | B | C\n",
+            PackageQuery::Summaries,
+        )
+        .unwrap();
+        assert_eq!(records[0]["summary"], "A | B | C");
+        assert!(parse_package_records("demo|1.0\n", PackageQuery::Summaries).is_err());
     }
 
     #[test]

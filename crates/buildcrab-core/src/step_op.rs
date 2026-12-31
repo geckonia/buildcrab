@@ -283,6 +283,50 @@ fn copy_plain(source: &Path, destination: &Path, mode: u32) -> Result<(), String
     write_plain(destination, &bytes, mode)
 }
 
+/// `cp -p` shape: mode and mtime travel with the copy,
+/// so a staged source keeps the timestamp stock
+/// preserves instead of the copy time.
+fn copy_preserving_mtime(source: &Path, destination: &Path) -> Result<(), String> {
+    let modified = std::fs::metadata(source)
+        .and_then(|metadata| metadata.modified())
+        .map_err(|error| format!("cannot stat {}: {error}", source.display()))?;
+    copy_plain(source, destination, file_mode(source))?;
+    // Stamp without opening for write: a read-only
+    // source mode (0444) must still copy, as `cp -p`.
+    #[cfg(unix)]
+    {
+        let epoch = modified
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let times = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec {
+                tv_sec: epoch.as_secs() as i64,
+                tv_nsec: i64::from(epoch.subsec_nanos()),
+            },
+            last_modification: rustix::fs::Timespec {
+                tv_sec: epoch.as_secs() as i64,
+                tv_nsec: i64::from(epoch.subsec_nanos()),
+            },
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            destination,
+            &times,
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(|error| format!("cannot stamp {}: {error}", destination.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(destination)
+            .and_then(|file| file.set_modified(modified))
+            .map_err(|error| format!("cannot stamp {}: {error}", destination.display()))?;
+    }
+    Ok(())
+}
+
 fn file_mode(path: &Path) -> u32 {
     #[cfg(unix)]
     {
@@ -698,7 +742,7 @@ fn write_ar(members: &[ArMember], epoch: u64) -> Vec<u8> {
         let header = format!(
             "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
             name,
-            epoch.min(member.mtime.max(1)),
+            epoch.min(member.mtime),
             0,
             0,
             member.mode,
@@ -3556,7 +3600,7 @@ fn deb_linked_sources(
                 "detail": "destination already exists; left as found",
             }));
         } else {
-            copy_plain(&from, &to, file_mode(&from))?;
+            copy_preserving_mtime(&from, &to)?;
             linked.push(name.clone());
         }
     }
@@ -4039,6 +4083,40 @@ mod tests {
     }
 
     #[test]
+    fn deb_linked_sources_preserve_mtime() {
+        let root = temp_root("linked-sources");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        let dsc = root.join("src/hello_1.0-1.dsc");
+        std::fs::write(&dsc, "Format: 3.0 (quilt)\n").unwrap();
+        let fixed = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dsc)
+            .unwrap()
+            .set_modified(fixed)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dsc, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        deb_linked_sources(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &PosixPath::new("/out").unwrap(),
+            &["hello_1.0-1.dsc".to_owned()],
+        )
+        .unwrap();
+        let copied = std::fs::metadata(root.join("out/hello_1.0-1.dsc"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(copied, fixed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn baselibs_repackages_control() {
         let root = temp_root("baselibs");
         std::fs::create_dir_all(root.join("src/debian")).unwrap();
@@ -4461,6 +4539,18 @@ mod tests {
         assert_eq!(&bytes[8 + 58..8 + 60], b"`\n");
         let parsed = parse_ar(&bytes).unwrap();
         assert_eq!(parsed.len(), 2);
+        // Zero mtime round-trips: no epoch clamp lifts
+        // it to 1, with or without a declared epoch.
+        let zero = vec![ArMember {
+            name: "debian-binary".to_owned(),
+            mode: 0o100644,
+            mtime: 0,
+            data: b"2.0\n".to_vec(),
+        }];
+        for clamp in [u64::MAX, 100] {
+            let parsed = parse_ar(&write_ar(&zero, clamp)).unwrap();
+            assert_eq!(parsed[0].mtime, 0, "clamp {clamp}");
+        }
         assert_eq!(parsed[0].name, "1234567890123456");
         assert_eq!(parsed[0].data, b"data");
         assert_eq!(parsed[1].name, "short");

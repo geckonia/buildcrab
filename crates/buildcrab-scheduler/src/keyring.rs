@@ -743,7 +743,18 @@ impl TempGpgHome {
             std::process::id(),
             to_hex(&random)
         ));
-        std::fs::create_dir(&path).ok()?;
+        // Mode `0700` requested at creation on Unix, so the
+        // home never stands traversable under the umask; the
+        // pin after creation still runs, because the creation
+        // mode is umask-filtered.
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&path);
+        created.ok()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -2021,6 +2032,54 @@ fn signing_fingerprints_of(keys: &[ListedOpenPgpKey]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a signer's offered material is the current
+/// entry's material. Modern encodings are canonical, so byte
+/// equality is identity. Legacy OpenPGP certificates are
+/// not: the same signing key exports different bytes after a
+/// UID is added, so legacy identity is the signing-key
+/// fingerprint set, the same identity duplicate-material
+/// judgement uses. Exact bytes still bind without a
+/// certificate inspection; differing bytes bind only when
+/// the inspected certificate carries exactly the entry's
+/// signing fingerprints under the entry's algorithm.
+fn current_material_matches(
+    entry: &PublicKeyEntry,
+    entry_fingerprints: &[String],
+    signer_material: Option<&str>,
+) -> bool {
+    let Some(signer_material) = signer_material else {
+        return false;
+    };
+    if signer_material == entry.public_key {
+        return true;
+    }
+    let Some(algorithm) =
+        KeyAlgorithm::from_name(&entry.algorithm).filter(|algorithm| algorithm.is_legacy_openpgp())
+    else {
+        return false;
+    };
+    if entry_fingerprints.is_empty() {
+        return false;
+    }
+    let Some(bytes) = decode_hex_bounded(signer_material, MAX_OPENPGP_CERT_BYTES) else {
+        return false;
+    };
+    let Some((cert_algorithm, keys)) = inspect_openpgp_certificate(&bytes) else {
+        return false;
+    };
+    if cert_algorithm != algorithm {
+        return false;
+    }
+    let signer_fingerprints: std::collections::BTreeSet<String> =
+        signing_fingerprints_of(&keys).into_iter().collect();
+    let entry_fingerprints: std::collections::BTreeSet<&str> =
+        entry_fingerprints.iter().map(String::as_str).collect();
+    signer_fingerprints.len() == entry_fingerprints.len()
+        && signer_fingerprints
+            .iter()
+            .all(|fingerprint| entry_fingerprints.contains(fingerprint.as_str()))
+}
+
 /// Every public key a consumer trusts, plus which of them is the
 /// current signing key. Entries are held sorted by key id; the
 /// current key, when set, is always one of the entries and never
@@ -2216,7 +2275,9 @@ impl PublicKeyring {
     /// Sign a publish set with the current key at `signed_at`.
     /// The offered signer — any [`Signer`], file custody or an
     /// external service — must be the current key in identity,
-    /// algorithm, material, and validity window: a rotated-out
+    /// algorithm, material, and validity window (legacy
+    /// OpenPGP material binds by signing-key fingerprint set,
+    /// since certificate bytes are non-canonical): a rotated-out
     /// signer, a signer of a different algorithm, one that does
     /// not expose its public material for the binding check, or a
     /// different key wearing the current id is refused before
@@ -2240,11 +2301,13 @@ impl PublicKeyring {
         }
         // The current designation only ever names a held entry;
         // a missing one is still a refusal, never a panic.
-        let entry = self
-            .current_entry()
-            .ok_or_else(|| KeyringError::UnknownKey {
+        let entry_index = self
+            .entries
+            .binary_search_by(|entry| entry.key_id.as_str().cmp(current_key_id))
+            .map_err(|_| KeyringError::UnknownKey {
                 key_id: current_key_id.to_owned(),
             })?;
+        let entry = &self.entries[entry_index];
         if signer.algorithm() != entry.algorithm {
             return Err(KeyringError::CurrentKeyAlgorithmMismatch {
                 key_id: current_key_id.to_owned(),
@@ -2252,7 +2315,11 @@ impl PublicKeyring {
                 signer_algorithm: signer.algorithm().to_owned(),
             });
         }
-        if signer.public_key_hex().as_deref() != Some(entry.public_key.as_str()) {
+        if !current_material_matches(
+            entry,
+            &self.signing_fingerprints[entry_index],
+            signer.public_key_hex().as_deref(),
+        ) {
             return Err(KeyringError::CurrentKeyMaterialMismatch {
                 key_id: current_key_id.to_owned(),
             });
@@ -2759,6 +2826,17 @@ mod tests {
             },
             revoked_at: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_gpg_home_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = TempGpgHome::new().expect("temp gpg home");
+        assert_eq!(
+            std::fs::metadata(&home.path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

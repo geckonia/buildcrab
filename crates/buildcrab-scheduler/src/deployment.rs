@@ -2266,11 +2266,33 @@ fn write_atomically_with_sync(
     ))
 }
 
+/// Create `path` and any missing parents, requesting mode
+/// `0700` at creation on Unix when the directory is private,
+/// so no created level stands traversable under the process
+/// umask before the post-creation pin (the pin still runs:
+/// creation mode is umask-filtered and a setgid parent would
+/// otherwise be inherited). Non-private creation is the
+/// plain `create_dir_all` it always was.
+fn create_missing_dir(path: &Path, private: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::DirBuilderExt;
+        return fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    fs::create_dir_all(path)
+}
+
 /// Ensure `path` is a directory, creating it (and parents) when
 /// missing, and fsyncing the parent of every directory created
 /// so the creation itself is durable. A created private
-/// directory is mode `0700` on Unix, set on its opened handle;
-/// an existing directory's permissions are never changed. A
+/// directory is mode `0700` on Unix from creation, pinned on
+/// its opened handle; an existing directory's permissions are
+/// never changed. A
 /// symbolic link is accepted only where `allow_symlink` says
 /// the operator may link the directory into place, and the
 /// judgement is made on an opened directory handle, never on
@@ -2337,7 +2359,7 @@ fn ensure_dir_with_sync(
             _ => break,
         }
     }
-    fs::create_dir_all(path).map_err(|error| DeploymentError::io(path, error))?;
+    create_missing_dir(path, private).map_err(|error| DeploymentError::io(path, error))?;
     // Judge what now stands there on a handle: a link swapped
     // in during creation is refused where links are refused.
     let dir = open_dir(path, !allow_symlink).map_err(|error| {
@@ -3114,6 +3136,36 @@ mod tests {
         );
         assert!(nested.is_dir());
         assert_eq!(synced.len(), 2, "both created parents are synced");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_private_directories_are_owner_only_existing_ones_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "buildcrab-deployment-unit-{}-private-dir",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("state").join("inner");
+        ensure_dir(&nested, true, false).unwrap();
+        for dir in [&root, &root.join("state"), &nested] {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                dir.display()
+            );
+        }
+        // An existing private directory keeps the mode the
+        // operator set; only created levels are pinned.
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o750)).unwrap();
+        ensure_dir(&nested, true, false).unwrap();
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

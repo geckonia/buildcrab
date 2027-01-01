@@ -1720,6 +1720,17 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
             ),
             Err(KeyringError::DuplicateKeyMaterial { .. })
         ));
+        // The same signing key under the current id binds by
+        // signing fingerprint even though its exported
+        // certificate bytes changed with the added UID: the
+        // pre-UID entry is still this signer's material.
+        let rebound =
+            OpenPgpGpgSigner::load(&home, &fingerprint, "legacy-key", NEW_WINDOW).unwrap();
+        assert_ne!(rebound.public_key_hex(), signer.public_key_hex());
+        let record = keyring
+            .sign_publish_set_with_current(&rebound, &ptf, 1_600)
+            .unwrap();
+        keyring.verify_publish_set(&ptf, &record).unwrap();
     }
 
     // Certify-only primary plus signing subkey: loading by the

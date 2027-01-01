@@ -155,6 +155,67 @@ fn single_line(field: &'static str, value: &str) -> Result<(), SchedulerError> {
     Ok(())
 }
 
+/// Whether a rendered line itself spells a susetags
+/// structural marker: a `+`, `-`, or `=` tag of three letters
+/// and a colon (`+Aut:`, `-Req:`, `=Pkg: ...`). A value line
+/// in that shape closes its section early and forges the
+/// fields after it, so section-rendered values refuse it
+/// whatever tag it names, known or not.
+fn is_susetags_marker(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 5
+        && matches!(bytes[0], b'+' | b'-' | b'=')
+        && bytes[1..4].iter().all(u8::is_ascii_alphabetic)
+        && bytes[4] == b':'
+}
+
+/// Whether a rendered line itself spells an archrepo section
+/// header: a whole-line `%NAME%` (`%DESC%`, `%SHA256SUM%`,
+/// `%FILES%`). A value line in that shape starts a forged
+/// section inside the one being rendered.
+fn is_arch_marker(value: &str) -> bool {
+    let Some(name) = value
+        .strip_prefix('%')
+        .and_then(|rest| rest.strip_suffix('%'))
+    else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Refuse a section-rendered value line that spells the
+/// format's structural marker. The shared judgement every
+/// raw line between section markers goes through, so free
+/// text and list entries can never describe a different set
+/// of fields than the one judged.
+fn refuse_section_marker(
+    field: &'static str,
+    value: &str,
+    is_marker: fn(&str) -> bool,
+) -> Result<(), SchedulerError> {
+    if is_marker(value) {
+        return Err(invalid(
+            field,
+            "must not spell a section marker of the format",
+        ));
+    }
+    Ok(())
+}
+
+/// Single-line free text rendered between section markers:
+/// [`single_line`] plus the marker refusal.
+fn section_single_line(
+    field: &'static str,
+    value: &str,
+    is_marker: fn(&str) -> bool,
+) -> Result<(), SchedulerError> {
+    single_line(field, value)?;
+    refuse_section_marker(field, value, is_marker)
+}
+
 /// Multi-line free text: non-empty first and last lines, no
 /// control characters other than newline and tab, no carriage
 /// returns, and no trailing whitespace on any line.
@@ -397,6 +458,9 @@ pub struct SusetagsDependency {
 
 impl SusetagsDependency {
     fn validate(&self, section: &'static str) -> Result<(), SchedulerError> {
+        // The rendered entry is a raw line inside its
+        // `+Xxx:` section; it must not spell a marker line.
+        refuse_section_marker("dependency name", &self.render(), is_susetags_marker)?;
         if self.name.is_empty() {
             return Err(SchedulerError::EmptyField {
                 field: "dependency name",
@@ -570,6 +634,20 @@ impl SusetagsDiskUsage {
                 "must not contain whitespace or control characters",
             ));
         }
+        // The rendered row is a raw line inside `+Dir:`; it
+        // must not spell a marker line.
+        refuse_section_marker(
+            "disk usage directory",
+            &format!(
+                "{} {} {} {} {}",
+                self.directory,
+                self.size_kib,
+                self.subtree_size_kib,
+                self.file_count,
+                self.subtree_file_count
+            ),
+            is_susetags_marker,
+        )?;
         Ok(())
     }
 }
@@ -695,10 +773,10 @@ impl SusetagsPackage {
             }
         }
         for author in &self.authors {
-            single_line("authors", author)?;
+            section_single_line("authors", author, is_susetags_marker)?;
         }
         for keyword in &self.keywords {
-            single_line("keywords", keyword)?;
+            section_single_line("keywords", keyword, is_susetags_marker)?;
         }
         if self.disk_usage.is_empty() {
             return Err(SchedulerError::EmptyField {
@@ -1913,6 +1991,9 @@ pub struct ArchDependency {
 
 impl ArchDependency {
     fn validate(&self, section: &'static str) -> Result<(), SchedulerError> {
+        // The rendered entry is a raw line inside its
+        // `%SECTION%`; it must not spell a section header.
+        refuse_section_marker("dependency name", &self.render(), is_arch_marker)?;
         validate_name("dependency name", &self.name)?;
         if self.name.contains(['<', '>', '=', ':']) {
             return Err(invalid(
@@ -2102,7 +2183,7 @@ impl ArchPackage {
         }
         validate_arch_version("version", &self.version)?;
         if let Some(description) = &self.description {
-            single_line("description", description)?;
+            section_single_line("description", description, is_arch_marker)?;
         }
         for group in &self.groups {
             token("groups", group, "-._+")?;
@@ -2112,12 +2193,13 @@ impl ArchPackage {
         }
         if let Some(url) = &self.url {
             validate_name("url", url)?;
+            refuse_section_marker("url", url, is_arch_marker)?;
         }
         for license in &self.licenses {
-            single_line("licenses", license)?;
+            section_single_line("licenses", license, is_arch_marker)?;
         }
         token("arch", &self.arch, "_")?;
-        single_line("packager", &self.packager)?;
+        section_single_line("packager", &self.packager, is_arch_marker)?;
         for (section, entries) in self.dependency_sections() {
             for entry in entries {
                 entry.validate(section)?;
@@ -2139,6 +2221,9 @@ impl ArchPackage {
                     "must be relative paths without dot components",
                 ));
             }
+            // Each entry is a raw line under `%FILES%`; it
+            // must not spell a section header.
+            refuse_section_marker("files", file, is_arch_marker)?;
         }
         Ok(())
     }

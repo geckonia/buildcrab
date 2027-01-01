@@ -275,7 +275,7 @@ fn temp_tag(tag: &str) -> String {
 /// truncated. The caller owns removal, normally by
 /// wrapping the path in a [`TempFile`] guard.
 pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::File)> {
-    exclusive_temp_with(dir, tag, |candidate| {
+    exclusive_temp_with(dir, tag, "file", |candidate| {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -289,12 +289,18 @@ pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::Fi
 
 /// The exclusive-creation retry both temp shapes share:
 /// candidate names under `dir` until `create` succeeds,
-/// retrying only a name collision and propagating every
-/// other failure as itself, so a planted name is skipped
-/// and an unwritable directory refuses at once.
+/// retrying only a name collision, so a planted name is
+/// skipped and an unwritable directory refuses at once.
+/// This layer owns the creation context (`kind` is `file`
+/// or `directory`): every failure it returns — a refused
+/// create, a post-create step inside `create` such as the
+/// mode pin, and collision exhaustion — names the
+/// temporary creation and the candidate or parent, so
+/// callers never wrap it again with the same phrase.
 fn exclusive_temp_with<T>(
     dir: &Path,
     tag: &str,
+    kind: &str,
     mut create: impl FnMut(&Path) -> io::Result<T>,
 ) -> io::Result<(PathBuf, T)> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -309,12 +315,23 @@ fn exclusive_temp_with<T>(
         match create(&candidate) {
             Ok(created) => return Ok((candidate, created)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot create temporary {kind} {}: {error}",
+                        candidate.display()
+                    ),
+                ));
+            }
         }
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "temporary name collision",
+        format!(
+            "cannot create temporary {kind} in {}: temporary name collision",
+            dir.display()
+        ),
     ))
 }
 
@@ -360,12 +377,20 @@ impl Drop for TempFile {
 }
 
 /// Create a private temporary directory in `parent`
-/// exclusively (single `create_dir`, never
-/// `create_dir_all` over an existing name or link) at
-/// mode 0700. The caller owns removal.
+/// exclusively (single create, never `create_dir_all` over
+/// an existing name or link) at mode 0700 requested at
+/// creation, so it never stands traversable under the
+/// umask before the pin. The caller owns removal.
 pub fn exclusive_temp_dir(parent: &Path, tag: &str) -> io::Result<PathBuf> {
-    let (candidate, ()) = exclusive_temp_with(parent, tag, |candidate| {
-        fs::create_dir(candidate)?;
+    let (candidate, ()) = exclusive_temp_with(parent, tag, "directory", |candidate| {
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(candidate)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(candidate);
+        created?;
         if let Err(error) = make_dir_private(candidate) {
             let _ = fs::remove_dir(candidate);
             return Err(error);
@@ -414,7 +439,17 @@ pub fn pin_dir_mode(target: &Path) -> io::Result<()> {
 /// other local users through a shared temp parent when the
 /// source tree was private.
 pub fn make_dir_private(target: &Path) -> io::Result<()> {
-    set_dir_mode(target, 0o700)
+    // The error names the directory and the mode
+    // operation: callers creating a private tempdir
+    // report only which staging step failed, so a bare
+    // OS error here would not say which directory could
+    // not be pinned.
+    set_dir_mode(target, 0o700).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot set mode on {}: {error}", target.display()),
+        )
+    })
 }
 
 /// Open a directory handle without following a final
@@ -3231,7 +3266,7 @@ mod tests {
         // attempt under a fresh candidate, and succeeds
         // on the first free one.
         let mut attempts: Vec<PathBuf> = Vec::new();
-        let (candidate, ()) = exclusive_temp_with(dir.path(), "retry", |candidate| {
+        let (candidate, ()) = exclusive_temp_with(dir.path(), "retry", "directory", |candidate| {
             attempts.push(candidate.to_path_buf());
             if attempts.len() < 3 {
                 Err(io::Error::new(io::ErrorKind::AlreadyExists, "planted"))
@@ -3248,7 +3283,7 @@ mod tests {
         // collisions exhausts the bound as a collision.
         let mut attempts = 0;
         assert_eq!(
-            exclusive_temp_with(dir.path(), "retry", |_| {
+            exclusive_temp_with(dir.path(), "retry", "directory", |_| {
                 attempts += 1;
                 Err::<(), _>(io::Error::new(io::ErrorKind::PermissionDenied, "refused"))
             })
@@ -3258,13 +3293,53 @@ mod tests {
         );
         assert_eq!(attempts, 1);
         let mut attempts = 0;
-        let exhausted = exclusive_temp_with(dir.path(), "retry", |_| {
+        let exhausted = exclusive_temp_with(dir.path(), "retry", "directory", |_| {
             attempts += 1;
             Err::<(), _>(io::Error::new(io::ErrorKind::AlreadyExists, "planted"))
         })
         .unwrap_err();
         assert_eq!(exhausted.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(exhausted.to_string(), "temporary name collision");
+        assert_eq!(
+            exhausted.to_string(),
+            format!(
+                "cannot create temporary directory in {}: temporary name collision",
+                dir.path().display()
+            )
+        );
         assert_eq!(attempts, 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_dir_errors_name_the_path_and_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        // A mode-pin failure names the directory it failed
+        // on, not just the bare OS error.
+        let missing = dir.path().join("missing");
+        let error = make_dir_private(&missing).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("cannot set mode on {}", missing.display())),
+            "{error}"
+        );
+        // A creation failure names the candidate under the
+        // parent that is not a directory.
+        let file = dir.path().join("plain-file");
+        fs::write(&file, b"x").unwrap();
+        let error = exclusive_temp_dir(&file, "probe").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot create temporary directory")
+                && error.to_string().contains(&file.display().to_string()),
+            "{error}"
+        );
+        let error = exclusive_temp_file(&file, "probe").unwrap_err();
+        assert!(
+            error.to_string().contains("cannot create temporary file")
+                && error.to_string().contains(&file.display().to_string()),
+            "{error}"
+        );
     }
 }

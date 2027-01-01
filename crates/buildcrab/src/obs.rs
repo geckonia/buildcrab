@@ -1666,6 +1666,31 @@ struct SourceView {
     _temp: Option<tempfile::TempDir>,
 }
 
+/// A private temporary directory: mode `0700` requested at
+/// creation on Unix (a plain `tempfile` directory stands
+/// under the process umask until chmodded), then pinned
+/// owner-only exactly, or the directory is removed with the
+/// error. The one shape every staging tempdir here takes.
+fn private_tempdir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder.tempdir().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot create temporary directory {prefix}*: {error}"),
+        )
+    })?;
+    // make_dir_private names the temp path and the mode
+    // operation in its error.
+    buildcrab_core::make_dir_private(temp.path())?;
+    Ok(temp)
+}
+
 fn source_view(sources: &Path) -> Result<SourceView, String> {
     // The copy decision rests on the entries and service-name
     // stripping only: the source root is a container whose
@@ -1689,12 +1714,8 @@ fn source_view(sources: &Path) -> Result<SourceView, String> {
             _temp: None,
         });
     }
-    let temp = tempfile::Builder::new()
-        .prefix("buildcrab-sources-")
-        .tempdir()
+    let temp = private_tempdir("buildcrab-sources-")
         .map_err(|error| format!("cannot create source view: {error}"))?;
-    buildcrab_core::make_dir_private(temp.path())
-        .map_err(|error| format!("cannot set mode on {}: {error}", temp.path().display()))?;
     copy_tree_stripped(sources, temp.path(), true, &sources_physical)?;
     Ok(SourceView {
         path: temp.path().to_owned(),
@@ -6280,12 +6301,8 @@ fn stage_worker_inputs(
             rpmlist,
         });
     }
-    let temp = tempfile::Builder::new()
-        .prefix("buildcrab-worker-inputs-")
-        .tempdir()
+    let temp = private_tempdir("buildcrab-worker-inputs-")
         .map_err(|error| format!("cannot create worker input staging directory: {error}"))?;
-    buildcrab_core::make_dir_private(temp.path())
-        .map_err(|error| format!("cannot set mode on {}: {error}", temp.path().display()))?;
     match physical_path(temp.path()) {
         Ok(path) if path.starts_with(root) => {
             return Err("temporary directory is inside the build root; refusing".to_owned());
@@ -8180,12 +8197,8 @@ fn merge_oldpackages(
     dirs: &[PathBuf],
     exclude_archive: bool,
 ) -> Result<(PathBuf, tempfile::TempDir), String> {
-    let temp = tempfile::Builder::new()
-        .prefix("buildcrab-oldpackages-")
-        .tempdir()
+    let temp = private_tempdir("buildcrab-oldpackages-")
         .map_err(|error| format!("cannot create merged oldpackages directory: {error}"))?;
-    buildcrab_core::make_dir_private(temp.path())
-        .map_err(|error| format!("cannot set mode on {}: {error}", temp.path().display()))?;
     for dir in dirs {
         copy_tree(dir, temp.path(), exclude_archive)?;
     }

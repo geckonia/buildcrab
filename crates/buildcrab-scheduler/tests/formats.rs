@@ -1553,3 +1553,101 @@ fn modulemd_defaults_and_translations_cross_check() {
         Err(SchedulerError::InvalidField { .. })
     ));
 }
+
+#[test]
+fn section_marker_values_are_refused_in_susetags_and_archrepo() {
+    // A value line that itself spells a structural marker
+    // would close its section early and forge the fields
+    // after it in signed repository metadata.
+    for authors in [
+        vec!["-Aut:".to_owned(), "=Pkg: fake 1 1 x86_64".to_owned()],
+        vec!["=Pkg: fake 1 1 x86_64".to_owned()],
+        vec!["+Kwd:".to_owned()],
+    ] {
+        let mut package = susetags_package();
+        package.authors = authors;
+        assert!(matches!(
+            write_susetags(
+                &rpm_set(),
+                &SusetagsInput {
+                    packages: vec![package]
+                }
+            ),
+            Err(SchedulerError::InvalidField { .. })
+        ));
+    }
+    let mut package = susetags_package();
+    package.keywords = vec!["-Kwd:".to_owned(), "=Lic: forged".to_owned()];
+    assert!(matches!(
+        write_susetags(
+            &rpm_set(),
+            &SusetagsInput {
+                packages: vec![package]
+            }
+        ),
+        Err(SchedulerError::InvalidField { .. })
+    ));
+    // Marker text away from the start of the line is plain
+    // free text and still renders.
+    let mut package = susetags_package();
+    package.authors = vec!["Jane =Pkg: fan".to_owned()];
+    assert!(
+        write_susetags(
+            &rpm_set(),
+            &SusetagsInput {
+                packages: vec![package]
+            }
+        )
+        .is_ok()
+    );
+
+    let set = arch_set();
+    let mut refused: Vec<ArchPackage> = Vec::new();
+    let mut package = arch_package();
+    package.description = Some("%SHA256SUM%".to_owned());
+    refused.push(package);
+    let mut package = arch_package();
+    package.licenses = vec!["%LICENSE%".to_owned()];
+    refused.push(package);
+    let mut package = arch_package();
+    package.packager = "%PACKAGER%".to_owned();
+    refused.push(package);
+    let mut package = arch_package();
+    package.url = Some("%URL%".to_owned());
+    refused.push(package);
+    let mut package = arch_package();
+    package.depends = vec![ArchDependency {
+        name: "%DEPENDS%".to_owned(),
+        operator: None,
+        version: None,
+        description: None,
+    }];
+    refused.push(package);
+    let mut package = arch_package();
+    package.files = vec!["%FILES%".to_owned()];
+    refused.push(package);
+    for package in refused {
+        assert!(matches!(
+            write_archrepo(
+                &set,
+                &ArchrepoInput {
+                    packages: vec![package]
+                }
+            ),
+            Err(SchedulerError::InvalidField { .. })
+        ));
+    }
+    // Percent text that is not a whole marker line renders.
+    let mut package = arch_package();
+    package.description = Some("100% greeting".to_owned());
+    package.files = vec!["usr/share/%FILES%/hello".to_owned()];
+    assert!(
+        write_archrepo(
+            &set,
+            &ArchrepoInput {
+                packages: vec![package]
+            }
+        )
+        .is_ok()
+    );
+}

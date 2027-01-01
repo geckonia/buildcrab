@@ -226,11 +226,9 @@ if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$core_locked_old" =~ $semver ]] \
   exit 1
 fi
 
-# One portable tag splitter for both srcdir reads (awk gsub,
-# no GNU sed escapes): tags start a line, minified included.
+# One portable tag splitter for both srcdir reads (awk gsub, no GNU sed).
 service_lines() { awk '{ gsub(/<service /, "\n<service "); gsub(/<\/service>/, "\n</service>\n"); gsub(/<param name="srcdir">/, "\n<param name=\"srcdir\">"); print }' packaging/obs/_service; }
-# Per-service srcdir count (geectl shape): occurrences in
-# the named block, not lines; two vendor, zero audit fails.
+# Per-service srcdir count: occurrences in the named block, not lines.
 service_srcdir_count() { # service-name version
   service_lines \
     | awk -v name="$1" -v needle="<param name=\"srcdir\">buildcrab-$2.crate</param>" '
@@ -252,7 +250,9 @@ require_service_srcdirs() { # version diagnostic-prefix
 # same X.Y.Z, or refuse; the param count catches extras.
 service_srcdirs=$(service_lines \
   | sed -n 's/.*<param name="srcdir">buildcrab-\([0-9][0-9.]*\)\.crate<\/param>.*/\1/p')
-srcdir_params=$(grep -o -E 'name[[:space:]]*=[[:space:]]*.srcdir.' packaging/obs/_service | grep -c . || true)
+# Exact srcdir param element only (either quote style, XML
+# whitespace tolerated): lookalikes do not count, variants do.
+srcdir_params=$(grep -o -E "<param[[:space:]]+name[[:space:]]*=[[:space:]]*(\"srcdir\"|'srcdir')([[:space:]]|/|>)" packaging/obs/_service | grep -c . || true)
 service_old=$(printf '%s\n' "$service_srcdirs" | head -1)
 if [ "$srcdir_params" -ne 2 ] \
   || [ "$(printf '%s' "$service_srcdirs" | grep -c . || true)" -ne 2 ] \

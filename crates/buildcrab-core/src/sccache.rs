@@ -45,7 +45,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::archive_names::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
+use crate::archive_names::{
+    ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS, PaxRefusal, judge_pax_plain,
+};
 use crate::backend::{
     BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, posix_path,
 };
@@ -753,19 +755,24 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
         }
         // Sparse encoding amplifies apparent size beyond the
         // archive bound, whatever the spelling (GNU or pax).
+        // Malformed or unreadable pax refuses through the
+        // shared plain-pax judge, as in the preinstall
+        // judge: the setup step extracts with system tar,
+        // which may read sparse/path/size records this
+        // judge skipped, so an unjudgeable record is never
+        // read as plain.
         let sparse = kind == tar::EntryType::GNUSparse
-            || entry
-                .pax_extensions()
-                .ok()
-                .flatten()
-                .map(|extensions| {
-                    extensions.filter_map(Result::ok).any(|extension| {
-                        extension
-                            .key()
-                            .is_ok_and(|key| key.starts_with("GNU.sparse"))
-                    })
-                })
-                .unwrap_or(false);
+            || match judge_pax_plain(&mut entry) {
+                Ok(()) => false,
+                Err(PaxRefusal::Sparse) => true,
+                Err(refusal) => {
+                    return Err(BackendError::Unsupported(format!(
+                        "sccache store archive {path:?} entry {entry_path:?} \
+                         carries {}, which cannot be judged; refusing",
+                        refusal.reason()
+                    )));
+                }
+            };
         if sparse {
             return Err(BackendError::Unsupported(format!(
                 "sccache store archive {path:?} entry {entry_path:?} is sparse-encoded; \
@@ -837,7 +844,7 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
         }
         if normalised.as_os_str().len() > 1024 {
             return Err(BackendError::Unsupported(format!(
-                "sccache store archive {path:?} entry name over 1024 bytes is not \
+                "sccache store archive {path:?} entry {entry_path:?} name over 1024 bytes is not \
                  supported cache content"
             )));
         }
@@ -878,7 +885,7 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
                 }
                 Err(ArchiveNameConflict::ComponentBoundExceeded) => {
                     return Err(BackendError::Unsupported(format!(
-                        "sccache store archive {path:?} entry names carry over \
+                        "sccache store archive {path:?} entry {entry_path:?} names carry over \
                          {MAX_ARCHIVE_NAME_COMPONENTS} distinct name components"
                     )));
                 }
@@ -1582,7 +1589,16 @@ mod tests {
             header.set_mode(0o644);
             builder.append_data(&mut header, &entry, &b"x"[..]).unwrap();
             builder.finish().unwrap();
-            assert_eq!(validate_archive(&path).is_ok(), ok, "{file}");
+            let result = validate_archive(&path);
+            assert_eq!(result.is_ok(), ok, "{file}");
+            if !ok {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("over 1024 bytes")
+                        && error.to_string().contains("c\""),
+                    "{error}"
+                );
+            }
         }
         // A component over 255 bytes and an unwritable
         // directory refuse at validation, not at extraction.
@@ -1666,7 +1682,9 @@ mod tests {
         builder.finish().unwrap();
         let error = validate_archive(&path).unwrap_err();
         assert!(
-            error.to_string().contains("262144") && error.to_string().contains("component"),
+            error.to_string().contains("262144")
+                && error.to_string().contains("component")
+                && error.to_string().contains("/f\""),
             "{error}"
         );
     }
@@ -3018,6 +3036,40 @@ mod tests {
         std::fs::write(&pax_path, bytes).unwrap();
         let error = validate_archive(&pax_path).unwrap_err();
         assert!(error.to_string().contains("sparse"), "{error}");
+    }
+
+    #[test]
+    fn archive_validation_malformed_pax_refuses() {
+        // A pax record whose length prefix does not parse
+        // cannot be judged: system tar may read sparse or
+        // path records the Rust judge skipped, so the
+        // archive refuses instead of validating as plain.
+        let dir = tempfile::tempdir().unwrap();
+        let record = "99 GNU.sparse.major=1\n";
+        let mut bytes = Vec::new();
+        let mut pax = tar::Header::new_ustar();
+        pax.set_entry_type(tar::EntryType::XHeader);
+        pax.set_size(record.len() as u64);
+        pax.set_mode(0o644);
+        pax.set_path("pax").unwrap();
+        pax.set_cksum();
+        bytes.extend_from_slice(pax.as_bytes());
+        bytes.extend_from_slice(record.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_path("a").unwrap();
+        header.set_cksum();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(b"x");
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        bytes.resize(bytes.len() + 1024, 0);
+        let path = dir.path().join("malformed-pax.tar");
+        std::fs::write(&path, bytes).unwrap();
+        let error = validate_archive(&path).unwrap_err();
+        assert!(error.to_string().contains("cannot be judged"), "{error}");
     }
 
     #[test]

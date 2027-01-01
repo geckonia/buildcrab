@@ -43,10 +43,13 @@
 //! mid-extraction); pax uid/gid/mtime overrides refuse
 //! instead of extracting header values in their place.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
+use crate::archive_names::{
+    ArchivePathTrie, MAX_ARCHIVE_COMPONENT_BYTES, MAX_ARCHIVE_MEMBER_NAME_BYTES, PaxRefusal,
+    pax_keys_plain,
+};
 use crate::backend::BackendError;
 
 /// Bounds over a root image: far beyond a modelled closure
@@ -55,6 +58,14 @@ use crate::backend::BackendError;
 /// archive that is not a root image reaches them.
 const MAX_ENTRIES: usize = 4_000_000;
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+/// Distinct component paths the sequence judge records:
+/// a full root runs to hundreds of thousands of members
+/// and their implied directories, so the bound sits well
+/// past twice that while keeping trie state bounded
+/// however deep or numerous names run. The overlay/cache
+/// listings use the smaller shared bound on the same
+/// trie.
+const MAX_NAME_COMPONENTS: usize = 2_097_152;
 
 fn unsupported(message: String) -> BackendError {
     BackendError::Unsupported(message)
@@ -276,62 +287,45 @@ fn judge_member<R: Read>(
     }
     // Sparse encoding amplifies apparent size beyond the
     // archive bytes; stock root tars carry plain members.
-    // Pax records extraction would silently drop (ACLs, and
-    // extended attributes on non-regular members, which the
-    // tar extractor only applies to regular files) refuse
-    // instead of extracting a root missing them. A malformed
-    // pax record refuses the same way: the record it
-    // carries cannot be judged, so it is never skipped.
-    match entry.pax_extensions() {
-        Ok(Some(extensions)) => {
-            for extension in extensions {
-                let extension = extension.map_err(|error| {
-                    unsupported(format!(
-                        "preinstall_image {image:?} entry {entry_path:?} carries \
-                         a malformed pax record, which cannot be judged: {error}"
-                    ))
-                })?;
-                let key = extension.key().map_err(|error| {
-                    unsupported(format!(
-                        "preinstall_image {image:?} entry {entry_path:?} carries \
-                         a pax record with an unreadable key, which cannot be \
-                         judged: {error}"
-                    ))
-                })?;
-                if key.starts_with("GNU.sparse") {
-                    return Err(unsupported(format!(
-                        "preinstall_image {image:?} entry {entry_path:?} is \
-                         sparse-encoded; only plain entries are supported"
-                    )));
-                }
-                if key.starts_with("SCHILY.acl") {
-                    return Err(unsupported(format!(
-                        "preinstall_image {image:?} entry {entry_path:?} carries \
-                         POSIX ACLs, which extraction cannot preserve; refusing \
-                         a root missing them"
-                    )));
-                }
-                if matches!(key, "uid" | "gid" | "mtime") {
-                    return Err(unsupported(format!(
-                        "preinstall_image {image:?} entry {entry_path:?} carries \
-                         a pax {key} override, which extraction cannot apply; \
-                         refusing a root judged on header values instead"
-                    )));
-                }
-                if key.starts_with("SCHILY.xattr.") && !kind.is_file() {
-                    return Err(unsupported(format!(
-                        "preinstall_image {image:?} entry {entry_path:?} carries \
-                         extended attributes on a non-regular member, which \
-                         extraction cannot preserve; refusing a root missing them"
-                    )));
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
+    // The shared plain-records judge refuses malformed,
+    // sparse, repeated-key, and unreadable-numeric pax
+    // records: a record that cannot be judged whole is
+    // never skipped. Pax records extraction would
+    // silently drop (ACLs, and extended attributes on
+    // non-regular members, which the tar extractor only
+    // applies to regular files) refuse instead of
+    // extracting a root missing them.
+    let pax_keys = pax_keys_plain(entry).map_err(|refusal| match refusal {
+        PaxRefusal::Sparse => unsupported(format!(
+            "preinstall_image {image:?} entry {entry_path:?} is \
+             sparse-encoded; only plain entries are supported"
+        )),
+        refusal => unsupported(format!(
+            "preinstall_image {image:?} entry {entry_path:?} carries \
+             {}, which cannot be judged; refusing",
+            refusal.reason()
+        )),
+    })?;
+    for key in &pax_keys {
+        if key.starts_with("SCHILY.acl") {
             return Err(unsupported(format!(
-                "preinstall_image {image:?} entry {entry_path:?} pax records \
-                 cannot be read, so they cannot be judged: {error}"
+                "preinstall_image {image:?} entry {entry_path:?} carries \
+                 POSIX ACLs, which extraction cannot preserve; refusing \
+                 a root missing them"
+            )));
+        }
+        if matches!(key.as_str(), "uid" | "gid" | "mtime") {
+            return Err(unsupported(format!(
+                "preinstall_image {image:?} entry {entry_path:?} carries \
+                 a pax {key} override, which extraction cannot apply; \
+                 refusing a root judged on header values instead"
+            )));
+        }
+        if key.starts_with("SCHILY.xattr.") && !kind.is_file() {
+            return Err(unsupported(format!(
+                "preinstall_image {image:?} entry {entry_path:?} carries \
+                 extended attributes on a non-regular member, which \
+                 extraction cannot preserve; refusing a root missing them"
             )));
         }
     }
@@ -341,6 +335,28 @@ fn judge_member<R: Read>(
              component-clean relative name"
         )));
     };
+    // Member-name bounds, shared with every archive
+    // judge: past the path bound a member cannot land
+    // whole, and an unbounded deep name is the sequence
+    // judge amplification vector, so it refuses here
+    // before any ancestor is recorded.
+    if normalized.as_os_str().len() > MAX_ARCHIVE_MEMBER_NAME_BYTES {
+        return Err(unsupported(format!(
+            "preinstall_image {image:?} entry {entry_path:?} name over the \
+             {MAX_ARCHIVE_MEMBER_NAME_BYTES} byte member-name bound; \
+             not a root image"
+        )));
+    }
+    if normalized
+        .components()
+        .any(|component| component.as_os_str().len() > MAX_ARCHIVE_COMPONENT_BYTES)
+    {
+        return Err(unsupported(format!(
+            "preinstall_image {image:?} entry {entry_path:?} has a name \
+             component over the {MAX_ARCHIVE_COMPONENT_BYTES} byte \
+             component bound; it cannot land in the root"
+        )));
+    }
     if normalized.as_os_str().is_empty() && !kind.is_dir() {
         return Err(unsupported(format!(
             "preinstall_image {image:?} entry {entry_path:?} names the root \
@@ -460,6 +476,13 @@ fn judge_member<R: Read>(
                      target names the root itself"
                 )));
             }
+            if target.as_os_str().len() > MAX_ARCHIVE_MEMBER_NAME_BYTES {
+                return Err(unsupported(format!(
+                    "preinstall_image {image:?} entry {entry_path:?} hard-link \
+                     target name over the {MAX_ARCHIVE_MEMBER_NAME_BYTES} byte \
+                     member-name bound; refusing"
+                )));
+            }
             hard_link_target = Some(target);
         }
     }
@@ -519,10 +542,22 @@ enum Planted {
 /// symlink or file, a directory over a non-directory or
 /// the reverse, a hard link to a member the archive never
 /// planted) refuses at init, before any root is cleaned or
-/// written, instead of mid-extraction.
-#[derive(Default)]
+/// written, instead of mid-extraction. Planted paths live
+/// in the shared component trie at this judge's declared
+/// bound: recording every ancestor as a full path string
+/// made judging quadratic in name depth, so a small
+/// compressed image of deep names could force gigabytes
+/// of state against its stated size bound.
 struct Sequence {
-    planted: HashMap<PathBuf, Planted>,
+    planted: ArchivePathTrie<Planted>,
+}
+
+impl Default for Sequence {
+    fn default() -> Self {
+        Self {
+            planted: ArchivePathTrie::new(MAX_NAME_COMPONENTS),
+        }
+    }
 }
 
 impl Sequence {
@@ -536,27 +571,40 @@ impl Sequence {
                 member.path
             ))
         };
+        let max_components = self.planted.max_components();
+        let bound = |image: &Path| {
+            unsupported(format!(
+                "preinstall_image {image:?} entry {:?} names carry over \
+                 {max_components} distinct name components; \
+                 not a root image",
+                member.path
+            ))
+        };
+        let components: Vec<&[u8]> = member
+            .path
+            .components()
+            .map(|component| component.as_os_str().as_encoded_bytes())
+            .collect();
         // Parent components: absent parents are implicit
         // directories extraction creates; a planted
         // non-directory parent is crossed never.
-        let mut parent = PathBuf::new();
-        let components: Vec<_> = member.path.components().collect();
-        for component in &components[..components.len() - 1] {
-            let Component::Normal(part) = component else {
-                unreachable!("judged member paths are component-clean");
-            };
-            parent.push(part);
-            match self.planted.get(&parent) {
+        let mut parent_node = 0;
+        for (index, component) in components[..components.len() - 1].iter().enumerate() {
+            parent_node = self
+                .planted
+                .descend(parent_node, component)
+                .map_err(|_| bound(image))?
+                .0;
+            match self.planted.state(parent_node) {
                 Some(Planted::Dir) => {}
                 Some(_) => {
+                    let parent: PathBuf = member.path.components().take(index + 1).collect();
                     return Err(refuse(format!(
                         "crosses {parent:?}, which an earlier member planted \
                          as a non-directory; refusing to extract through it"
                     )));
                 }
-                None => {
-                    self.planted.insert(parent.clone(), Planted::Dir);
-                }
+                None => self.planted.set_state(parent_node, Planted::Dir),
             }
         }
         if let Some(target) = &member.hard_link_target {
@@ -565,7 +613,15 @@ impl Sequence {
                     "hard-links to itself, which extraction cannot land".into(),
                 ));
             }
-            match self.planted.get(target) {
+            let target_components: Vec<&[u8]> = target
+                .components()
+                .map(|component| component.as_os_str().as_encoded_bytes())
+                .collect();
+            let planted_target = self
+                .planted
+                .lookup(&target_components)
+                .and_then(|node| self.planted.state(node));
+            match planted_target {
                 Some(Planted::File | Planted::Special) => {}
                 Some(Planted::Dir) => {
                     return Err(refuse(format!(
@@ -596,7 +652,12 @@ impl Sequence {
         } else {
             Planted::Special
         };
-        match (planted, self.planted.get(&member.path)) {
+        let node = self
+            .planted
+            .descend(parent_node, components[components.len() - 1])
+            .map_err(|_| bound(image))?
+            .0;
+        match (planted, self.planted.state(node)) {
             (Planted::Dir, Some(Planted::Dir)) | (_, None) => {}
             (Planted::Dir, Some(_)) => {
                 return Err(refuse(
@@ -614,7 +675,7 @@ impl Sequence {
             }
             _ => {}
         }
-        self.planted.insert(member.path.clone(), planted);
+        self.planted.set_state(node, planted);
         Ok(())
     }
 }
@@ -1124,4 +1185,169 @@ fn extract_special<R: Read>(
          which this platform cannot extract",
         member.path
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_image(path: &Path, name: &str) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+        builder.finish().unwrap();
+    }
+
+    #[test]
+    fn deep_and_overlong_member_names_refuse() {
+        // A deep pax/GNU-longname path must refuse on the
+        // shared member-name bound before sequence judging
+        // stores every ancestor; a component past the
+        // filesystem name bound cannot land either.
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("deep.tar");
+        write_image(&deep, &("a/".repeat(3000) + "f"));
+        let error = validate_image(&deep).unwrap_err();
+        assert!(
+            error.to_string().contains("member-name bound") && error.to_string().contains("/f\""),
+            "{error}"
+        );
+        let wide = dir.path().join("wide.tar");
+        write_image(&wide, &"a".repeat(256));
+        let error = validate_image(&wide).unwrap_err();
+        assert!(error.to_string().contains("component"), "{error}");
+        let plain = dir.path().join("plain.tar");
+        write_image(&plain, "usr/bin/tool");
+        validate_image(&plain).unwrap();
+    }
+
+    #[test]
+    fn sequence_hardlink_targets_and_replacements_judge() {
+        // Hard-link targets judge on what earlier members
+        // planted: file and special targets stand, dir,
+        // symlink, implicit-dir, and absent targets refuse.
+        // Replacements stand except directory over
+        // non-directory and the reverse.
+        fn member(path: &str, kind: tar::EntryType, target: Option<&str>) -> Member {
+            Member {
+                path: PathBuf::from(path),
+                kind,
+                hard_link_target: target.map(PathBuf::from),
+                mode: 0o644,
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+                apply_judged: false,
+            }
+        }
+        let image = Path::new("image.tar");
+        let mut sequence = Sequence::default();
+        sequence
+            .judge(
+                &member("usr/bin/tool", tar::EntryType::Regular, None),
+                image,
+            )
+            .unwrap();
+        sequence
+            .judge(
+                &member("usr/bin/link", tar::EntryType::Link, Some("usr/bin/tool")),
+                image,
+            )
+            .unwrap();
+        sequence
+            .judge(&member("dev/null", tar::EntryType::Char, None), image)
+            .unwrap();
+        sequence
+            .judge(
+                &member("dev/null2", tar::EntryType::Link, Some("dev/null")),
+                image,
+            )
+            .unwrap();
+        for target in ["usr", "usr/bin", "absent"] {
+            assert!(
+                sequence
+                    .judge(
+                        &member("usr/bin/bad", tar::EntryType::Link, Some(target)),
+                        image,
+                    )
+                    .is_err(),
+                "target {target}"
+            );
+        }
+        sequence
+            .judge(&member("etc/link", tar::EntryType::Symlink, None), image)
+            .unwrap();
+        assert!(
+            sequence
+                .judge(
+                    &member("etc/hard", tar::EntryType::Link, Some("etc/link")),
+                    image,
+                )
+                .is_err()
+        );
+        // Explicit directory over implied stands; file
+        // over directory and directory over file refuse;
+        // non-directory replacement stands.
+        sequence
+            .judge(&member("usr", tar::EntryType::Directory, None), image)
+            .unwrap();
+        assert!(
+            sequence
+                .judge(&member("usr", tar::EntryType::Regular, None), image)
+                .is_err()
+        );
+        assert!(
+            sequence
+                .judge(
+                    &member("usr/bin/tool", tar::EntryType::Directory, None),
+                    image,
+                )
+                .is_err()
+        );
+        sequence
+            .judge(
+                &member("usr/bin/tool", tar::EntryType::Regular, None),
+                image,
+            )
+            .unwrap();
+        // Crossing a planted file refuses.
+        assert!(
+            sequence
+                .judge(
+                    &member("usr/bin/tool/sub", tar::EntryType::Regular, None),
+                    image,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sequence_component_bound_refuses_past_the_declared_limit() {
+        // Past the declared distinct-component bound the
+        // sequence refuses naming it; re-naming recorded
+        // components still judges on its own shape.
+        let image = Path::new("image.tar");
+        let mut sequence = Sequence {
+            planted: ArchivePathTrie::new(4),
+        };
+        let member = |path: &str| Member {
+            path: PathBuf::from(path),
+            kind: tar::EntryType::Regular,
+            hard_link_target: None,
+            mode: 0o644,
+            mtime: 0,
+            uid: 0,
+            gid: 0,
+            apply_judged: false,
+        };
+        sequence.judge(&member("a/b/c"), image).unwrap();
+        sequence.judge(&member("a/b/d"), image).unwrap();
+        let error = sequence.judge(&member("a/e"), image).unwrap_err();
+        assert!(error.to_string().contains("\"a/e\""), "{error}");
+        sequence.judge(&member("a/b/c"), image).unwrap();
+    }
 }

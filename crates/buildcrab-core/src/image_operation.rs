@@ -582,7 +582,7 @@ fn pin_file(path: &Path, epoch: u64) -> Result<(), String> {
 
 /// Hand a published file to `identity` when the
 /// engine identity differs: a root engine publishing
-/// a build-user sidecar chowns it so the build user
+/// a build-user file chowns it so the build user
 /// can still update its own output. Already-owned
 /// files need no syscall.
 fn hand_over(path: &Path, identity: Option<(u32, u32)>) -> Result<(), String> {
@@ -655,7 +655,7 @@ fn write_atomic_as(path: &Path, bytes: &[u8], identity: Option<(u32, u32)>) -> R
 /// the rename: a hand-over the filesystem denies (a
 /// root-squash mount under a root engine) fails with
 /// whatever stood at `path` still standing, never a
-/// published sidecar the caller then cannot roll
+/// published file the caller then cannot roll
 /// back. The caller's `TempFile` guard removes the
 /// temporary on failure and disarms after success.
 fn publish_temp(tmp: &Path, path: &Path, identity: Option<(u32, u32)>) -> Result<(), String> {
@@ -665,7 +665,7 @@ fn publish_temp(tmp: &Path, path: &Path, identity: Option<(u32, u32)>) -> Result
 
 /// The engine process umask, read without mutating it
 /// (Linux `/proc/self/status`); the stock redirect mode
-/// for writer-owned sidecars is `0666 & ~umask`.
+/// for writer-owned files is `0666 & ~umask`.
 #[cfg(unix)]
 pub fn current_umask() -> u32 {
     std::fs::read_to_string("/proc/self/status")
@@ -1992,7 +1992,7 @@ fn sbom_suffix(format: &str) -> &str {
 /// run created new is removed, so a failed run
 /// preserves what was there and ships no partial set.
 /// Ownership rides every shape: restoring a build-user
-/// sidecar as the engine identity would leave the
+/// file as the engine identity would leave the
 /// build user unable to update its own output while
 /// the rollback reported success.
 struct MadeFile {
@@ -9776,10 +9776,10 @@ echo ok
 
     #[cfg(unix)]
     #[test]
-    fn build_user_identity_reaches_tools_and_sidecars() {
+    fn build_user_identity_reaches_tools_and_published_files() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         // The declared identity spawns every external
-        // tool and owns every published sidecar, so a
+        // tool and owns every published file, so a
         // root engine leaves outputs the build user can
         // still update. The test identity is the test
         // process's own, which the drop can always take.

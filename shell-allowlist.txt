@@ -19,8 +19,8 @@ production crates/buildcrab-core/src/runner.rs shell-literal 2
 production crates/buildcrab-core/src/sccache.rs shell-invocation 3
 production crates/buildcrab-core/src/step_op.rs shell-literal 1
 production crates/buildcrab/src/executor.rs shell-literal 1
-harness scripts/bump-version-stale-check-test.sh lines 951
-harness scripts/bump-version.sh lines 521
+harness scripts/bump-version-stale-check-test.sh lines 947
+harness scripts/bump-version.sh lines 520
 harness scripts/deb-baselibs-dualrun.sh lines 308
 harness scripts/deb-dsc-shapes-dualrun.sh lines 260
 harness scripts/deb-obscpio-dualrun.sh lines 229

@@ -34,12 +34,8 @@ case "$1" in
   run)
     gen_dir="${@: -1}"
     mkdir -p "$gen_dir/man" "$gen_dir/completions"
-    printf '.TH buildcrab 1 "" "buildcrab %s"\n' "$new" > "$gen_dir/man/buildcrab.1"
-    printf '.TH buildcrab-info 1 "" "buildcrab-info %s"\n' "$new" > "$gen_dir/man/buildcrab-info.1"
-    printf '.TH buildcrab-run 1 "" "buildcrab-run %s"\n' "$new" > "$gen_dir/man/buildcrab-run.1"
-    printf '# buildcrab completions\n' > "$gen_dir/completions/buildcrab.bash"
-    printf '# buildcrab completions\n' > "$gen_dir/completions/_buildcrab"
-    printf '# buildcrab completions\n' > "$gen_dir/completions/buildcrab.fish"
+    for page in buildcrab buildcrab-info buildcrab-run; do printf '.TH %s 1 "" "%s %s"\n' "$page" "$page" "$new" > "$gen_dir/man/$page.1"; done
+    for completion in buildcrab.bash _buildcrab buildcrab.fish; do printf '# buildcrab completions\n' > "$gen_dir/completions/$completion"; done
     if [ -f .stub-subdir-asset ]; then
       mkdir -p "$gen_dir/man/sub"
       printf '.TH x 1 "" "x 9.9.9"\n' > "$gen_dir/man/sub/x.1"
@@ -120,12 +116,8 @@ EOF
     done
     printf '\n'
   } > "$dir/Cargo.lock"
-  printf '.TH buildcrab 1 "" "buildcrab 9.9.9"\n' > "$dir/man/buildcrab.1"
-  printf '.TH buildcrab-info 1 "" "buildcrab-info 9.9.9"\n' > "$dir/man/buildcrab-info.1"
-  printf '.TH buildcrab-run 1 "" "buildcrab-run 9.9.9"\n' > "$dir/man/buildcrab-run.1"
-  printf '# buildcrab completions\n' > "$dir/completions/buildcrab.bash"
-  printf '# buildcrab completions\n' > "$dir/completions/_buildcrab"
-  printf '# buildcrab completions\n' > "$dir/completions/buildcrab.fish"
+  for page in buildcrab buildcrab-info buildcrab-run; do printf '.TH %s 1 "" "%s 9.9.9"\n' "$page" "$page" > "$dir/man/$page.1"; done
+  for completion in buildcrab.bash _buildcrab buildcrab.fish; do printf '# buildcrab completions\n' > "$dir/completions/$completion"; done
   write_service "$dir/packaging/obs/_service" 9.9.9 9.9.9
   printf '# buildcrab\n' > "$dir/README.md"
   printf '# design\n' > "$dir/docs/design.md"
@@ -194,27 +186,19 @@ require_fixture_occurrences() { # NAME FILE FIXED EXPECTED WHAT
 
 # require_service_fixture NAME FILE VENDOR AUDIT [VENDOR_EXTRA]
 # [AUDIT_EXTRA] — every intended srcdir/extra line landed, with
-# multiplicity (identical vendor/audit lines must both be there),
-# so a pass case cannot go vacuous if write_service changes.
+# multiplicity, so a pass case cannot go vacuous.
 require_service_fixture() {
-  local name="$1" file="$2" intended line other expected
-  intended=()
-  if [ -n "$3" ]; then
-    intended+=("<param name=\"srcdir\">buildcrab-$3.crate</param>")
-  fi
-  if [ -n "$4" ]; then
-    intended+=("<param name=\"srcdir\">buildcrab-$4.crate</param>")
-  fi
-  if [ -n "${5:-}" ]; then intended+=("$5"); fi
-  if [ -n "${6:-}" ]; then intended+=("$6"); fi
-  if [ "${#intended[@]}" -eq 0 ]; then return 0; fi
-  for line in "${intended[@]}"; do
+  local name="$1" file="$2" intended=() line other expected
+  [ -n "$3" ] && intended+=("<param name=\"srcdir\">buildcrab-$3.crate</param>")
+  [ -n "$4" ] && intended+=("<param name=\"srcdir\">buildcrab-$4.crate</param>")
+  [ -n "${5:-}" ] && intended+=("$5")
+  [ -n "${6:-}" ] && intended+=("$6")
+  for line in ${intended[@]+"${intended[@]}"}; do
     expected=0
     for other in "${intended[@]}"; do
-      if [ "$other" = "$line" ]; then expected=$((expected + 1)); fi
+      [ "$other" = "$line" ] && expected=$((expected + 1))
     done
-    require_fixture_occurrences "$name" "$file" "$line" "$expected" \
-      "_service fixture line" || return 1
+    require_fixture_occurrences "$name" "$file" "$line" "$expected" "_service fixture line" || return 1
   done
 }
 
@@ -271,9 +255,7 @@ assert_bumped() {
     failures=1
     return
   fi
-  for member in crates/buildcrab crates/buildcrab-core crates/buildcrab-backends crates/buildcrab-scheduler; do
-    grep -F -q 'version.workspace = true' "$dir/$member/Cargo.toml" || { echo "FAIL: $member/Cargo.toml stopped inheriting the workspace version" >&2; failures=1; return; }
-  done
+  for member in crates/buildcrab crates/buildcrab-core crates/buildcrab-backends crates/buildcrab-scheduler; do grep -F -q 'version.workspace = true' "$dir/$member/Cargo.toml" || { echo "FAIL: $member/Cargo.toml stopped inheriting the workspace version" >&2; failures=1; return; }; done
   for page in buildcrab buildcrab-info buildcrab-run; do
     grep -F -q "\"$page $version\"" "$dir/man/$page.1" || { echo "FAIL: man/$page.1 does not stamp $version" >&2; failures=1; return; }
   done
@@ -294,12 +276,21 @@ plant_run() {
   run_case "$1" "$2" "$dir" "${3:-}" "${4:-}"
 }
 
-# floor_case NAME MANIFEST VERSION EXPECT [DIAG] — core floor
-# at VERSION: lagging synchronizes, ahead refuses.
+# run_bump NAME [ARGS...] — bump $dir directly, set $rc/$out.
+run_bump() {
+  rc=0; out="${TMP}/$1.out"; shift
+  (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh "$@" >"$out" 2>&1) || rc=$?
+}
+
+# floor_case NAME MANIFEST VERSION EXPECT [DIAG] [DEP] [STALE]
+# — DEP floor (default buildcrab-core) at VERSION, STALE plants a
+# stale README copy of it: lagging synchronizes, ahead refuses.
 floor_case() {
+  local dep="${6:-buildcrab-core}"
   fixture_case "$1"
-  sed_inplace "s/buildcrab-core = { version = \"9.9.9\"/buildcrab-core = { version = \"$3\"/" "$dir/$2"
-  require_fixture_value "$1" "$(fixture_floor_version "$dir" "$2" buildcrab-core)" "$3" "$2 buildcrab-core floor" || return 0
+  sed_inplace "s/$dep = { version = \"9.9.9\"/$dep = { version = \"$3\"/" "$dir/$2"
+  require_fixture_value "$1" "$(fixture_floor_version "$dir" "$2" "$dep")" "$3" "$2 $dep floor" || return 0
+  if [ -n "${7:-}" ]; then printf 'pinned at %s\n' "$3" >> "$dir/README.md"; fi
   plant "$dir" "$1"
   run_case "$1" "$4" "$dir" "${5:-}"
   if [ "$4" = pass ]; then assert_bumped "$dir"; fi
@@ -320,12 +311,13 @@ missing_case() {
   run_case "$1" fail "$dir" "refusing to bump: $2 is missing or not a regular file"
 }
 
-# lock_case NAME PACKAGE VERSION EXPECT [DIAG] — lock entry
-# at VERSION: lagging synchronizes, ahead refuses.
+# lock_case NAME PACKAGE VERSION EXPECT [DIAG] [STALE] — lock
+# entry at VERSION: lagging synchronizes, ahead refuses.
 lock_case() {
   fixture_case "$1"
   sed_inplace "/^name = \"$2\"$/{n;s/^version = \"9.9.9\"/version = \"$3\"/;}" "$dir/Cargo.lock"
   require_fixture_value "$1" "$(fixture_lock_version "$dir" "$2")" "$3" "Cargo.lock $2 entry" || return 0
+  if [ -n "${6:-}" ]; then printf 'pinned at %s\n' "$3" >> "$dir/README.md"; fi
   plant "$dir" "$1"
   run_case "$1" "$4" "$dir" "${5:-}"
   if [ "$4" = pass ]; then assert_bumped "$dir"; fi
@@ -342,18 +334,10 @@ printf '.TH other 5 "" "other 9.9.9"\n' > "$dir/man/buildcrab.5"
 printf 'stale\n' > "$dir/man/notes.txt"
 plant "$dir" "stale assets"
 run_pass "clean bump passes"
-if ! grep -F -q 'version = "9.9.10" # workspace version' "$dir/Cargo.toml"; then
-  echo "FAIL: bump dropped the trailing workspace version-line comment" >&2
-  failures=1
-fi
-if [ -e "$dir/man/buildcrab-old.1" ] || [ -e "$dir/completions/buildcrab-old.bash" ] \
-  || [ -e "$dir/completions/.hidden-old" ] || [ -e "$dir/man/.hidden-old.1" ] \
-  || [ -e "$dir/man/buildcrab.5" ] || [ -e "$dir/man/notes.txt" ]; then
-  echo "FAIL: stale generated assets were not pruned" >&2
-  failures=1
-else
-  echo "ok: stale generated assets pruned"
-fi
+grep -F -q 'version = "9.9.10" # workspace version' "$dir/Cargo.toml" || { echo "FAIL: bump dropped the trailing workspace version-line comment" >&2; failures=1; }
+pruned=1
+for stale in man/buildcrab-old.1 completions/buildcrab-old.bash completions/.hidden-old man/.hidden-old.1 man/buildcrab.5 man/notes.txt; do [ -e "$dir/$stale" ] && pruned=0; done
+if [ "$pruned" -eq 1 ]; then echo "ok: stale generated assets pruned"; else echo "FAIL: stale generated assets were not pruned" >&2; failures=1; fi
 
 # A stale copy on any release surface fails.
 for surface in README.md docs/design.md scripts/deploy.sh \
@@ -400,11 +384,7 @@ run_pass "unrelated equal versions pass"
 # reference to the floor's old version fails.
 floor_case "lagging floor synchronizes" crates/buildcrab/Cargo.toml 9.9.8 pass
 
-fixture_case "floor-lags-stale"
-sed_inplace 's/buildcrab-core = { version = "9.9.9"/buildcrab-core = { version = "9.9.8"/' "$dir/crates/buildcrab/Cargo.toml"
-require_fixture_value "stale floor-old reference fails" "$(fixture_floor_version "$dir" crates/buildcrab/Cargo.toml buildcrab-core)" 9.9.8 "crates/buildcrab/Cargo.toml buildcrab-core floor" || true
-printf 'pinned at 9.9.8\n' >> "$dir/README.md"
-plant_run "stale floor-old reference fails" fail "old version 9.9.8 still appears in"
+floor_case "stale floor-old reference fails" crates/buildcrab/Cargo.toml 9.9.8 fail "old version 9.9.8 still appears in" buildcrab-core stale
 
 # A floor ahead of the target refuses instead of downgrading.
 floor_case "floor ahead of target fails" crates/buildcrab/Cargo.toml 9.9.11 fail "refusing to downgrade crates/buildcrab/Cargo.toml buildcrab-core floor from 9.9.11 to 9.9.10"
@@ -413,11 +393,7 @@ floor_case "floor ahead of target fails" crates/buildcrab/Cargo.toml 9.9.11 fail
 # reference to its old version fails; one ahead refuses.
 lock_case "lagging lock entry synchronizes" buildcrab-core 9.9.8 pass
 
-fixture_case "lock-lags-stale"
-sed_inplace '/^name = "buildcrab-core"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
-require_fixture_value "stale lock-old reference fails" "$(fixture_lock_version "$dir" buildcrab-core)" 9.9.8 "Cargo.lock buildcrab-core entry" || true
-printf 'pinned at 9.9.8\n' >> "$dir/README.md"
-plant_run "stale lock-old reference fails" fail "old version 9.9.8 still appears in"
+lock_case "stale lock-old reference fails" buildcrab-core 9.9.8 fail "old version 9.9.8 still appears in" stale
 
 lock_case "lock entry ahead of target fails" buildcrab 9.9.11 fail "refusing to downgrade Cargo.lock buildcrab from 9.9.11 to 9.9.10"
 
@@ -444,11 +420,7 @@ plant_run "extra backends internal floor fails" fail "no single X.Y.Z internal d
 # literal/missing manifest and extra floor fail closed.
 lock_case "lagging scheduler lock entry synchronizes" buildcrab-scheduler 9.9.8 pass
 
-fixture_case "scheduler-lock-lags-stale"
-sed_inplace '/^name = "buildcrab-scheduler"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
-require_fixture_value "stale scheduler lock-old reference fails" "$(fixture_lock_version "$dir" buildcrab-scheduler)" 9.9.8 "Cargo.lock buildcrab-scheduler entry" || true
-printf 'pinned at 9.9.8\n' >> "$dir/README.md"
-plant_run "stale scheduler lock-old reference fails" fail "old version 9.9.8 still appears in"
+lock_case "stale scheduler lock-old reference fails" buildcrab-scheduler 9.9.8 fail "old version 9.9.8 still appears in" stale
 
 lock_case "scheduler lock entry ahead of target fails" buildcrab-scheduler 9.9.11 fail "refusing to downgrade Cargo.lock buildcrab-scheduler from 9.9.11 to 9.9.10"
 literal_case "literal scheduler member version fails" crates/buildcrab-scheduler/Cargo.toml
@@ -460,16 +432,8 @@ plant_run "extra scheduler internal floor fails" fail "internal entries=4, expec
 
 # The buildcrab-backends floor in the buildcrab manifest is a
 # surface of its own: lagging synchronizes, ahead refuses.
-fixture_case "backends-dep-floor-lags"
-sed_inplace 's/buildcrab-backends = { version = "9.9.9"/buildcrab-backends = { version = "9.9.8"/' "$dir/crates/buildcrab/Cargo.toml"
-require_fixture_value "lagging backends dep floor synchronizes" "$(fixture_floor_version "$dir" crates/buildcrab/Cargo.toml buildcrab-backends)" 9.9.8 "crates/buildcrab/Cargo.toml buildcrab-backends floor" || true
-plant "$dir" "backends floor lags workspace"
-run_pass "lagging backends dep floor synchronizes"
-
-fixture_case "backends-dep-floor-ahead"
-sed_inplace 's/buildcrab-backends = { version = "9.9.9"/buildcrab-backends = { version = "9.9.11"/' "$dir/crates/buildcrab/Cargo.toml"
-require_fixture_value "backends dep floor ahead of target fails" "$(fixture_floor_version "$dir" crates/buildcrab/Cargo.toml buildcrab-backends)" 9.9.11 "crates/buildcrab/Cargo.toml buildcrab-backends floor" || true
-plant_run "backends dep floor ahead of target fails" fail "refusing to downgrade crates/buildcrab/Cargo.toml buildcrab-backends floor from 9.9.11 to 9.9.10"
+floor_case "lagging backends dep floor synchronizes" crates/buildcrab/Cargo.toml 9.9.8 pass "" buildcrab-backends
+floor_case "backends dep floor ahead of target fails" crates/buildcrab/Cargo.toml 9.9.11 fail "refusing to downgrade crates/buildcrab/Cargo.toml buildcrab-backends floor from 9.9.11 to 9.9.10" buildcrab-backends
 
 # The remaining lock cells: every lock entry now has a
 # lagging and an ahead case of its own.
@@ -536,9 +500,7 @@ run_case "backward target fails" fail "$dir" "the version only moves forward" "9
 for bad in "v9.9.10" "9.9" "09.9.10" "9.9.10-rc1"; do
   run_case "invalid target $bad fails" fail "$dir" "usage:" "$bad"
 done
-rc=0
-out="${TMP}/extra-arg.out"
-(cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 extra >"$out" 2>&1) || rc=$?
+run_bump extra-arg 9.9.10 extra
 if [ "$rc" -eq 2 ] && grep -F -q "usage:" "$out"; then
   echo "ok: extra argument fails"
 else
@@ -550,9 +512,7 @@ fi
 # A dirty tree refuses before editing anything.
 fixture_case "dirty"
 printf 'uncommitted\n' >> "$dir/README.md"
-rc=0
-out="${TMP}/dirty.out"
-(cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+run_bump dirty 9.9.10
 if [ "$rc" -ne 0 ] && grep -F -q "refusing to bump: the tree has uncommitted changes" "$out" \
   && grep -F -q 'version = "9.9.9"' "$dir/Cargo.toml"; then
   echo "ok: dirty tree refuses"
@@ -570,9 +530,7 @@ fixture_case "hidden-untracked"
 printf 'pre-existing work\n' > "$dir/man/review-fixture.txt"
 printf 'pre-existing work\n' > "$dir/completions/review-fixture.txt"
 (cd "$dir" && git config status.showUntrackedFiles no)
-rc=0
-out="${TMP}/hidden-untracked.out"
-(cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.9 >"$out" 2>&1) || rc=$?
+run_bump hidden-untracked 9.9.9
 if [ "$rc" -ne 0 ] && grep -F -q "refusing to bump: the tree has uncommitted changes" "$out" \
   && [ -f "$dir/man/review-fixture.txt" ] && [ -f "$dir/completions/review-fixture.txt" ]; then
   echo "ok: hidden untracked files refuse and survive"
@@ -587,9 +545,7 @@ fi
 fixture_case "hidden-tracked"
 printf 'pre-existing work\n' >> "$dir/README.md"
 (cd "$dir" && git update-index --skip-worktree README.md)
-rc=0
-out="${TMP}/hidden-tracked.out"
-(cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+run_bump hidden-tracked 9.9.10
 if [ "$rc" -ne 0 ] && grep -F -q "assume-unchanged or skip-worktree" "$out" \
   && grep -F -q 'pre-existing work' "$dir/README.md"; then
   echo "ok: hidden tracked edit refuses and survives"
@@ -686,9 +642,7 @@ printf '*.local.1\n*.local\n' > "$dir/.gitignore"
 plant "$dir" "ignore patterns"
 printf 'pre-existing work\n' > "$dir/man/notes.local.1"
 printf 'pre-existing work\n' > "$dir/completions/notes.local"
-rc=0
-out="${TMP}/ignored-assets.out"
-(cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+run_bump ignored-assets 9.9.10
 if [ "$rc" -ne 0 ] && grep -F -q "ignored untracked files on version surfaces" "$out" \
   && [ -f "$dir/man/notes.local.1" ] && [ -f "$dir/completions/notes.local" ]; then
   echo "ok: ignored asset files refuse and survive"
@@ -701,18 +655,16 @@ fi
 # Every edited surface, ignored and untracked, refuses and its
 # content survives byte for byte.
 # The edited surfaces, named once for the loops below.
-edited_surfaces=(Cargo.toml crates/buildcrab/Cargo.toml
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml
-  crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service)
+edited_surfaces=(Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml
+  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml
+  Cargo.lock packaging/obs/_service)
 for surface in "${edited_surfaces[@]}"; do
   fixture_case "ignored-surface-$(printf '%s' "$surface" | tr '/' '_')"
   printf '%s\n' "$surface" > "$dir/.gitignore"
   (cd "$dir" && git rm -q --cached "$surface" && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -qm "ignore surface")
   cp "$dir/$surface" "${TMP}/ignored-surface-before"
-  rc=0
-  out="${TMP}/ignored-surface.out"
-  (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+  run_bump ignored-surface 9.9.10
   if [ "$rc" -ne 0 ] && grep -F -q "ignored untracked files on version surfaces" "$out" \
     && cmp -s "$dir/$surface" "${TMP}/ignored-surface-before"; then
     echo "ok: ignored $surface refuses and survives"
@@ -736,9 +688,7 @@ cp "${TMP}/symlink-target.txt" "${TMP}/symlink-target-before.txt"
 (cd "$dir" && git rm -q man/buildcrab.1 \
   && ln -s "${TMP}/symlink-target.txt" man/buildcrab.1 && git add -A \
   && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked man page")
-rc=0
-out="${TMP}/symlink-asset.out"
-(cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+run_bump symlink-asset 9.9.10
 if [ "$rc" -ne 0 ] && grep -F -q "symlinked release surfaces" "$out" \
   && cmp -s "${TMP}/symlink-target.txt" "${TMP}/symlink-target-before.txt"; then
   echo "ok: symlinked asset refuses and target survives"
@@ -758,9 +708,7 @@ for surface in "${edited_surfaces[@]}"; do
   (cd "$dir" && git rm -q "$surface" && mkdir -p "$(dirname "$surface")" \
     && ln -s "$target" "$surface" && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked surface")
-  rc=0
-  out="${TMP}/symlink-surface.out"
-  (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+  run_bump symlink-surface 9.9.10
   if [ "$rc" -ne 0 ] && grep -F -q "$surface is missing or not a regular file" "$out" \
     && [ "$(readlink "$dir/$surface")" = "$target" ] \
     && cmp -s "$target" "${target}.before"; then
@@ -781,9 +729,7 @@ cp -a "$dir/crates/buildcrab" "$dir/crates/buildcrab-core" \
   && git add -A \
   && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked crates")
 cp -a "${TMP}/outside-crates" "${TMP}/outside-crates-before"
-rc=0
-out="${TMP}/symlink-component.out"
-(cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+run_bump symlink-component 9.9.10
 if [ "$rc" -ne 0 ] && grep -F -q "crates is a symlink" "$out" \
   && diff -qr "${TMP}/outside-crates" "${TMP}/outside-crates-before" >/dev/null; then
   echo "ok: symlinked crates component refuses and survives"
@@ -896,8 +842,7 @@ service_case service-lagging 9.9.8 9.9.8 pass ""
 # lagging floor/lock copies above.
 fixture_case "service-lagging-stale"
 write_service "$dir/packaging/obs/_service" 9.9.8 9.9.8
-require_service_fixture service-lagging-stale \
-  "$dir/packaging/obs/_service" 9.9.8 9.9.8 || true
+require_service_fixture service-lagging-stale "$dir/packaging/obs/_service" 9.9.8 9.9.8 || true
 printf 'pinned at 9.9.8\n' >> "$dir/README.md"
 plant_run service-lagging-stale fail "old version 9.9.8 still appears in"
 service_case service-ahead 9.9.10 9.9.10 fail "packaging/obs/_service srcdir 9.9.10 is ahead of the manifest version 9.9.9"
@@ -908,8 +853,7 @@ service_case service-mismatched 9.9.8 9.9.9 fail "no two matching X.Y.Z srcdir c
 service_extra_case() {
   fixture_case "$1"
   write_service "$dir/packaging/obs/_service" "$2" "$3" "$4" "$5"
-  require_service_fixture "$1" "$dir/packaging/obs/_service" \
-    "$2" "$3" "$4" "$5" || return 0
+  require_service_fixture "$1" "$dir/packaging/obs/_service" "$2" "$3" "$4" "$5" || return 0
   plant "$dir" "$1"
   run_case "$1" "$6" "$dir" "$7"
   if [ "$6" = pass ]; then
@@ -941,29 +885,28 @@ done
 service_extra_case service-srcdir-lookalikes 9.9.9 9.9.9 \
   '<param name="srcdirs">other.tar.zst</param>' \
   '<!-- name="srcdir" -->' pass ""
-# Owned srcdirs in a variant shape (single-quoted, whitespace
-# around =) count as srcdir params but are not extracted: fail
-# closed, with the element count in the diagnostic.
-service_extra_case service-single-quoted-srcdirs "" "" \
-  "<param name='srcdir'>buildcrab-9.9.9.crate</param>" \
-  "<param name='srcdir'>buildcrab-9.9.9.crate</param>" fail \
-  "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=2, got '')"
-service_extra_case service-whitespace-srcdirs "" "" \
-  '<param name = "srcdir">buildcrab-9.9.9.crate</param>' \
+# Owned srcdirs in a variant shape count as srcdir params but
+# are not extracted: fail closed, element count named. A mixed
+# exact/variant pair fails on the single extraction.
+while IFS='|' read -r label variant; do
+  service_extra_case "service-${label}-srcdirs" "" "" "$variant" "$variant" fail \
+    "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=2, got '')"
+done <<'CASES'
+single-quoted|<param name='srcdir'>buildcrab-9.9.9.crate</param>
+whitespace|<param name = "srcdir">buildcrab-9.9.9.crate</param>
+CASES
+service_extra_case service-mixed-srcdirs 9.9.9 "" "" \
   '<param name = "srcdir">buildcrab-9.9.9.crate</param>' fail \
-  "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=2, got '')"
+  "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=2, got '9.9.9')"
 # Minified single-line layout bumps like the pretty one: the
 # same helper output with its newlines collapsed.
 fixture_case "service-minified"
 write_service "$dir/packaging/obs/_service" 9.9.9 9.9.9
-require_service_fixture service-minified \
-  "$dir/packaging/obs/_service" 9.9.9 9.9.9 || true
+require_service_fixture service-minified "$dir/packaging/obs/_service" 9.9.9 9.9.9 || true
 tr -d '\n' < "$dir/packaging/obs/_service" > "$dir/packaging/obs/_service.min"
 printf '\n' >> "$dir/packaging/obs/_service.min"
 mv "$dir/packaging/obs/_service.min" "$dir/packaging/obs/_service"
-require_fixture_value service-minified \
-  "$(grep -c . "$dir/packaging/obs/_service" || true)" "1" \
-  "minified _service line count" || true
+require_fixture_value service-minified "$(grep -c . "$dir/packaging/obs/_service" || true)" "1" "minified _service line count" || true
 plant "$dir" minified
 run_pass service-minified
 missing_case "missing _service fails" packaging/obs/_service

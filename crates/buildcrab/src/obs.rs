@@ -10117,7 +10117,11 @@ mod tests {
     fn oversized_rpmlist_refuses_naming_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("rpmlist");
-        fs::write(&list, "x".repeat(16 * 1024 * 1024 + 1)).unwrap();
+        fs::write(
+            &list,
+            "x".repeat(usize::try_from(MAX_RPMLIST_BYTES).unwrap() + 1),
+        )
+        .unwrap();
         let error = parse_rpmlist(&list, &env(dir.path())).unwrap_err();
         assert!(error.contains("rpmlist"), "{error}");
         assert!(error.contains("byte cap"), "{error}");

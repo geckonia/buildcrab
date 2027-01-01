@@ -221,7 +221,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let request = dir.path().join("request.json");
         let verdict = dir.path().join("verdict.json");
-        fs::write(&request, " ".repeat(16 * 1024 * 1024 + 1)).unwrap();
+        fs::write(
+            &request,
+            " ".repeat(usize::try_from(MAX_REQUEST_BYTES).unwrap() + 1),
+        )
+        .unwrap();
         assert_eq!(run_run(&request, &verdict, &registry().unwrap()), 1);
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
@@ -234,7 +238,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let request = dir.path().join("request.json");
         let verdict = dir.path().join("verdict.json");
-        fs::write(&request, " ".repeat(16 * 1024 * 1024)).unwrap();
+        fs::write(
+            &request,
+            " ".repeat(usize::try_from(MAX_REQUEST_BYTES).unwrap()),
+        )
+        .unwrap();
         assert_eq!(run_run(&request, &verdict, &registry().unwrap()), 1);
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
@@ -244,7 +252,8 @@ mod tests {
         // whole at-cap file was read, not merely that some
         // other failure lacked the cap phrase.
         assert_eq!(
-            value["diagnostic"], "request is not a JSON object (line 1 column 16777216)",
+            value["diagnostic"],
+            format!("request is not a JSON object (line 1 column {MAX_REQUEST_BYTES})"),
             "{text}"
         );
     }

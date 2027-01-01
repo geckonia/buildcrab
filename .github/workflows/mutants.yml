@@ -175,9 +175,8 @@ jobs:
           cache: "false"
           # Scope pool, one file per line, sized well over
           # the 8 x 12 budget so each run's rotating window
-          # fills it: 163 mutants measured with
-          # cargo mutants --list. Empty mutates the whole
-          # workspace the same way.
+          # fills it. Empty mutates the whole workspace the
+          # same way.
           files: |
             crates/buildcrab-core/src/paths.rs
             crates/buildcrab-core/src/metrics.rs
@@ -185,6 +184,12 @@ jobs:
             crates/buildcrab-backends/src/rpm/failure.rs
             crates/buildcrab-backends/src/rpm/plan.rs
             crates/buildcrab-backends/src/rpm/buildconfig.rs
+            crates/buildcrab-core/src/declaration.rs
+            crates/buildcrab-core/src/tar_xattr.rs
+            crates/buildcrab-backends/src/docker_containerinfo.rs
+            crates/buildcrab-scheduler/src/rpmmd.rs
+            crates/buildcrab-scheduler/src/signer.rs
+            crates/buildcrab-core/src/step_op.rs
       - name: Write shard counts
         if: always()
         env:

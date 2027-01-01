@@ -3631,5 +3631,42 @@ mod tests {
                 && error.to_string().contains(&file.display().to_string()),
             "{error}"
         );
+        // A post-create failure inside the shared retry —
+        // the mode pin exclusive_temp_dir runs after the
+        // create — keeps its own operation and gains the
+        // creation context, never surfacing bare.
+        let error = exclusive_temp_with(dir.path(), "probe", "directory", |candidate| {
+            Err::<(), _>(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("cannot set mode on {}: refused", candidate.display()),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot create temporary directory ")
+                && error.to_string().contains("cannot set mode on ")
+                && error
+                    .to_string()
+                    .contains(&dir.path().display().to_string()),
+            "{error}"
+        );
+        // Collision exhaustion names the creation and the
+        // parent for the file shape too, not a bare
+        // collision.
+        let error = exclusive_temp_with(dir.path(), "probe", "file", |_| {
+            Err::<(), _>(io::Error::new(io::ErrorKind::AlreadyExists, "planted"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot create temporary file in {}: temporary name collision",
+                dir.path().display()
+            )
+        );
     }
 }

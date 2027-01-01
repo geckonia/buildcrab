@@ -823,24 +823,21 @@ cp "${TMP}/outside-packaging/obs/_service" "${TMP}/outside-packaging-before"
 run_case "symlinked packaging fails" fail "$dir" "packaging is a symlink"
 cmp -s "${TMP}/outside-packaging/obs/_service" "${TMP}/outside-packaging-before" || { echo "FAIL: symlinked packaging target changed" >&2; failures=1; }
 
-# A symlinked release surface evades git grep, so it refuses: the
-# stale copy behind the link must not ride through a bump.
-dir="${TMP}/symlink-readme"
-make_fixture "$dir"
-printf 'Requires buildcrab v9.9.9.\n' > "${TMP}/outside-readme.md"
-(cd "$dir" && git rm -q README.md && ln -s "${TMP}/outside-readme.md" README.md \
-  && git add -A \
-  && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked readme")
-run_case "symlinked README fails" fail "$dir" "symlinked release surfaces"
-
-dir="${TMP}/symlink-docs"
-make_fixture "$dir"
-mkdir -p "${TMP}/outside-docs"
-printf 'Requires buildcrab v9.9.9.\n' > "${TMP}/outside-docs/design.md"
-(cd "$dir" && git rm -qr docs && ln -s "${TMP}/outside-docs" docs \
-  && git add -A \
-  && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked docs")
-run_case "symlinked docs fails" fail "$dir" "symlinked release surfaces"
+# A symlinked release surface evades git grep, so every scan
+# entry refuses: none of these paths is a named surface or
+# component, so only the scan catches them.
+while IFS='|' read -r label path; do
+  dir="${TMP}/symlink-${label// /-}"; make_fixture "$dir"
+  printf 'stale 9.9.9\n' > "${TMP}/outside-${label// /-}"
+  (cd "$dir" && git rm -qr --ignore-unmatch "$path" && ln -s "${TMP}/outside-${label// /-}" "$path" && git add -A && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked $label")
+  run_case "symlinked $label fails" fail "$dir" "symlinked release surfaces"
+done <<'CASES'
+readme|README.md
+docs|docs
+packaging spec|packaging/obs/buildcrab.spec
+completion|completions/buildcrab.bash
+script|scripts/helper.sh
+CASES
 
 dir="${TMP}/asset-subdir"
 make_fixture "$dir"

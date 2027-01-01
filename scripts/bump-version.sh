@@ -226,11 +226,13 @@ if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$core_locked_old" =~ $semver ]] \
   exit 1
 fi
 
-# Per-service srcdir count (geectl shape): split at service
-# boundaries, count occurrences in the named block, not lines;
-# two vendor srcdirs, zero audit, cannot pass file-wide.
+# One portable tag splitter for both srcdir reads (awk gsub,
+# no GNU sed escapes): tags start a line, minified included.
+service_lines() { awk '{ gsub(/<service /, "\n<service "); gsub(/<\/service>/, "\n</service>\n"); gsub(/<param name="srcdir">/, "\n<param name=\"srcdir\">"); print }' packaging/obs/_service; }
+# Per-service srcdir count (geectl shape): occurrences in
+# the named block, not lines; two vendor, zero audit fails.
 service_srcdir_count() { # service-name version
-  sed -e 's|<service |\n<service |g' -e 's|</service>|</service>\n|g' packaging/obs/_service \
+  service_lines \
     | awk -v name="$1" -v needle="<param name=\"srcdir\">buildcrab-$2.crate</param>" '
       function occ(str, n,   c, i) { c = 0; while ((i = index(str, n)) > 0) { c++; str = substr(str, i + length(n)) } return c }
       index($0, "<service name=\"" name "\"") > 0 { in_service = 1 }
@@ -247,10 +249,8 @@ require_service_srcdirs() { # version diagnostic-prefix
 }
 
 # OBS `_service`: exactly two srcdir params, one per service,
-# same X.Y.Z, or refuse. Extraction splits at each param first,
-# as one line can carry both; the param count catches extras
-# in any quoting, beside the two owned ones.
-service_srcdirs=$(sed 's|<param name="srcdir">|\n<param name="srcdir">|g' packaging/obs/_service \
+# same X.Y.Z, or refuse; the param count catches extras.
+service_srcdirs=$(service_lines \
   | sed -n 's/.*<param name="srcdir">buildcrab-\([0-9][0-9.]*\)\.crate<\/param>.*/\1/p')
 srcdir_params=$(grep -o -E 'name[[:space:]]*=[[:space:]]*.srcdir.' packaging/obs/_service | grep -c . || true)
 service_old=$(printf '%s\n' "$service_srcdirs" | head -1)

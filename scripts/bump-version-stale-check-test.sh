@@ -236,8 +236,8 @@ floor_case() {
   if [ "$4" = pass ]; then assert_bumped "$dir"; fi
 }
 
-# literal_case/missing_case NAME MANIFEST — literal version
-# or absent manifest fails closed before any edit.
+# literal_case NAME MANIFEST / missing_case NAME SURFACE —
+# literal version or absent surface fails closed pre-edit.
 literal_case() {
   local dir="${TMP}/$1"
   make_fixture "$dir"
@@ -295,7 +295,8 @@ else
 fi
 
 # A stale copy on any release surface fails.
-for surface in README.md docs/design.md scripts/deploy.sh; do
+for surface in README.md docs/design.md scripts/deploy.sh \
+  packaging/obs/buildcrab.spec; do
   dir="${TMP}/stale-$(printf '%s' "$surface" | tr / -)"
   make_fixture "$dir"
   mkdir -p "$dir/$(dirname "$surface")"
@@ -721,7 +722,7 @@ fi
 # content survives byte for byte.
 for surface in Cargo.toml crates/buildcrab/Cargo.toml \
   crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
+  crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service; do
   dir="${TMP}/ignored-surface-$(printf '%s' "$surface" | tr '/' '_')"
   make_fixture "$dir"
   printf '%s\n' "$surface" > "$dir/.gitignore"
@@ -743,17 +744,8 @@ done
 
 # A missing surface refuses with a clear diagnostic, not a raw
 # tool error.
-dir="${TMP}/missing-lock"
-make_fixture "$dir"
-(cd "$dir" && git rm -q Cargo.lock \
-  && git -c user.name=test -c user.email=test@example.com commit -qm "no lock")
-run_case "missing lockfile fails" fail "$dir" "refusing to bump: Cargo.lock is missing or not a regular file"
-
-dir="${TMP}/missing-manifest"
-make_fixture "$dir"
-(cd "$dir" && git rm -q crates/buildcrab-core/Cargo.toml \
-  && git -c user.name=test -c user.email=test@example.com commit -qm "no core manifest")
-run_case "missing member manifest fails" fail "$dir" "refusing to bump: crates/buildcrab-core/Cargo.toml is missing or not a regular file"
+missing_case "missing lockfile fails" Cargo.lock
+missing_case "missing member manifest fails" crates/buildcrab-core/Cargo.toml
 
 # A symlinked asset is never written through, and a subdirectory
 # under the flat asset directories refuses clearly; both survive.
@@ -779,7 +771,7 @@ fi
 # and the link itself both survive the refusal unchanged.
 for surface in Cargo.toml crates/buildcrab/Cargo.toml \
   crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
+  crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service; do
   dir="${TMP}/symlink-surface-$(printf '%s' "$surface" | tr '/' '_')"
   make_fixture "$dir"
   target="${TMP}/symlink-target-$(printf '%s' "$surface" | tr '/' '_')"
@@ -822,6 +814,14 @@ else
   sed 's/^/  /' "$out" >&2
   failures=1
 fi
+
+# The packaging component likewise: never written through.
+dir="${TMP}/symlink-packaging"; make_fixture "$dir"
+mkdir -p "${TMP}/outside-packaging"; cp -a "$dir/packaging/obs" "${TMP}/outside-packaging/"
+(cd "$dir" && git rm -qr packaging && ln -s "${TMP}/outside-packaging" packaging && git add -A && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked packaging")
+cp "${TMP}/outside-packaging/obs/_service" "${TMP}/outside-packaging-before"
+run_case "symlinked packaging fails" fail "$dir" "packaging is a symlink"
+cmp -s "${TMP}/outside-packaging/obs/_service" "${TMP}/outside-packaging-before" || { echo "FAIL: symlinked packaging target changed" >&2; failures=1; }
 
 # A symlinked release surface evades git grep, so it refuses: the
 # stale copy behind the link must not ride through a bump.
@@ -910,11 +910,13 @@ fi
 service_case() { # NAME V1 V2 EXPECT DIAG
   local dir="${TMP}/$1"; make_fixture "$dir"
   write_service "$dir/packaging/obs/_service" "$2" "$3"
+  require_fixture_value "$1" "$(grep -o 'buildcrab-[0-9.]*\.crate' "$dir/packaging/obs/_service" | tr '\n' ' ')" "buildcrab-$2.crate buildcrab-$3.crate " "packaging/obs/_service srcdirs" || return 0
   plant "$dir" "$1"; run_case "$1" "$4" "$dir" "$5"
   if [ "$4" = pass ]; then assert_bumped "$dir"; fi
 }
 service_case service-lagging 9.9.8 9.9.8 pass ""
 service_case service-ahead 9.9.10 9.9.10 fail "packaging/obs/_service srcdir 9.9.10 is ahead of the manifest version 9.9.9"
+service_case service-ahead-of-target 9.9.11 9.9.11 fail "refusing to downgrade packaging/obs/_service srcdir from 9.9.11 to 9.9.10"
 service_case service-mismatched 9.9.8 9.9.9 fail "no two matching X.Y.Z srcdir crate names in packaging/obs/_service"
 # Per-service, not file-wide: two vendor, no audit srcdir.
 dir="${TMP}/service-two-vendor"; make_fixture "$dir"
@@ -928,9 +930,7 @@ plant "$dir" extra-srcdir; run_case service-extra-srcdir fail "$dir" "no two mat
 dir="${TMP}/service-minified"; make_fixture "$dir"
 printf '<services><service name="cargo_vendor" mode="manual"><param name="srcdir">buildcrab-9.9.9.crate</param></service><service name="cargo_audit" mode="manual"><param name="srcdir">buildcrab-9.9.9.crate</param></service></services>\n' > "$dir/packaging/obs/_service"
 plant "$dir" minified; run_case service-minified pass "$dir" ""; assert_bumped "$dir"
-dir="${TMP}/service-missing"; make_fixture "$dir"
-(cd "$dir" && git rm -q packaging/obs/_service && git -c user.name=test -c user.email=test@example.com commit -qm missing)
-run_case "missing _service fails" fail "$dir" "refusing to bump: packaging/obs/_service is missing or not a regular file"
+missing_case "missing _service fails" packaging/obs/_service
 
 # The real tree bumps clean to the next patch, asset set
 # unchanged. Version derived from the tree, never written here.

@@ -458,6 +458,86 @@ mod tests {
     }
 
     #[test]
+    fn derived_names_carry_the_stable_hash_suffix() {
+        // The suffix is a wire contract: scrapers key on
+        // the rendered name, so the hash of the original
+        // spelling must not drift. A doubled separator
+        // collapses to one in the normalized form.
+        let metrics = Metrics::new();
+        metrics.increment("builds.demo ok");
+        metrics.increment("builds.demo  ok");
+        let names: Vec<String> = metrics
+            .snapshot()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "builds.demo_ok.xe97c684e21666b09",
+                "builds.demo_ok.xf1105dc18184068f",
+            ]
+        );
+    }
+
+    #[test]
+    fn numbered_suffix_skips_every_claimed_name() {
+        // Claim the variant's derived name, its hashed
+        // fallback, and the first two numbered fallbacks
+        // with literal recordings: the variant then takes
+        // the next numbered suffix, in either recording
+        // order.
+        let probe = Metrics::new();
+        probe.increment("builds.demo ok");
+        let derived = probe.snapshot()[0].name.clone();
+        let probe = Metrics::new();
+        probe.increment("builds.demo ok");
+        probe.increment("builds.demo ok");
+        probe.increment(&derived);
+        let hashed = probe
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.counter.count == 2)
+            .unwrap()
+            .name;
+        let literals = [
+            derived.clone(),
+            hashed,
+            format!("{derived}.2"),
+            format!("{derived}.3"),
+        ];
+        let build = |variant_first: bool| {
+            let metrics = Metrics::new();
+            let record_variant = |metrics: &Metrics| {
+                metrics.increment("builds.demo ok");
+                metrics.increment("builds.demo ok");
+            };
+            if variant_first {
+                record_variant(&metrics);
+            }
+            for literal in &literals {
+                metrics.increment(literal);
+            }
+            if !variant_first {
+                record_variant(&metrics);
+            }
+            metrics.snapshot()
+        };
+        let forward = build(true);
+        assert_eq!(forward, build(false));
+        assert_eq!(forward.len(), literals.len() + 1);
+        let variant = forward
+            .iter()
+            .find(|entry| entry.counter.count == 2)
+            .unwrap();
+        assert_eq!(variant.name, format!("{derived}.4"));
+        for literal in &literals {
+            let entry = forward.iter().find(|entry| &entry.name == literal).unwrap();
+            assert_eq!(entry.counter.count, 1, "{entry:?}");
+        }
+    }
+
+    #[test]
     fn stage_metric_names_match_stage_names() {
         assert_eq!(stage_metric(crate::Stage::Init), "stage.init");
         assert_eq!(stage_metric(crate::Stage::Build), "stage.build");

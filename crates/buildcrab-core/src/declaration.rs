@@ -145,6 +145,8 @@ mod tests {
 
     #[test]
     fn dispositions_carry_supply_and_placement() {
+        assert_eq!(AuxiliaryPackages::Source.name(), "source");
+        assert_eq!(AuxiliaryPackages::Debug.name(), "debug");
         assert!(!MediumDisposition::Dropped.caller_supplies());
         assert!(!MediumDisposition::Dropped.links());
         assert!(MediumDisposition::SuppliedUnlinked.caller_supplies());

@@ -186,3 +186,54 @@ pub(crate) fn validate_name(field: &'static str, value: &str) -> Result<(), Sche
     }
     Ok(())
 }
+
+/// Whether a parsed rich dependency is a boolean tree over
+/// plain capability leaves: macro-bearing, negated,
+/// depreferred, namespace, locale, split-provides, and
+/// other-provider leaves are recorded grammar the metadata
+/// writers do not judge, never boolean leaves here. A colon
+/// inside a bracketed capability name (`perl(Net::FTP)`) is
+/// part of that name; a colon outside brackets is a
+/// namespace spelling, refused as a boolean leaf.
+pub(crate) fn boolean_shape(rich: &RichDependency) -> bool {
+    fn plain_leaf(name: &str) -> bool {
+        let mut depth = 0usize;
+        for c in name.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    let Some(next) = depth.checked_sub(1) else {
+                        return false;
+                    };
+                    depth = next;
+                }
+                ':' if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        depth == 0
+    }
+    match rich {
+        RichDependency::Capability(capability) => plain_leaf(&capability.name),
+        RichDependency::Group(inner) => boolean_shape(inner),
+        RichDependency::And(sides) | RichDependency::Or(sides) | RichDependency::With(sides) => {
+            sides.iter().all(boolean_shape)
+        }
+        RichDependency::Without(left, right) => boolean_shape(left) && boolean_shape(right),
+        RichDependency::If {
+            required,
+            trigger,
+            else_required,
+        }
+        | RichDependency::Unless {
+            required,
+            trigger,
+            else_required,
+        } => {
+            boolean_shape(required)
+                && boolean_shape(trigger)
+                && else_required.as_deref().is_none_or(boolean_shape)
+        }
+        _ => false,
+    }
+}

@@ -48,7 +48,7 @@ use opensuse_spec_model::version::Evr;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Artifact, PublishSet, SchedulerError, validate_name};
+use crate::{Artifact, PublishSet, SchedulerError, boolean_shape, validate_name};
 
 // ---------------------------------------------------------------------
 // Shared judgement
@@ -393,37 +393,6 @@ pub struct SusetagsDependency {
     /// `operator`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evr: Option<String>,
-}
-
-/// Whether a parsed rich dependency is a boolean tree over
-/// plain capability leaves: macro-bearing, negated,
-/// depreferred, namespace, locale, split-provides, and
-/// other-provider leaves are recorded grammar this surface
-/// does not judge, never boolean leaves here.
-fn boolean_shape(rich: &RichDependency) -> bool {
-    match rich {
-        RichDependency::Capability(capability) => !capability.name.contains(':'),
-        RichDependency::Group(inner) => boolean_shape(inner),
-        RichDependency::And(sides) | RichDependency::Or(sides) | RichDependency::With(sides) => {
-            sides.iter().all(boolean_shape)
-        }
-        RichDependency::Without(left, right) => boolean_shape(left) && boolean_shape(right),
-        RichDependency::If {
-            required,
-            trigger,
-            else_required,
-        }
-        | RichDependency::Unless {
-            required,
-            trigger,
-            else_required,
-        } => {
-            boolean_shape(required)
-                && boolean_shape(trigger)
-                && else_required.as_deref().is_none_or(boolean_shape)
-        }
-        _ => false,
-    }
 }
 
 impl SusetagsDependency {

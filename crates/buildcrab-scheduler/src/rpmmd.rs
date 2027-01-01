@@ -36,7 +36,7 @@ use quick_xml::escape::escape;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Artifact, PublishSet, SchedulerError, validate_name};
+use crate::{Artifact, PublishSet, SchedulerError, boolean_shape, validate_name};
 
 /// Dependency comparison operator, as rendered in `rpm:entry`
 /// `flags` attributes.
@@ -385,37 +385,6 @@ pub struct RpmmdMetadata {
     pub primary_sha256: String,
     /// Size of `primary_xml` in bytes.
     pub primary_size_bytes: u64,
-}
-
-/// Whether a parsed rich dependency is a boolean tree over
-/// plain capability leaves: macro-bearing, negated,
-/// depreferred, namespace, locale, split-provides, and
-/// other-provider leaves are recorded grammar this surface
-/// does not judge, never boolean leaves here.
-fn boolean_shape(rich: &RichDependency) -> bool {
-    match rich {
-        RichDependency::Capability(capability) => !capability.name.contains(':'),
-        RichDependency::Group(inner) => boolean_shape(inner),
-        RichDependency::And(sides) | RichDependency::Or(sides) | RichDependency::With(sides) => {
-            sides.iter().all(boolean_shape)
-        }
-        RichDependency::Without(left, right) => boolean_shape(left) && boolean_shape(right),
-        RichDependency::If {
-            required,
-            trigger,
-            else_required,
-        }
-        | RichDependency::Unless {
-            required,
-            trigger,
-            else_required,
-        } => {
-            boolean_shape(required)
-                && boolean_shape(trigger)
-                && else_required.as_deref().is_none_or(boolean_shape)
-        }
-        _ => false,
-    }
 }
 
 /// Dependency name as it rides in an `rpm:entry` `name` attribute,

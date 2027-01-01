@@ -486,6 +486,9 @@ fn boolean_dependencies_render_and_parse_back() {
     pkg.requires = vec![
         dependency("(foo or bar)"),
         dependency("(pkgA >= 3.2 or pkgB)"),
+        // A colon inside a bracketed capability name is part
+        // of the name, not a namespace spelling.
+        dependency("(perl(Net::FTP) or foo)"),
     ];
     pkg.conflicts = vec![dependency("(foo and bar)")];
     pkg.recommends = vec![dependency("(a-lang if langsupport)")];
@@ -512,7 +515,11 @@ fn boolean_dependencies_render_and_parse_back() {
     };
     assert_eq!(
         entry_names("requires"),
-        vec!["(foo or bar)", "(pkgA >= 3.2 or pkgB)"]
+        vec![
+            "(foo or bar)",
+            "(perl(Net::FTP) or foo)",
+            "(pkgA >= 3.2 or pkgB)"
+        ]
     );
     assert_eq!(entry_names("conflicts"), vec!["(foo and bar)"]);
     assert_eq!(entry_names("recommends"), vec!["(a-lang if langsupport)"]);
@@ -701,6 +708,9 @@ fn dependency_names_and_evrs_are_judged_by_the_spec_grammar() {
         "and",
         "foo%{bar}",
         "foo:bar",
+        // A colon outside brackets is a namespace spelling,
+        // never a leaf of an rpm boolean expression.
+        "(pattern:base or foo)",
         "foo=1",
     ] {
         let mut pkg = good.clone();

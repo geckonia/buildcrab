@@ -240,6 +240,13 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
         let text = value.to_string();
         assert!(!text.contains("byte cap"), "{text}");
+        // The parse refusal at the final column proves the
+        // whole at-cap file was read, not merely that some
+        // other failure lacked the cap phrase.
+        assert_eq!(
+            value["diagnostic"], "request is not a JSON object (line 1 column 16777216)",
+            "{text}"
+        );
     }
 
     #[test]

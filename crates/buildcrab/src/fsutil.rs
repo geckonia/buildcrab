@@ -12,7 +12,9 @@ use std::path::{Component, Path, PathBuf};
 /// the refusal differently and callers match on it.
 #[derive(Clone, Copy)]
 pub(crate) enum EnsureDirWording {
-    /// Executor build-ownership hand-over.
+    /// Executor build-ownership hand-over. Unix-only: the
+    /// executor hand-over surface does not exist elsewhere.
+    #[cfg(unix)]
     Ownership,
     /// OBS layout creation.
     Layout,
@@ -35,6 +37,7 @@ pub(crate) fn ensure_dir_no_symlink(
     for component in rel.components() {
         let Component::Normal(name) = component else {
             return Err(match wording {
+                #[cfg(unix)]
                 EnsureDirWording::Ownership => format!(
                     "build ownership hand-over refuses non-relative path {}",
                     rel.display()
@@ -49,6 +52,7 @@ pub(crate) fn ensure_dir_no_symlink(
         let created = match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(match wording {
+                    #[cfg(unix)]
                     EnsureDirWording::Ownership => format!(
                         "build ownership hand-over refuses symlinked path {}",
                         current.display()
@@ -62,6 +66,7 @@ pub(crate) fn ensure_dir_no_symlink(
             Ok(metadata) if metadata.is_dir() => false,
             Ok(_) => {
                 return Err(match wording {
+                    #[cfg(unix)]
                     EnsureDirWording::Ownership => format!(
                         "build ownership hand-over refuses non-directory {}",
                         current.display()
@@ -73,6 +78,7 @@ pub(crate) fn ensure_dir_no_symlink(
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 buildcrab_core::create_dir_capped(&current).map_err(|error| match wording {
+                    #[cfg(unix)]
                     EnsureDirWording::Ownership => format!(
                         "build ownership hand-over cannot create {}: {error}",
                         current.display()
@@ -85,6 +91,7 @@ pub(crate) fn ensure_dir_no_symlink(
             }
             Err(error) => {
                 return Err(match wording {
+                    #[cfg(unix)]
                     EnsureDirWording::Ownership => format!(
                         "build ownership hand-over cannot stat {}: {error}",
                         current.display()
@@ -97,6 +104,7 @@ pub(crate) fn ensure_dir_no_symlink(
         };
         buildcrab_core::ensure_root_component_mode(&prefix, &current, created, None).map_err(
             |error| match wording {
+                #[cfg(unix)]
                 EnsureDirWording::Ownership => format!(
                     "build ownership hand-over cannot set mode on {}: {error}",
                     current.display()

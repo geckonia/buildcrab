@@ -275,6 +275,28 @@ fn temp_tag(tag: &str) -> String {
 /// truncated. The caller owns removal, normally by
 /// wrapping the path in a [`TempFile`] guard.
 pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::File)> {
+    exclusive_temp_with(dir, tag, |candidate| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(candidate)
+    })
+}
+
+/// The exclusive-creation retry both temp shapes share:
+/// candidate names under `dir` until `create` succeeds,
+/// retrying only a name collision and propagating every
+/// other failure as itself, so a planted name is skipped
+/// and an unwritable directory refuses at once.
+fn exclusive_temp_with<T>(
+    dir: &Path,
+    tag: &str,
+    mut create: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tag = temp_tag(tag);
@@ -284,22 +306,15 @@ pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::Fi
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
+        match create(&candidate) {
+            Ok(created) => return Ok((candidate, created)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "temporary file name collision",
+        "temporary name collision",
     ))
 }
 
@@ -349,31 +364,15 @@ impl Drop for TempFile {
 /// `create_dir_all` over an existing name or link) at
 /// mode 0700. The caller owns removal.
 pub fn exclusive_temp_dir(parent: &Path, tag: &str) -> io::Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tag = temp_tag(tag);
-    for _ in 0..64 {
-        let candidate = parent.join(format!(
-            ".buildcrab-{tag}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                if let Err(error) = make_dir_private(&candidate) {
-                    let _ = fs::remove_dir(&candidate);
-                    return Err(error);
-                }
-                return Ok(candidate);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+    let (candidate, ()) = exclusive_temp_with(parent, tag, |candidate| {
+        fs::create_dir(candidate)?;
+        if let Err(error) = make_dir_private(candidate) {
+            let _ = fs::remove_dir(candidate);
+            return Err(error);
         }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "temporary directory name collision",
-    ))
+        Ok(())
+    })?;
+    Ok(candidate)
 }
 
 /// Whether the inode named by `path` carries
@@ -3125,6 +3124,50 @@ mod tests {
         assert!(sanitised_join(&root, "").is_err());
         assert!(sanitised_bare_join(&root, "file").is_ok());
         assert!(sanitised_bare_join(&root, "plain/file").is_err());
+        // A NUL, a dot component, an empty component and an
+        // internal `..` refuse as spellings, even where the
+        // joined path would stay inside the root.
+        for refused in [
+            "plain\0file",
+            "./file",
+            "plain/./file",
+            "plain//file",
+            "plain/",
+            "plain/../file",
+        ] {
+            assert!(
+                sanitised_join(&root, refused).is_err(),
+                "{refused:?} must refuse"
+            );
+        }
+        assert_eq!(
+            sanitised_join(&root, "plain/file").unwrap(),
+            root.join("plain/file")
+        );
+        // The final component is judged by contained_path
+        // and contained_dir: a final link out of the root
+        // refuses, one resolving inside, the root itself and
+        // a nonexistent tail below contained ancestors pass.
+        assert!(contained_path(&root, &root.join("escape")).is_err());
+        assert!(contained_dir(&root, &root.join("escape")).is_err());
+        assert!(contained_path(&root, &root.join("inside")).is_ok());
+        assert!(contained_dir(&root, &root.join("inside")).is_ok());
+        assert!(contained_path(&root, &root).is_ok());
+        assert!(contained_dir(&root, &root).is_ok());
+        assert!(contained_path(&root, &root.join("plain/gone/deep")).is_ok());
+        assert!(contained_path(&root, &outside).is_err());
+        // A dangling link resolves to nothing, not to an
+        // error; links to a directory and a file read as
+        // their targets.
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("gone"), &dangling).unwrap();
+        assert!(!symlink_target_is_dir(&dangling).unwrap());
+        assert!(symlink_target_is_dir(&root.join("inside")).unwrap());
+        let file = root.join("plain/file");
+        fs::write(&file, "x").unwrap();
+        let file_link = root.join("file-link");
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        assert!(!symlink_target_is_dir(&file_link).unwrap());
     }
 
     #[cfg(unix)]
@@ -3154,5 +3197,74 @@ mod tests {
             fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        // The tag is carried into the candidate name with
+        // every character outside ASCII alphanumerics, `-`
+        // and `_` flattened to `-` — non-ASCII letters
+        // flatten too — for files and dirs alike.
+        let (tagged, _file) = exclusive_temp_file(dir.path(), "aB3-_./ x\u{e9}\u{df}").unwrap();
+        let tagged_dir = exclusive_temp_dir(dir.path(), "aB3-_./ x\u{e9}\u{df}").unwrap();
+        for candidate in [&tagged, &tagged_dir] {
+            let name = candidate.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with(&format!(".buildcrab-aB3-_---x---{}-", std::process::id())),
+                "unexpected temp name {name}"
+            );
+        }
+        // into_path hands the armed path back and disarms:
+        // the file stands after the guard is consumed.
+        let (handed, _file) = exclusive_temp_file(dir.path(), "handed").unwrap();
+        assert_eq!(TempFile::new(handed.clone()).into_path(), handed);
+        assert!(handed.exists(), "into_path keeps the file");
+        // A creation failure that is not a name collision
+        // propagates as itself, never as a collision after
+        // retries.
+        let absent = dir.path().join("absent");
+        assert_eq!(
+            exclusive_temp_file(&absent, "probe").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            exclusive_temp_dir(&absent, "probe").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // The shared retry skips collision names, each
+        // attempt under a fresh candidate, and succeeds
+        // on the first free one.
+        let mut attempts: Vec<PathBuf> = Vec::new();
+        let (candidate, ()) = exclusive_temp_with(dir.path(), "retry", |candidate| {
+            attempts.push(candidate.to_path_buf());
+            if attempts.len() < 3 {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "planted"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(candidate, attempts[2]);
+        assert_ne!(attempts[0], attempts[1]);
+        assert_ne!(attempts[1], attempts[2]);
+        // A non-collision failure stops at once; a run of
+        // collisions exhausts the bound as a collision.
+        let mut attempts = 0;
+        assert_eq!(
+            exclusive_temp_with(dir.path(), "retry", |_| {
+                attempts += 1;
+                Err::<(), _>(io::Error::new(io::ErrorKind::PermissionDenied, "refused"))
+            })
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(attempts, 1);
+        let mut attempts = 0;
+        let exhausted = exclusive_temp_with(dir.path(), "retry", |_| {
+            attempts += 1;
+            Err::<(), _>(io::Error::new(io::ErrorKind::AlreadyExists, "planted"))
+        })
+        .unwrap_err();
+        assert_eq!(exhausted.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(exhausted.to_string(), "temporary name collision");
+        assert_eq!(attempts, 64);
     }
 }

@@ -37,6 +37,7 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
         text.as_bytes(),
         None,
         crate::fsutil::AtomicTarget::ReplaceName,
+        crate::fsutil::AtomicParent::Resolve,
     )
 }
 

@@ -33,6 +33,7 @@ use buildcrab_backends::{
     PreinstallImageBackend, ProductComposeBackend, RpmBackend,
 };
 use buildcrab_core::backend::{BackendError, Registry};
+use buildcrab_core::contract::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 
 /// The deployment executor: the binary runs as root inside
@@ -111,6 +112,11 @@ enum Surface {
         verdict: PathBuf,
     },
     Obs(Vec<String>),
+    /// OBS-surface refusal before parsing (non-UTF-8
+    /// argv): carries the message for the refusal
+    /// verdict, so a previous job success at the
+    /// worker-named verdict path never survives it.
+    ObsRefusal(String),
     /// Already handled (help, usage error); carries the exit code.
     Done(i32),
 }
@@ -181,8 +187,9 @@ fn dispatch(args: &[OsString]) -> Surface {
                 match arg.to_str() {
                     Some(arg) => text.push(arg.to_owned()),
                     None => {
-                        eprintln!("buildcrab: argument is not valid UTF-8: {arg:?}");
-                        return Surface::Done(1);
+                        let message = format!("argument is not valid UTF-8: {arg:?}");
+                        eprintln!("buildcrab: {message}");
+                        return Surface::ObsRefusal(message);
                     }
                 }
             }
@@ -218,23 +225,43 @@ pub fn run_cli_os(args: &[OsString]) -> i32 {
     if let Some(code) = executor::run_exec_helper(args) {
         return code;
     }
-    // Resolve the verdict path before dispatch so even a panic
-    // inside dispatch can write the promised verdict.
-    let verdict_path = match args.first().map(OsString::as_os_str) {
+    // Resolve the verdict surface before dispatch so
+    // even a panic inside dispatch can write the
+    // promised verdict: `run` names it in argv, the OBS
+    // surface in BUILDCRAB_VERDICT, and `info` promises
+    // no verdict at all, so a panic there never
+    // overwrites an unrelated BUILDCRAB_VERDICT. Help
+    // likewise leaves any verdict untouched.
+    enum VerdictSurface {
+        Json(PathBuf),
+        Obs,
+        None,
+    }
+    let verdict_surface = match args.first().map(OsString::as_os_str) {
         Some(first) if first == "run" => {
-            path_args(&args[1..], 2).and_then(|paths| paths.into_iter().nth(1))
+            match path_args(&args[1..], 2).and_then(|paths| paths.into_iter().nth(1)) {
+                Some(path) => VerdictSurface::Json(path),
+                None => VerdictSurface::None,
+            }
         }
-        _ => None,
+        Some(first) if first == "info" || is_help(first) => VerdictSurface::None,
+        _ => VerdictSurface::Obs,
     };
     // A panic anywhere in dispatch or execution becomes a refusal
-    // verdict on the JSON surface and exit 1, never exit 101.
+    // verdict on the promised surface and exit 1, never exit 101.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(dispatch(args))));
     match result {
         Ok(code) => code,
         Err(_) => {
             eprintln!("buildcrab: internal error; refusing");
-            if let Some(path) = &verdict_path {
-                json::write_refusal_verdict(path, "internal error; refusing");
+            match &verdict_surface {
+                VerdictSurface::Json(path) => {
+                    json::write_refusal_verdict(path, "internal error; refusing");
+                }
+                VerdictSurface::Obs => {
+                    obs::write_env_refusal("internal error; refusing", ErrorKind::Engine);
+                }
+                VerdictSurface::None => {}
             }
             1
         }
@@ -245,15 +272,27 @@ fn execute(surface: Surface) -> i32 {
     if let Surface::Done(code) = surface {
         return code;
     }
+    if let Surface::ObsRefusal(message) = &surface {
+        // An OBS parse refusal through the OBS refusal
+        // writer: InvalidRequest, and a symlinked
+        // verdict name refuses instead of being
+        // replaced.
+        obs::write_env_refusal(message, ErrorKind::InvalidRequest);
+        return 1;
+    }
     let registry = match registry() {
         Ok(registry) => registry,
         Err(error) => {
             eprintln!("buildcrab: cannot build backend registry: {error}");
-            if let Surface::Run { verdict, .. } = &surface {
-                json::write_refusal_verdict(
-                    verdict,
-                    &format!("cannot build backend registry: {error}"),
-                );
+            let message = format!("cannot build backend registry: {error}");
+            match &surface {
+                Surface::Run { verdict, .. } => {
+                    json::write_refusal_verdict(verdict, &message);
+                }
+                Surface::Obs(_) => {
+                    obs::write_env_refusal(&message, ErrorKind::Engine);
+                }
+                _ => {}
             }
             return 1;
         }
@@ -262,6 +301,8 @@ fn execute(surface: Surface) -> i32 {
         Surface::Info(path) => json::run_info(&path, &registry),
         Surface::Run { request, verdict } => json::run_run(&request, &verdict, &registry),
         Surface::Obs(args) => obs::run(&args, &registry),
+        // Handled before the registry above.
+        Surface::ObsRefusal(_) => unreachable!("refusal handled before registry"),
         Surface::Done(code) => code,
     }
 }
@@ -434,7 +475,80 @@ mod tests {
         {
             use std::os::unix::ffi::OsStringExt;
             let arg = OsString::from_vec(vec![b'-', 0xff]);
-            assert_eq!(run_cli_os(&[arg]), 1);
+            // The refusal carries its message to the
+            // verdict writer: a stale BUILDCRAB_VERDICT
+            // success must not survive it.
+            assert!(matches!(
+                dispatch(std::slice::from_ref(&arg)),
+                Surface::ObsRefusal(_)
+            ));
+            if std::env::var_os("BUILDCRAB_NON_UTF8_ARGV_CHILD").is_some() {
+                // Child: BUILDCRAB_VERDICT is set in this
+                // process environment by the parent, so the
+                // refusal verdict lands where it names.
+                assert_eq!(run_cli_os(&[arg]), 1);
+                return;
+            }
+            // The CLI itself runs only in the isolated
+            // child below: in this parent process it would
+            // read the ambient BUILDCRAB_VERDICT and could
+            // replace a developer's existing verdict. The
+            // dispatch assertion above is the parent-side
+            // pin. Child-process cases: the verdict path is
+            // read from the process environment, so only
+            // a child can carry it without racing the
+            // parallel suite.
+            let dir = tempfile::tempdir().unwrap();
+            let verdict_path = dir.path().join("verdict.json");
+            let stale = "{\"outcome\":\"success\"}\n";
+            let run_child = |path: &std::path::Path| {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tests::obs_surface_refuses_non_utf8_argv")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("BUILDCRAB_NON_UTF8_ARGV_CHILD", "1")
+                    .env("BUILDCRAB_VERDICT", path)
+                    .env_remove("BUILDCRAB_MANIFEST")
+                    .env_remove("BUILDCRAB_RPMCRAB_JSON")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "child failed: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            std::fs::write(&verdict_path, stale).unwrap();
+            run_child(&verdict_path);
+            let verdict: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&verdict_path).unwrap()).unwrap();
+            assert_eq!(verdict["outcome"], "failure", "{verdict}");
+            // An OBS parse refusal is an invalid request,
+            // not an engine failure.
+            assert_eq!(verdict["error_kind"], "invalid", "{verdict}");
+            // The diagnostic carries no `buildcrab:`
+            // prefix: that belongs to the stderr line.
+            let diagnostic = verdict["diagnostic"].as_str().unwrap_or_default();
+            assert!(
+                diagnostic.starts_with("argument is not valid UTF-8"),
+                "{verdict}"
+            );
+            // A symlinked verdict name refuses like the
+            // OBS typed writer: the link and its target
+            // stay untouched, never replaced.
+            let target = dir.path().join("target.json");
+            std::fs::write(&target, stale).unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            run_child(&link);
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), stale);
         }
     }
 }

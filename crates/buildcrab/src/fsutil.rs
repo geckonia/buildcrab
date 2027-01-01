@@ -119,17 +119,28 @@ pub(crate) fn ensure_dir_no_symlink(
 }
 
 /// How [`atomic_write_with`] judges a pre-existing target.
-pub(crate) enum AtomicTarget<'a> {
+pub(crate) enum AtomicTarget {
     /// A symlinked, directory, or other non-regular target
     /// refuses; the rename publish never destroys it.
     RefuseNonRegular,
-    /// Only a symlinked target refuses, with the caller's
-    /// message; any other name is replaced by the rename.
-    RefuseSymlink(&'a str),
     /// No target judgement: the rename replaces the target
     /// name itself and never writes through a symlink at
     /// the target.
     ReplaceName,
+}
+
+/// How [`atomic_write_with`] judges a symlinked parent
+/// directory.
+pub(crate) enum AtomicParent {
+    /// A symlinked parent refuses instead of being
+    /// written through (the OBS layout discipline).
+    RefuseSymlink,
+    /// The parent resolves through the symlink and the
+    /// rename replaces the target name itself: a verdict
+    /// must land even under a symlinked worker
+    /// directory, or a stale verdict survives the
+    /// refusal it was meant to replace.
+    Resolve,
 }
 
 /// Failure from the writer closure of [`atomic_write_with`].
@@ -156,12 +167,14 @@ pub(crate) fn atomic_write(
     path: &Path,
     bytes: &[u8],
     mode: Option<u32>,
-    target: AtomicTarget<'_>,
+    target: AtomicTarget,
+    parent: AtomicParent,
 ) -> Result<(), String> {
     atomic_write_with(
         path,
         mode,
         target,
+        parent,
         &format!("cannot write {}", path.display()),
         |file| file.write_all(bytes).map_err(AtomicWriteError::from),
     )
@@ -175,7 +188,8 @@ pub(crate) fn atomic_write(
 pub(crate) fn atomic_write_with(
     path: &Path,
     mode: Option<u32>,
-    target: AtomicTarget<'_>,
+    target: AtomicTarget,
+    parent_policy: AtomicParent,
     error_prefix: &str,
     write: impl FnOnce(&mut fs::File) -> Result<(), AtomicWriteError>,
 ) -> Result<(), String> {
@@ -202,16 +216,36 @@ pub(crate) fn atomic_write_with(
                 return Err(format!("cannot stat {}: {error}", path.display()));
             }
         },
-        AtomicTarget::RefuseSymlink(message) => {
-            if let Ok(metadata) = fs::symlink_metadata(path)
-                && metadata.file_type().is_symlink()
-            {
-                return Err((*message).to_owned());
-            }
-        }
         AtomicTarget::ReplaceName => {}
     }
     let parent = parent_dir(path);
+    let resolved;
+    let (parent, path) = match fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.file_type().is_symlink() => match parent_policy {
+            AtomicParent::RefuseSymlink => {
+                return Err(format!(
+                    "refusing to write through symlinked path {}",
+                    parent.display()
+                ));
+            }
+            AtomicParent::Resolve => {
+                let real =
+                    fs::canonicalize(parent).map_err(|error| format!("{error_prefix}: {error}"))?;
+                let Some(name) = path.file_name() else {
+                    return Err(format!("{error_prefix}: no file name"));
+                };
+                resolved = real.join(name);
+                (
+                    resolved.parent().expect("joined name has a parent"),
+                    resolved.as_path(),
+                )
+            }
+        },
+        Ok(_) => (parent, path),
+        Err(error) => {
+            return Err(format!("{error_prefix}: {error}"));
+        }
+    };
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("{error_prefix}: {error}"))?;
     write(temp.as_file_mut()).map_err(|error| match error {
@@ -234,7 +268,53 @@ pub(crate) fn atomic_write_with(
         .map_err(|error| format!("{error_prefix}: {error}"))?;
     temp.persist(path)
         .map_err(|error| format!("{error_prefix}: {}", error.error))?;
+    // The rename already published: sync the parent so a
+    // crash cannot resurrect the previous file. A parent
+    // sync the filesystem refuses (EINVAL shapes) warns
+    // instead of reporting a landed write as failed.
+    #[cfg(unix)]
+    if let Err(error) = rustix::fs::open(
+        parent,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(std::io::Error::from)
+    .and_then(|dir| dir.sync_all())
+    {
+        eprintln!(
+            "buildcrab: warning: cannot sync directory {} after writing {}: {error}",
+            escape_log_path(parent),
+            escape_log_path(path)
+        );
+    }
     Ok(())
+}
+
+/// A path rendered for a single log line: line breaks
+/// and other control characters are escaped, so a path
+/// carrying them cannot forge extra log lines. This
+/// warning is printed directly, bypassing the OBS
+/// surface's log-field sanitisation, so it escapes
+/// here at the shared layer.
+#[cfg(unix)]
+fn escape_log_path(path: &Path) -> String {
+    let mut escaped = String::new();
+    for c in path.display().to_string().chars() {
+        match c {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {
+                escaped.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// Directory the temporary file is created in: the
@@ -380,6 +460,16 @@ pub(crate) fn unescape_mountinfo(field: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn escape_log_path_keeps_one_line() {
+        assert_eq!(
+            escape_log_path(Path::new("/tmp/a\nb\rc\td\u{7}e")),
+            "/tmp/a\\nb\\rc\\td\\u{7}e"
+        );
+        assert_eq!(escape_log_path(Path::new("/plain/path")), "/plain/path");
+    }
+
     #[test]
     fn unescape_mountinfo_decodes_escaped_bytes_not_chars() {
         assert_eq!(unescape_mountinfo("/mnt/my\\040dir"), "/mnt/my dir");
@@ -461,16 +551,28 @@ mod tests {
         fs::write(&target, "previous").unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        // RefuseNonRegular and RefuseSymlink leave the
+        // RefuseNonRegular leaves the
         // link and its target standing.
-        assert!(atomic_write(&link, b"new", None, AtomicTarget::RefuseNonRegular).is_err());
-        assert_eq!(
-            atomic_write(&link, b"new", None, AtomicTarget::RefuseSymlink("refused"),).unwrap_err(),
-            "refused"
+        assert!(
+            atomic_write(
+                &link,
+                b"new",
+                None,
+                AtomicTarget::RefuseNonRegular,
+                AtomicParent::Resolve
+            )
+            .is_err()
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "previous");
         // ReplaceName replaces the link itself.
-        atomic_write(&link, b"new", None, AtomicTarget::ReplaceName).unwrap();
+        atomic_write(
+            &link,
+            b"new",
+            None,
+            AtomicTarget::ReplaceName,
+            AtomicParent::Resolve,
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&link).unwrap(), "new");
         assert_eq!(fs::read_to_string(&target).unwrap(), "previous");
         assert!(

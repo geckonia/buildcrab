@@ -422,6 +422,7 @@ dependencies = [
 name = "buildcrab"
 version = "0.1.1"
 dependencies = [
+ "buildcrab",
  "buildcrab-backends",
  "buildcrab-core",
  "clap",
@@ -466,12 +467,14 @@ dependencies = [
 name = "buildcrab-core"
 version = "0.1.1"
 dependencies = [
+ "buildcrab-core",
  "bzip2",
  "criterion",
  "flate2",
  "globset",
  "libc",
  "md-5",
+ "nix",
  "rustix",
  "ruzstd",
  "serde",

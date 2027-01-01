@@ -36,12 +36,16 @@ fn current_id(flag: &str) -> u32 {
         .unwrap()
 }
 
-/// Per-test directory holding the helper report file: a
-/// `tempfile` directory (random suffix, removed on drop), so
-/// no pre-planted symlink at a predictable path is followed.
+/// Per-test directory holding the helper report and
+/// environment files: a `tempfile` directory (random
+/// suffix, removed on drop), so no pre-planted symlink
+/// at a predictable path is followed. The helper
+/// receives both on inherited descriptors, never by
+/// path or in argv.
 struct ProbeDir {
     _temp: tempfile::TempDir,
     report: PathBuf,
+    env_file: PathBuf,
 }
 
 impl ProbeDir {
@@ -52,10 +56,22 @@ impl ProbeDir {
             .unwrap();
         let report = temp.path().join("report");
         fs::write(&report, "").unwrap();
+        let env_file = temp.path().join("env");
+        fs::write(&env_file, "").unwrap();
         ProbeDir {
             _temp: temp,
             report,
+            env_file,
         }
+    }
+
+    fn write_env(&self, entries: &[&str]) {
+        let mut bytes = Vec::new();
+        for entry in entries {
+            bytes.extend_from_slice(entry.as_bytes());
+            bytes.push(0);
+        }
+        fs::write(&self.env_file, bytes).unwrap();
     }
 
     fn path(&self) -> &Path {
@@ -69,15 +85,53 @@ impl ProbeDir {
 
 /// Run the built binary as the identity-drop helper, exactly
 /// as the executor spawns it: no step environment in the
-/// helper process, env entries carried as argv data.
+/// helper process or its argv, entries carried on an
+/// inherited descriptor beside the report descriptor.
 fn run_helper(dir: &ProbeDir, env_entries: &[&str], program: &[&str]) -> Output {
+    run_helper_as(dir, BUILD_UID, BUILD_GID, env_entries, &[], program)
+}
+
+fn run_helper_as(
+    dir: &ProbeDir,
+    uid: &str,
+    gid: &str,
+    env_entries: &[&str],
+    options: &[&str],
+    program: &[&str],
+) -> Output {
+    dir.write_env(env_entries);
+    run_helper_with_env_file(dir, uid, gid, &dir.env_file, options, program)
+}
+
+/// Open `path` without close-on-exec, so the descriptor
+/// survives into the helper exactly as the executor's
+/// handoff duplicates do. No shell prelude: the numbers
+/// travel in argv, as in production.
+fn open_inherited(path: &Path, flags: rustix::fs::OFlags) -> rustix::fd::OwnedFd {
+    rustix::fs::open(path, flags, rustix::fs::Mode::empty()).unwrap()
+}
+
+fn run_helper_with_env_file(
+    dir: &ProbeDir,
+    uid: &str,
+    gid: &str,
+    env_file: &Path,
+    options: &[&str],
+    program: &[&str],
+) -> Output {
+    use rustix::fd::AsRawFd;
+    let report = open_inherited(
+        &dir.report,
+        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::APPEND,
+    );
+    let env = open_inherited(env_file, rustix::fs::OFlags::RDONLY);
     Command::new(env!("CARGO_BIN_EXE_buildcrab"))
         .arg("--buildcrab-exec-as")
-        .arg(BUILD_UID)
-        .arg(BUILD_GID)
-        .arg(&dir.report)
-        .arg(env_entries.len().to_string())
-        .args(env_entries)
+        .arg(uid)
+        .arg(gid)
+        .arg(report.as_raw_fd().to_string())
+        .arg(env.as_raw_fd().to_string())
+        .args(options)
         .arg("--")
         .args(program)
         .env_clear()
@@ -130,13 +184,18 @@ fn step_env_is_not_live_in_the_drop_helper() {
     // root the step runs with the variable set only for
     // itself.
     let dir = ProbeDir::new("env");
+    let probe = buildcrab_core::test_helper::install_fake_helper(
+        "buildcrab-fake-exec-helper",
+        dir.path(),
+        "probe",
+    );
     let output = run_helper(
         &dir,
         &[
             "PATH=/usr/bin:/bin",
             "LD_PRELOAD=/nonexistent/buildcrab-probe.so",
         ],
-        &["sh", "-c", "echo LD_PRELOAD=$LD_PRELOAD"],
+        &[probe.to_str().unwrap()],
     );
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -176,26 +235,24 @@ fn step_cgroup_placement_and_keep_identity() {
     // its own pid already recorded there. Keep-identity
     // keeps the engine identity and groups.
     let dir = ProbeDir::new("cgroup");
+    let probe = buildcrab_core::test_helper::install_fake_helper(
+        "buildcrab-fake-exec-helper",
+        dir.path(),
+        "probe",
+    );
     let cgroup = dir.path().join("step-cgroup");
     fs::create_dir_all(&cgroup).unwrap();
     fs::write(cgroup.join("cgroup.procs"), "").unwrap();
     let uid = current_uid().to_string();
     let gid = current_gid().to_string();
-    let output = Command::new(env!("CARGO_BIN_EXE_buildcrab"))
-        .arg("--buildcrab-exec-as")
-        .arg(&uid)
-        .arg(&gid)
-        .arg(&dir.report)
-        .arg("1")
-        .arg("PATH=/usr/bin:/bin")
-        .arg("--step-cgroup")
-        .arg(&cgroup)
-        .arg("--keep-identity")
-        .arg("--")
-        .args(["sh", "-c", "echo $$; id -u"])
-        .env_clear()
-        .output()
-        .unwrap();
+    let output = run_helper_as(
+        &dir,
+        &uid,
+        &gid,
+        &["PATH=/usr/bin:/bin"],
+        &["--step-cgroup", cgroup.to_str().unwrap(), "--keep-identity"],
+        &[probe.to_str().unwrap()],
+    );
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let lines: Vec<&str> = stdout.lines().collect();
@@ -210,20 +267,18 @@ fn step_cgroup_placement_and_keep_identity() {
     // Denied placement refuses instead of running
     // uncontained: no cgroup.procs to write.
     let missing = dir.path().join("no-such-cgroup");
-    let output = Command::new(env!("CARGO_BIN_EXE_buildcrab"))
-        .arg("--buildcrab-exec-as")
-        .arg(&uid)
-        .arg(&gid)
-        .arg(&dir.report)
-        .arg("0")
-        .arg("--step-cgroup")
-        .arg(&missing)
-        .arg("--keep-identity")
-        .arg("--")
-        .args(["true"])
-        .env_clear()
-        .output()
-        .unwrap();
+    let output = run_helper_as(
+        &dir,
+        &uid,
+        &gid,
+        &[],
+        &[
+            "--step-cgroup",
+            missing.to_str().unwrap(),
+            "--keep-identity",
+        ],
+        &["true"],
+    );
     assert_eq!(output.status.code(), Some(125), "{output:?}");
     assert!(
         dir.report_text().contains("uncontained"),
@@ -245,25 +300,74 @@ fn declared_umask_sets_the_step_mask() {
     let uid = current_uid().to_string();
     let gid = current_gid().to_string();
     let created = dir.path().join("created");
-    let output = Command::new(env!("CARGO_BIN_EXE_buildcrab"))
-        .arg("--buildcrab-exec-as")
-        .arg(&uid)
-        .arg(&gid)
-        .arg(&dir.report)
-        .arg("1")
-        .arg("PATH=/usr/bin:/bin")
-        .arg("--keep-identity")
-        .arg("--umask")
-        .arg("0077")
-        .arg("--")
-        .args(["sh", "-c", &format!("umask; touch {}", created.display())])
-        .env_clear()
-        .output()
-        .unwrap();
+    let probe = buildcrab_core::test_helper::install_fake_helper(
+        "buildcrab-fake-exec-helper",
+        dir.path(),
+        "umask-probe",
+    );
+    let output = run_helper_as(
+        &dir,
+        &uid,
+        &gid,
+        &["PATH=/usr/bin:/bin"],
+        &["--keep-identity", "--umask", "0077"],
+        &[probe.to_str().unwrap(), created.to_str().unwrap()],
+    );
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(stdout.trim(), "0077", "{stdout}");
     let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "created mode {mode:04o}");
     assert_eq!(dir.report_text(), "");
+}
+
+#[test]
+fn non_regular_env_descriptor_refuses_with_report() {
+    // The carried environment must be a regular file:
+    // a character device descriptor refuses before the
+    // drop, with the refusal on the report descriptor.
+    let dir = ProbeDir::new("env-non-regular");
+    let output = run_helper_with_env_file(
+        &dir,
+        BUILD_UID,
+        BUILD_GID,
+        Path::new("/dev/null"),
+        &[],
+        &["true"],
+    );
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    let report = dir.report_text();
+    assert!(
+        report.starts_with("unsupported\t")
+            && report.contains("cannot read carried step environment")
+            && report.contains("not a regular file"),
+        "{report}"
+    );
+}
+
+#[test]
+fn oversized_env_descriptor_refuses_with_report() {
+    // An environment past the carried bound refuses
+    // before the drop instead of materialising whole.
+    let dir = ProbeDir::new("env-oversized");
+    fs::write(
+        &dir.env_file,
+        vec![b'x'; buildcrab_core::image_operation::EXEC_AS_ENV_LIMIT + 1],
+    )
+    .unwrap();
+    let output = run_helper_with_env_file(
+        &dir,
+        BUILD_UID,
+        BUILD_GID,
+        &dir.env_file.clone(),
+        &[],
+        &["true"],
+    );
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    let report = dir.report_text();
+    assert!(
+        report.starts_with("unsupported\t")
+            && report.contains("step environment exceeds the carried bound"),
+        "{report}"
+    );
 }

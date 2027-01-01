@@ -14,7 +14,13 @@
 //! static-pie release binaries for
 //! x86_64-unknown-linux-gnu and handed to the harness
 //! through BUILDCRAB_E2E_TEST_BINARY and
-//! BUILDCRAB_E2E_HELPER_BINARY.
+//! BUILDCRAB_E2E_HELPER_BINARY. The feature-gated fake
+//! identity-drop helper the corpus installs is built
+//! for the same target and release profile and handed
+//! over as BUILDCRAB_E2E_FAKE_HELPER_BINARY: neither
+//! the helper build nor the test build selects it, so
+//! on a clean target directory it would be missing
+//! (or a stale copy picked up) without this build.
 //!
 //! Named cases are validated against the ignored test list
 //! before anything runs: an unknown, partial or duplicated
@@ -67,6 +73,10 @@ struct Config {
     exclude: Option<String>,
     /// Extra environment for every child process.
     extra_env: Vec<(String, String)>,
+    /// Environment removed from every child process
+    /// before `extra_env` applies (test isolation from
+    /// ambient variables the runner itself honours).
+    env_remove: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -82,6 +92,7 @@ fn main() -> ExitCode {
         exclude: std::env::var_os("BUILDCRAB_E2E_EXCLUDE")
             .map(|value| value.to_string_lossy().into_owned()),
         extra_env: Vec::new(),
+        env_remove: Vec::new(),
     };
     match run(&config, &names) {
         Ok(code) => ExitCode::from(code),
@@ -183,7 +194,38 @@ fn run(config: &Config, names: &[String]) -> Result<u8, Failure> {
         ));
     }
 
-    let listed = list_tests(config, &test_binary, &helper_binary)?;
+    let fake_helper_binary = build_executable(
+        config,
+        &[
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "buildcrab",
+            "--features",
+            "test-helper",
+            "--bin",
+            "buildcrab-fake-exec-helper",
+            "--target",
+            TARGET,
+            "--config",
+            STATIC_CONFIG,
+            "--message-format=json",
+        ],
+        "buildcrab-fake-exec-helper",
+        false,
+    )?;
+    if !is_executable(&fake_helper_binary) {
+        return Err(Failure::message(
+            1,
+            format!(
+                "e2e-live: fake helper binary missing after build: {}",
+                fake_helper_binary.display()
+            ),
+        ));
+    }
+
+    let listed = list_tests(config, &test_binary, &helper_binary, &fake_helper_binary)?;
     let tests = parse_listed(&listed);
     if tests.is_empty() {
         return Err(Failure::message(
@@ -199,7 +241,11 @@ fn run(config: &Config, names: &[String]) -> Result<u8, Failure> {
         .args(["--ignored", "--nocapture", "--test-threads=1", "--exact"])
         .args(selected.filters())
         .current_dir(&config.root);
-    apply_env(&mut command, config, Some((&test_binary, &helper_binary)));
+    apply_env(
+        &mut command,
+        config,
+        Some((&test_binary, &helper_binary, &fake_helper_binary)),
+    );
     let status = command
         .status()
         .map_err(|error| spawn_failure(&test_binary, &error))?;
@@ -232,12 +278,17 @@ fn list_tests(
     config: &Config,
     test_binary: &Path,
     helper_binary: &Path,
+    fake_helper_binary: &Path,
 ) -> Result<String, Failure> {
     let mut command = Command::new(test_binary);
     command
         .args(["--ignored", "--list"])
         .current_dir(&config.root);
-    apply_env(&mut command, config, Some((test_binary, helper_binary)));
+    apply_env(
+        &mut command,
+        config,
+        Some((test_binary, helper_binary, fake_helper_binary)),
+    );
     let output = output_with_inherited_stderr(&mut command)
         .map_err(|error| spawn_failure(test_binary, &error))?;
     if !output.status.success() {
@@ -261,14 +312,18 @@ fn output_with_inherited_stderr(command: &mut Command) -> std::io::Result<std::p
         .output()
 }
 
-fn apply_env(command: &mut Command, config: &Config, binaries: Option<(&Path, &Path)>) {
+fn apply_env(command: &mut Command, config: &Config, binaries: Option<(&Path, &Path, &Path)>) {
+    for key in &config.env_remove {
+        command.env_remove(key);
+    }
     for (key, value) in &config.extra_env {
         command.env(key, value);
     }
-    if let Some((test_binary, helper_binary)) = binaries {
+    if let Some((test_binary, helper_binary, fake_helper_binary)) = binaries {
         command
             .env("BUILDCRAB_E2E_TEST_BINARY", test_binary)
-            .env("BUILDCRAB_E2E_HELPER_BINARY", helper_binary);
+            .env("BUILDCRAB_E2E_HELPER_BINARY", helper_binary)
+            .env("BUILDCRAB_E2E_FAKE_HELPER_BINARY", fake_helper_binary);
     }
 }
 
@@ -734,6 +789,17 @@ fn cargo_stub(args: &[String]) -> i32 {
     );
     let release = target_root.join("x86_64-unknown-linux-gnu/release");
     let (expected, name, test_profile, dest) = match args.first().map(String::as_str) {
+        Some("build") if args.iter().any(|arg| arg == "test-helper") => (
+            vec![
+                "build", "--locked", "--release", "-p", "buildcrab", "--features",
+                "test-helper", "--bin", "buildcrab-fake-exec-helper", "--target",
+                "x86_64-unknown-linux-gnu", "--config", static_config,
+                "--message-format=json",
+            ],
+            "buildcrab-fake-exec-helper",
+            false,
+            release.join("buildcrab-fake-exec-helper"),
+        ),
         Some("build") => (
             vec![
                 "build", "--locked", "--release", "-p", "buildcrab", "--bin",
@@ -810,9 +876,10 @@ fn test_stub(args: &[String]) -> i32 {
     append(
         &std::env::var("E2E_STUB_ENV_LOG").expect("E2E_STUB_ENV_LOG"),
         &format!(
-            "helper={}\ntest={}\n",
+            "helper={}\ntest={}\nfake={}\n",
             std::env::var("BUILDCRAB_E2E_HELPER_BINARY").unwrap_or_default(),
-            std::env::var("BUILDCRAB_E2E_TEST_BINARY").unwrap_or_default()
+            std::env::var("BUILDCRAB_E2E_TEST_BINARY").unwrap_or_default(),
+            std::env::var("BUILDCRAB_E2E_FAKE_HELPER_BINARY").unwrap_or_default()
         ),
     );
     println!("stub run: {}", args.join(" "));
@@ -919,6 +986,12 @@ fn append(path: &str, text: &str) {
                     arch: "x86_64".to_owned(),
                     exclude: exclude.map(str::to_owned),
                     extra_env,
+                    // The stub honours CARGO_TARGET_DIR
+                    // like cargo; an ambient value must
+                    // not leak into cases that do not set
+                    // it (extra_env re-adds it where a
+                    // case names it).
+                    env_remove: vec!["CARGO_TARGET_DIR".to_owned()],
                 };
                 let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
                 match super::super::run(&config, &names) {
@@ -1125,7 +1198,9 @@ fn append(path: &str, text: &str) {
             assert_eq!(
                 harness.env_log(),
                 Some(format!(
-                    "helper={}/{release}/buildcrab\ntest={}/{release}/deps/live_e2e-stub",
+                    "helper={}/{release}/buildcrab\ntest={}/{release}/deps/live_e2e-stub\n\
+                     fake={}/{release}/buildcrab-fake-exec-helper",
+                    custom.display(),
                     custom.display(),
                     custom.display()
                 ))
@@ -1137,7 +1212,9 @@ fn append(path: &str, text: &str) {
                 harness.env_log(),
                 Some(format!(
                     "helper={}/target/{release}/buildcrab\n\
-                     test={}/target/{release}/deps/live_e2e-stub",
+                     test={}/target/{release}/deps/live_e2e-stub\n\
+                     fake={}/target/{release}/buildcrab-fake-exec-helper",
+                    harness.root.display(),
                     harness.root.display(),
                     harness.root.display()
                 ))

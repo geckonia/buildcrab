@@ -47,9 +47,30 @@ libc = "0.2"
 # Descriptor-relative no-follow opens for the tar xattr
 # ordering traversal; unsafe_code is forbidden workspace-wide.
 rustix = { version = "1", features = ["fs", "process"] }
+# Safe close wrapper for the fake helper's inherited
+# handoff descriptors (test-helper only, never in the
+# shipped library): rustix close is unsafe and
+# unsafe_code is forbidden workspace-wide.
+nix = { version = "0.32", default-features = false, optional = true }
 
+
+[features]
+# Test-only fake identity-drop helper (see
+# src/test_helper.rs), built as an example target so
+# `cargo test` produces a plain binary unit tests can
+# install. Never a default: the shipped library and
+# any installed binary carry no fake helper.
+test-helper = ["dep:nix"]
+
+[[example]]
+name = "buildcrab-core-fake-exec-helper"
+path = "examples/buildcrab-core-fake-exec-helper.rs"
+required-features = ["test-helper"]
 
 [dev-dependencies]
+# Self dev-dependency so `cargo test` builds the
+# feature-gated fake helper beside the test binary.
+buildcrab-core = { path = ".", features = ["test-helper"] }
 criterion = "0.8.2"
 tempfile = "3"
 

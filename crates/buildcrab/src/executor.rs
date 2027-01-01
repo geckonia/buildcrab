@@ -44,8 +44,9 @@
 //! standard library's `groups` setter is unstable and
 //! `unsafe_code` is forbidden in this workspace, so the helper
 //! process is the safe sequence point: step environment reaches
-//! it as argv data, applied only after the drop, so no step
-//! environment (loader variables included) is ever live in a
+//! it on an inherited descriptor, applied only after the
+//! drop, so no step environment (loader variables included)
+//! is ever live in a
 //! root helper. Any denied step of the sequence — including a
 //! rootless user namespace whose gid_map setup denies
 //! `setgroups` — refuses as
@@ -2270,8 +2271,9 @@ impl StepExecutor for RootExecutor {
             resolved_env.push((key.clone(), resolved));
         }
         // Step environment, applied to the step program only.
-        // On the helper path it travels as argv data and is set
-        // after the identity drop, never in the helper process.
+        // On the helper path it travels on an inherited
+        // descriptor and is set after the identity drop,
+        // never in argv and never in the helper process.
         let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
         // Chrooted steps see the stock in-root PATH, never
         // the host PATH: a relative or empty host entry
@@ -2409,7 +2411,7 @@ impl StepExecutor for RootExecutor {
         #[cfg(not(unix))]
         let same_identity = true;
         #[cfg(target_os = "linux")]
-        let mut denial_file: Option<tempfile::NamedTempFile> = None;
+        let mut denial_file: Option<buildcrab_core::image_operation::ExecAsHandoff> = None;
         // Scriptlet-capable install steps run rpm/dpkg
         // scriptlets chrooted into the root by the package
         // tool itself; stock init_buildsystem mounts /proc
@@ -2487,29 +2489,29 @@ impl StepExecutor for RootExecutor {
                         }
                     )));
                 };
-                let denial = match tempfile::NamedTempFile::new() {
-                    Ok(denial) => denial,
-                    Err(error) => {
-                        abort_capture();
-                        return Err(ExecutorError::other(format!(
-                            "cannot create identity-drop report file for step {:?}: {error}",
-                            step.id
-                        )));
-                    }
-                };
-                command = Command::new(helper);
-                command
-                    .arg(EXEC_AS_TOKEN)
-                    .arg(uid.to_string())
-                    .arg(gid.to_string())
-                    .arg(denial.path())
-                    .arg(env.len().to_string());
-                for (key, value) in &env {
-                    let mut entry = key.clone();
-                    entry.push("=");
-                    entry.push(value);
-                    command.arg(entry);
-                }
+                // Environment and refusal report travel on
+                // inherited descriptors, never in argv
+                // (world-readable through /proc cmdline)
+                // and never by a path another identity
+                // could swap before the helper opens it.
+                let env_entries: Vec<(OsString, OsString)> = env.into_iter().collect();
+                let (helper_command, denial) =
+                    match buildcrab_core::image_operation::exec_as_command(
+                        helper,
+                        uid,
+                        gid,
+                        &env_entries,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            abort_capture();
+                            return Err(ExecutorError::other(format!(
+                                "cannot prepare identity-drop handoff for step {:?}: {error}",
+                                step.id
+                            )));
+                        }
+                    };
+                command = helper_command;
                 if let Some(cgroup) = &step_cgroup {
                     command.arg("--step-cgroup").arg(cgroup.dir());
                 }
@@ -2539,7 +2541,7 @@ impl StepExecutor for RootExecutor {
                 command.arg("--").arg(effective.program());
                 command.args(&args);
                 // No step environment in the helper: it applies the
-                // argv-carried environment after dropping identity.
+                // descriptor-carried environment after dropping identity.
                 command.env_clear();
                 denial_file = Some(denial);
             }
@@ -2578,7 +2580,12 @@ impl StepExecutor for RootExecutor {
             (Some(_), None) => true,
             (None, _) => false,
         };
-        let mut child = match spawn_retry_busy_until(&mut command, retry_deadline) {
+        let spawn_result = spawn_retry_busy_until(&mut command, retry_deadline);
+        #[cfg(target_os = "linux")]
+        if let Some(denial) = &mut denial_file {
+            denial.close_inherited();
+        }
+        let mut child = match spawn_result {
             Ok(child) => child,
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -2760,22 +2767,15 @@ impl StepExecutor for RootExecutor {
         // permission on it. That is an executor refusal, never
         // a step outcome with the helper's exit code.
         #[cfg(target_os = "linux")]
-        if let Some(denial) = &denial_file {
-            // The report is one short line the helper writes;
-            // read it capped so a step that found the path
-            // cannot materialise an unbounded file here.
-            // Lossy, so invalid UTF-8 or a multi-byte
-            // character split at the cap cannot discard the
-            // whole refusal kind/message prefix.
-            let report = std::fs::File::open(denial.path())
-                .and_then(|file| {
-                    use std::io::Read;
-                    let mut bytes = Vec::new();
-                    file.take(64 * 1024).read_to_end(&mut bytes)?;
-                    Ok(bytes)
-                })
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default();
+        if let Some(denial) = &mut denial_file {
+            // The report is one short line the helper
+            // writes; read it capped through the created
+            // handle, never by reopening a path a step
+            // could have swapped for a forged report or a
+            // blocking FIFO. Lossy, so invalid UTF-8 or a
+            // multi-byte character split at the cap cannot
+            // discard the whole refusal kind/message prefix.
+            let report = denial.report();
             if let Some((kind, message)) = report.split_once('\t') {
                 let message = message.trim_end().to_owned();
                 // A failed exec beside a declared
@@ -2876,15 +2876,16 @@ fn collect_late(
 
 /// Identity-drop helper entry: this binary re-executed by
 /// [`RootExecutor`] as `--buildcrab-exec-as <uid> <gid>
-/// <report-file> <env-count> <KEY=VALUE>... -- <program>
-/// [args...]`. Runs the drop sequence, applies the carried
-/// environment, and execs the program; it never returns on
-/// success. A denied sequence or failed exec is written to the
-/// report file (opened before the drop) as
-/// `<kind>\t<message>` and exits 125, so the executor reports
-/// a refusal instead of a step outcome. Returns `None` when
-/// `args` does not select the helper. The drop is Linux-only;
-/// elsewhere the token refuses with exit 125.
+/// <report-fd> <env-fd> [options] -- <program> [args...]`.
+/// Runs the drop sequence, applies the environment carried
+/// on the descriptor, and execs the program; it never
+/// returns on success. A denied sequence or failed exec is
+/// written to the report descriptor (opened before the
+/// drop) as `<kind>\t<message>` and exits 125, so the
+/// executor reports a refusal instead of a step outcome.
+/// Returns `None` when `args` does not select the helper.
+/// The drop is Linux-only; elsewhere the token refuses
+/// with exit 125.
 pub(crate) fn run_exec_helper(args: &[OsString]) -> Option<i32> {
     if args.first().map(OsString::as_os_str) != Some(std::ffi::OsStr::new(EXEC_AS_TOKEN)) {
         return None;
@@ -2903,6 +2904,27 @@ pub(crate) fn run_exec_helper(args: &[OsString]) -> Option<i32> {
     }
 }
 
+/// Open a carried descriptor through /proc without
+/// blocking: a FIFO descriptor with no peer refuses
+/// instead of hanging the helper, and only a regular
+/// file is a carried report/environment.
+#[cfg(target_os = "linux")]
+fn open_carried(fd: i32, append: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(!append)
+        .append(append)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(format!("/proc/self/fd/{fd}"))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "carried descriptor is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(target_os = "linux")]
 fn exec_helper(args: &[OsString]) -> i32 {
     use std::io::Write;
@@ -2912,20 +2934,25 @@ fn exec_helper(args: &[OsString]) -> i32 {
         arg.and_then(|arg| arg.to_str())
             .and_then(|arg| arg.parse::<u32>().ok())
     };
-    let (Some(uid), Some(gid), Some(report_path), Some(env_count)) = (
+    let parse_fd = |arg: Option<&OsString>| {
+        arg.and_then(|arg| arg.to_str())
+            .and_then(|arg| arg.parse::<i32>().ok())
+            .filter(|fd| *fd > 2)
+    };
+    let (Some(uid), Some(gid), Some(report_fd), Some(env_fd)) = (
         parse_id(args.first()),
         parse_id(args.get(1)),
-        args.get(2),
-        parse_id(args.get(3)).map(|count| count as usize),
+        parse_fd(args.get(2)),
+        parse_fd(args.get(3)),
     ) else {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} invocation");
         return 125;
     };
-    let Some(env_entries) = args.get(4..4 + env_count) else {
-        eprintln!("unsupported: malformed {EXEC_AS_TOKEN} environment");
+    if report_fd == env_fd {
+        eprintln!("unsupported: malformed {EXEC_AS_TOKEN} descriptors");
         return 125;
-    };
-    let Some(rest) = args.get(4 + env_count..) else {
+    }
+    let Some(rest) = args.get(4..) else {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
         return 125;
     };
@@ -2998,14 +3025,54 @@ fn exec_helper(args: &[OsString]) -> i32 {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
         return 125;
     }
-    // Open the report before dropping: the descriptor stays
-    // writable after the drop and closes on exec
-    // (`O_CLOEXEC`), so the step program cannot forge a report.
-    let mut report = match std::fs::OpenOptions::new().append(true).open(report_path) {
+    // Open the report through the inherited descriptor
+    // before dropping: the new handle stays writable after
+    // the drop and closes on exec (`O_CLOEXEC`), so the
+    // step program cannot forge a report. The inherited
+    // numbers close here, before any chroot hides /proc
+    // and before exec could leak them to the step.
+    let mut report = match open_carried(report_fd, true) {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("cannot open identity-drop report file: {error}");
+            eprintln!("cannot open identity-drop report descriptor: {error}");
             return 125;
+        }
+    };
+    // Read the carried environment whole (bounded) before
+    // the chroot/drop: NUL-separated KEY=VALUE entries on
+    // the descriptor, never argv a neighbouring identity
+    // could read through /proc cmdline.
+    let env_entries: Vec<OsString> = {
+        use std::io::Read as _;
+        use std::os::unix::ffi::OsStringExt as _;
+        let read = open_carried(env_fd, false).and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(buildcrab_core::image_operation::EXEC_AS_ENV_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let _ = nix::unistd::close(report_fd);
+        let _ = nix::unistd::close(env_fd);
+        match read {
+            Ok(bytes) if bytes.len() <= buildcrab_core::image_operation::EXEC_AS_ENV_LIMIT => bytes
+                .split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| OsString::from_vec(entry.to_vec()))
+                .collect(),
+            Ok(_) => {
+                let _ = writeln!(
+                    report,
+                    "unsupported\tunsupported: step environment exceeds the carried bound"
+                );
+                return 125;
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    report,
+                    "unsupported\tunsupported: cannot read carried step environment: {error}"
+                );
+                return 125;
+            }
         }
     };
     // Place this process in the step cgroup before any
@@ -3089,9 +3156,13 @@ fn exec_helper(args: &[OsString]) -> i32 {
     }
     let mut command = Command::new(program);
     command.args(&rest[2..]).env_clear();
-    for entry in env_entries {
+    for entry in &env_entries {
         let bytes = entry.as_os_str().as_bytes();
-        let Some(split) = bytes.iter().position(|byte| *byte == b'=') else {
+        let Some(split) = bytes
+            .iter()
+            .position(|byte| *byte == b'=')
+            .filter(|split| *split > 0)
+        else {
             let _ = writeln!(
                 report,
                 "unsupported\tunsupported: malformed step environment entry"
@@ -4966,30 +5037,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn identity_change_refusal_is_unsupported_and_step_env_stays_argv() {
+    fn identity_change_refusal_is_unsupported_and_step_env_stays_off_argv() {
         // The executor side of the identity drop: a differing
-        // identity runs through the helper with step env as
-        // argv data (never live in the helper process), and a
-        // helper refusal report maps to Unsupported naming the
-        // construct, even with an invalid UTF-8 byte in the
-        // report (read lossily, never discarded whole).
+        // identity runs through the helper with step env on
+        // an inherited descriptor (never in argv, never live
+        // in the helper process), and a helper refusal report
+        // maps to Unsupported naming the construct, even with
+        // an invalid UTF-8 byte in the report (read lossily,
+        // never discarded whole).
         // tests/executor_helper.rs covers the
         // real binary's drop, where Cargo builds the
-        // matching binary for the test.
-        use std::os::unix::fs::PermissionsExt;
-
+        // matching binary for the test. The fake helper
+        // is the feature-gated Rust binary installed
+        // under its refuse mode name: it records argv,
+        // its own environment, and the carried
+        // environment beside itself, then refuses.
         let dir = tempfile::tempdir().unwrap();
-        let helper = dir.path().join("fake-helper.sh");
-        std::fs::write(
-            &helper,
-            "#!/bin/sh\n\
-             printf '%s\\n' \"$@\" > helper-argv.txt\n\
-             env > helper-env.txt\n\
-             printf 'unsupported\\tunsupported: setgroups([]) denied probe \\377\\n' > \"$4\"\n\
-             exit 125\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = buildcrab_core::test_helper::install_fake_helper(
+            "buildcrab-fake-exec-helper",
+            dir.path(),
+            "refuse-helper",
+        );
         // An identity differing from the test process, so the
         // helper path is taken on every runner.
         let (uid, gid) = (current_id("-u") + 1, current_id("-g") + 1);
@@ -5000,11 +5068,10 @@ mod tests {
             gid,
         )
         .with_helper_program(helper);
-        let build_step =
-            step("sh", &["-c", "echo step-ran"]).with_env(std::collections::BTreeMap::from([(
-                "LD_PRELOAD".to_owned(),
-                "/nonexistent/buildcrab-probe.so".into(),
-            )]));
+        let build_step = step("true", &[]).with_env(std::collections::BTreeMap::from([(
+            "LD_PRELOAD".to_owned(),
+            "/nonexistent/buildcrab-probe.so".into(),
+        )]));
         let error = executor.run_step(&build_step, None).unwrap_err();
         assert_eq!(error.kind, ExecutorErrorKind::Unsupported, "{error}");
         assert!(error.message.contains("setgroups"), "{}", error.message);
@@ -5013,18 +5080,118 @@ mod tests {
         assert_eq!(lines[0], EXEC_AS_TOKEN);
         assert_eq!(lines[1], uid.to_string());
         assert_eq!(lines[2], gid.to_string());
-        // lines[3] is the report file, lines[4] the env count.
-        let env_count: usize = lines[4].parse().unwrap();
-        let env_entries = &lines[5..5 + env_count];
+        // lines[3] and lines[4] are the report and env
+        // descriptor numbers; the env entry itself must
+        // not appear in argv.
+        let report_fd: i32 = lines[3].parse().expect("report descriptor number");
+        let env_fd: i32 = lines[4].parse().expect("env descriptor number");
         assert!(
-            env_entries.contains(&"LD_PRELOAD=/nonexistent/buildcrab-probe.so"),
-            "{argv}"
+            report_fd > 2 && env_fd > 2 && report_fd != env_fd,
+            "descriptors above the standard three and distinct: {argv}"
         );
-        assert_eq!(&lines[5 + env_count..], ["--", "sh", "-c", "echo step-ran"]);
+        assert!(
+            !argv.contains("LD_PRELOAD"),
+            "step env leaked into helper argv: {argv}"
+        );
+        let carried = std::fs::read_to_string(dir.path().join("helper-carried-env.txt")).unwrap();
+        assert!(
+            carried.contains("LD_PRELOAD=/nonexistent/buildcrab-probe.so"),
+            "env entry carried on the descriptor: {carried}"
+        );
+        assert_eq!(&lines[5..], ["--", "true"]);
         let helper_env = std::fs::read_to_string(dir.path().join("helper-env.txt")).unwrap();
         assert!(
             !helper_env.contains("LD_PRELOAD"),
             "step env was live in the helper: {helper_env}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_handoff_descriptors_stay_above_closed_standard() {
+        // With all three standard descriptors closed, a
+        // plain duplicate of the handoff files would land
+        // on 0..=2, which the helper refuses as malformed;
+        // the handoff retry must land both inherited
+        // descriptors above 2 and distinct. Closing the
+        // standard descriptors is process-global, so the
+        // shape runs in a child test process reporting
+        // through a file opened before the close.
+        if let Some(result) = std::env::var_os("BUILDCRAB_CLOSED_STD_CHILD") {
+            use std::io::Write as _;
+            let mut out = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&result)
+                .unwrap();
+            for fd in [0, 1, 2] {
+                nix::unistd::close(fd).unwrap();
+            }
+            let env = vec![(OsString::from("MARKER"), OsString::from("yes"))];
+            let (command, mut handoff) = buildcrab_core::image_operation::exec_as_command(
+                Path::new("/bin/true"),
+                0,
+                0,
+                &env,
+            )
+            .unwrap();
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            writeln!(out, "{} {}", args[3], args[4]).unwrap();
+            handoff.close_inherited();
+            drop(handoff);
+            // Restore the standard descriptors before
+            // returning: the test harness prints its
+            // verdict on stdout, and a closed stdout
+            // fails the child after the assertion has
+            // already passed. Each /dev/null open takes
+            // the lowest free descriptor, refilling
+            // 0, 1 and 2 in order.
+            let _restored: Vec<std::fs::File> = (0..3)
+                .map(|_| {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("/dev/null")
+                        .unwrap()
+                })
+                .collect();
+            // Leaked on purpose: dropping the restored
+            // descriptors at return would close the
+            // standard three again before the harness
+            // prints. The child process exits next.
+            std::mem::forget(_restored);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let result = dir.path().join("fds.txt");
+        std::fs::write(&result, "").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "executor::tests::\
+                 identity_handoff_descriptors_stay_above_closed_standard",
+            )
+            .arg("--exact")
+            .arg("--test-threads=1")
+            .env("BUILDCRAB_CLOSED_STD_CHILD", &result)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let recorded = std::fs::read_to_string(&result).unwrap();
+        let fds: Vec<i32> = recorded
+            .split_whitespace()
+            .map(|fd| fd.parse().expect("descriptor number"))
+            .collect();
+        assert_eq!(fds.len(), 2, "{recorded}");
+        assert!(
+            fds[0] > 2 && fds[1] > 2 && fds[0] != fds[1],
+            "descriptors above the closed standard three and distinct: {recorded}"
         );
     }
 

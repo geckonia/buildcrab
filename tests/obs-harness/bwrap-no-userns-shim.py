@@ -16,6 +16,19 @@
 # /usr/bin/bwrap by call-flatpak-builder-shim.sh, with
 # the real binary kept beside it as bwrap-real.
 #
+# This harness shim models only the stock-arm
+# flatpak-builder shapes the e2e comparison emits and
+# refuses shapes outside that contract instead of
+# modelling them. That is deliberately narrower than
+# the production Rust bwrap shim
+# (crates/buildcrab/src/bwrap_shim.rs), which hoists
+# live-descriptor stream options such as --bind-fd
+# into argv: flatpak-builder does not emit --bind-fd,
+# so here it refuses rather than hoisting. Divergence
+# from the Rust shim on shapes flatpak does not emit
+# is intentional; a shape flatpak starts emitting
+# gets modelled here instead of refused.
+#
 # flatpak passes its bwrap arguments through --args FD
 # (NUL-separated on that descriptor), not argv, and
 # other arguments reference further inherited
@@ -134,6 +147,73 @@ def has_option(args, name):
             return True
         index += 1 + option_arity(arg)
     return False
+
+
+# Mount/file operations: an intervening one ends the
+# pending state for this guard, so a materialised
+# option after it no longer detaches the mode (the
+# operation itself stays in position, and bwrap judges
+# a --perms before an operation that does not take
+# it). Settings and flags
+# (--die-with-parent, --setenv, --chdir, the unshare
+# family, ...) are not operations: bwrap keeps --perms
+# pending across them for the next operation, however
+# many intervene.
+OPERATION_OPTIONS = {
+    b"--ro-bind", b"--bind", b"--dev-bind",
+    b"--ro-bind-try", b"--bind-try", b"--dev-bind-try",
+    b"--symlink", b"--remount-ro", b"--proc", b"--dev",
+    b"--tmpfs", b"--mqueue", b"--dir", b"--lock-file",
+}
+
+
+def refuse_detached_perms(before, stream):
+    """Refuse a --perms split from a materialised option.
+
+    The argv before --args and the stream are one
+    sequence in bwrap's parse, so --perms stays pending
+    across non-operation options on either side of the
+    boundary until an operation consumes it. The
+    materialised bind cannot carry the mode; only an
+    in-stream --perms immediately before the option is
+    carried, by applying it to the copied file.
+    --bind-fd keeps its own refusal in the
+    materialisation loop. A value spelling an option is
+    consumed by its option's arity, never mistaken for
+    an option; a -- command tail ends each scan.
+    """
+    pending = 0
+    adjacent = False
+    for tokens, in_stream in ((before, False),
+                              (stream, True)):
+        index = 0
+        while index < len(tokens):
+            arg = tokens[index]
+            if arg == b"--":
+                break
+            if arg == b"--perms":
+                pending += 1
+                adjacent = in_stream
+            elif (in_stream and arg in FD_OPTIONS
+                    and arg != b"--bind-fd"):
+                # Adjacency carries only the adjacent
+                # pair, which materialisation truncates;
+                # an earlier --perms still pending
+                # beside it would be left before the
+                # bind, so it refuses too.
+                if pending and (not adjacent or pending > 1):
+                    sys.exit(
+                        "bwrap-shim: --perms before a "
+                        "materialised descriptor option "
+                        "is unsupported; refusing")
+                pending = 0
+                adjacent = False
+            elif arg in FD_OPTIONS or arg in OPERATION_OPTIONS:
+                pending = 0
+                adjacent = False
+            else:
+                adjacent = False
+            index += 1 + option_arity(arg)
 
 
 def write_all(handle, data):
@@ -493,7 +573,12 @@ def main():
     ORIGINAL_PPID = os.getppid()
     argv = [os.fsencode(arg) for arg in sys.argv[1:]]
     args_fd = None
-    rest = []
+    # Argv either side of --args, kept apart so the
+    # stream keeps its position between them: options
+    # before --args precede the stream (a --perms
+    # there modifies the stream's first operation).
+    before = []
+    after = []
     index = 0
     while index < len(argv):
         arg = argv[index]
@@ -508,6 +593,7 @@ def main():
                                 "--args descriptor")
             index += 2
             continue
+        rest = after if args_fd is not None else before
         if arg == b"--":
             rest.extend(argv[index:])
             break
@@ -522,9 +608,10 @@ def main():
                      "without argument")
         rest.extend(argv[index:index + 1 + arity])
         index += 1 + arity
-    rest = filtered(rest)
+    before = filtered(before)
+    after = filtered(after)
     if args_fd is None:
-        exec_real([b"bwrap-real"] + rest)
+        exec_real([b"bwrap-real"] + before)
         return
     data = b""
     try:
@@ -544,8 +631,10 @@ def main():
     else:
         stream_args = data.split(b"\0")
     stream = filtered(stream_args)
+    refuse_detached_perms(before, stream)
     die_with_parent = (
-        has_option(rest, b"--die-with-parent")
+        has_option(before, b"--die-with-parent")
+        or has_option(after, b"--die-with-parent")
         or has_option(stream, b"--die-with-parent"))
     # bwrap closes inherited descriptors it does not
     # recognise from argv before processing the --args
@@ -648,7 +737,12 @@ def main():
                     # and may name a directory; copying
                     # bytes into a 0444 file loses both.
                     # Refuse the shape instead of silently
-                    # binding a copy.
+                    # binding a copy. Intentional harness
+                    # contract difference: the production
+                    # Rust shim hoists --bind-fd into argv
+                    # (see the header); flatpak-builder
+                    # does not emit it, so the harness
+                    # does not model it.
                     sys.exit(
                         "bwrap-shim: --bind-fd descriptor "
                         "bind cannot be materialised "
@@ -789,8 +883,8 @@ def main():
                 os.set_inheritable(int(fd), True)
             except (OSError, ValueError):
                 pass
-        exec_real([b"bwrap-real", b"--args",
-                   str(handle).encode()] + rest, created,
+        exec_real([b"bwrap-real"] + before + [b"--args",
+                   str(handle).encode()] + after, created,
                   die_with_parent)
     except BaseException as error:
         # Cleanup must run to completion: a second

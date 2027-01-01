@@ -7534,7 +7534,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn container_executor_embedder_names_the_helper_program() {
-        use std::os::unix::fs::PermissionsExt;
         // An embedding caller whose own executable is
         // not the helper: the build-user image operation
         // must launch the named helper, never
@@ -7544,21 +7543,17 @@ mod tests {
         let root = TempRoot::new("container-helper");
         std::fs::write(root.0.join("image.tar"), "archive").unwrap();
         let log = root.0.join("helper.log");
-        let helper = root.0.join("named-helper");
-        std::fs::write(
-            &helper,
-            format!(
-                "#!/bin/sh\n\
-                 printf '%s\n' \"$@\" >> {}\n\
-                 count=$5; shift 5; shift \"$count\"; shift; exec \"$@\"\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let sbom_tool = root.0.join("generate_sbom");
-        std::fs::write(&sbom_tool, "#!/bin/sh\nprintf '{\"ok\":true}\n'\n").unwrap();
-        std::fs::set_permissions(&sbom_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = crate::test_helper::install_fake_helper(
+            "buildcrab-core-fake-exec-helper",
+            &root.0,
+            "named-helper",
+        );
+        let sbom_tool = crate::test_helper::install_fake_helper(
+            "buildcrab-core-fake-exec-helper",
+            &root.0,
+            "generate_sbom",
+        );
+        let tool_marker = root.0.join("sbom-tool-ran");
         let foreign_uid = rustix::process::geteuid().as_raw() + 4242;
         // A root engine's own gid is not a build-user
         // identity the spec accepts.
@@ -7610,7 +7605,7 @@ mod tests {
         // Publishing the sidecar to the foreign identity
         // is denied under a non-root engine; the helper
         // launch is the judgement here, not the publish.
-        let _outcome = executor.run_step(&step, None).unwrap();
+        let outcome = executor.run_step(&step, None).unwrap();
         let recorded = std::fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(
@@ -7626,6 +7621,15 @@ mod tests {
         assert!(
             lines.contains(&sbom_tool.to_string_lossy().as_ref()),
             "named helper launched the tool: {recorded}"
+        );
+        // The tool itself ran, judged by its own marker
+        // independently of sidecar publication.
+        assert_eq!(
+            std::fs::read_to_string(&tool_marker).unwrap_or_default(),
+            "ran",
+            "named helper execed the tool program: exit {:?} output {}",
+            outcome.exit_code,
+            outcome.output
         );
         // The install-helper op copies the named
         // program, not the embedding executable.

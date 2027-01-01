@@ -21,6 +21,8 @@ pub mod runner;
 pub mod sccache;
 pub mod step_op;
 pub mod tar_xattr;
+#[cfg(all(feature = "test-helper", unix))]
+pub mod test_helper;
 
 pub use archive_names::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 pub use contract::Stage;

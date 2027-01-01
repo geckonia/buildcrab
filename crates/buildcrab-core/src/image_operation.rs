@@ -691,8 +691,10 @@ impl TempDir {
     /// a build-user tool never faces a root-owned
     /// 0700 directory.
     fn new_as(tag: &str, identity: Option<(u32, u32)>) -> Result<Self, String> {
-        let path = exclusive_temp_dir(&std::env::temp_dir(), tag)
-            .map_err(|error| format!("cannot create temporary directory: {error}"))?;
+        // exclusive_temp_dir already names the operation
+        // and candidate; wrapping again repeats the phrase.
+        let path =
+            exclusive_temp_dir(&std::env::temp_dir(), tag).map_err(|error| error.to_string())?;
         if let Err(error) = hand_over(&path, identity) {
             let _ = std::fs::remove_dir(&path);
             return Err(error);

@@ -3890,7 +3890,13 @@ mod tests {
             "the pool scan is cached under the rendered expression"
         );
         // A second, separately built expression with the
-        // same rendering reuses the cached scan.
+        // same rendering reuses the cached scan: seed a
+        // sentinel no recomputation could produce, so
+        // returning it proves the cache lookup, not a
+        // rescan landing on the same pool.
+        solver
+            .singleton_cache
+            .insert(node.render(), vec![usize::MAX]);
         let twin = Node::composite(
             NodeKind::With(vec![Rc::new(Node {
                 kind: NodeKind::Not(leaf("gamma")),
@@ -3898,7 +3904,7 @@ mod tests {
             })]),
             &[],
         );
-        assert_eq!(solver.singleton_candidates(&twin), vec![0, 1]);
+        assert_eq!(solver.singleton_candidates(&twin), vec![usize::MAX]);
         assert_eq!(solver.singleton_cache.len(), 1);
     }
 }

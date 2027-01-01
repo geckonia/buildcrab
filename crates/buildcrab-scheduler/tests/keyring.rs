@@ -1731,6 +1731,147 @@ fn legacy_openpgp_rsa_and_dsa_sign_only_for_named_old_targets() {
             .sign_publish_set_with_current(&rebound, &ptf, 1_600)
             .unwrap();
         keyring.verify_publish_set(&ptf, &record).unwrap();
+
+        // Exact set equality, not subset or superset: a
+        // re-exported certificate whose signing-key fingerprint
+        // set gains or loses a signing subkey is different
+        // material from the current entry, however much of the
+        // set still overlaps.
+        let mismatch = KeyringError::CurrentKeyMaterialMismatch {
+            key_id: "legacy-key".to_owned(),
+        };
+        // Same size, different set: another key of the same
+        // algorithm wearing the current id refuses too.
+        let generated = gpg_command(&home)
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-gen-key",
+                "Legacy Substitute <substitute@example.invalid>",
+                spec,
+                "sign",
+                "never",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "gpg substitute key generation failed: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let listing = gpg_command(&home)
+            .args(["--batch", "--with-colons", "--list-secret-keys"])
+            .output()
+            .unwrap();
+        let substitute_fingerprint = String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split(':').collect();
+                (fields.first() == Some(&"fpr")).then(|| fields[9].to_owned())
+            })
+            .find(|fpr| fpr != &fingerprint)
+            .unwrap();
+        let substitute =
+            OpenPgpGpgSigner::load(&home, &substitute_fingerprint, "legacy-key", NEW_WINDOW)
+                .unwrap();
+        assert_eq!(substitute.algorithm(), algorithm);
+        assert_eq!(
+            keyring
+                .sign_publish_set_with_current(&substitute, &ptf, 1_600)
+                .unwrap_err(),
+            mismatch
+        );
+
+        // Gain: the entry carries only the primary's
+        // fingerprint; the re-export after adding a signing
+        // subkey carries both and refuses against that entry.
+        // SHA-256 cert digest: a DSA1024 primary's default
+        // SHA-1 subkey backsig is rejected by current GnuPG.
+        let added_subkey = gpg_command(&home)
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--cert-digest-algo",
+                "SHA256",
+                "--quick-add-key",
+                &fingerprint,
+                spec,
+                "sign",
+                "never",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            added_subkey.status.success(),
+            "gpg signing subkey addition failed: {}",
+            String::from_utf8_lossy(&added_subkey.stderr)
+        );
+        let gained = OpenPgpGpgSigner::load(&home, &fingerprint, "legacy-key", NEW_WINDOW).unwrap();
+        assert_eq!(gained.algorithm(), algorithm);
+        assert_ne!(gained.public_key_hex(), rebound.public_key_hex());
+        assert_eq!(
+            keyring
+                .sign_publish_set_with_current(&gained, &ptf, 1_600)
+                .unwrap_err(),
+            mismatch
+        );
+
+        // Lose: the entry now carries both fingerprints; the
+        // pre-subkey re-export carrying only the primary
+        // refuses against it, while the gained signer itself
+        // still signs through its own entry.
+        let gained_keyring = PublicKeyring::new(
+            vec![gained.public_key_entry()],
+            Some("legacy-key".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            gained_keyring
+                .sign_publish_set_with_current(&rebound, &ptf, 1_600)
+                .unwrap_err(),
+            mismatch
+        );
+        let record = gained_keyring
+            .sign_publish_set_with_current(&gained, &ptf, 1_600)
+            .unwrap();
+        gained_keyring.verify_publish_set(&ptf, &record).unwrap();
+
+        // The multi-element set itself still binds across a
+        // byte-changing re-export: adding a UID to the gained
+        // certificate keeps both signing fingerprints, so the
+        // reloaded signer signs through the gained entry by
+        // fingerprint-set equality, not byte equality.
+        let added_uid = gpg_command(&home)
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-add-uid",
+                &fingerprint,
+                "Legacy Gained <gained@example.invalid>",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            added_uid.status.success(),
+            "gpg UID addition failed: {}",
+            String::from_utf8_lossy(&added_uid.stderr)
+        );
+        let gained_rebound =
+            OpenPgpGpgSigner::load(&home, &fingerprint, "legacy-key", NEW_WINDOW).unwrap();
+        assert_ne!(gained_rebound.public_key_hex(), gained.public_key_hex());
+        let record = gained_keyring
+            .sign_publish_set_with_current(&gained_rebound, &ptf, 1_600)
+            .unwrap();
+        gained_keyring.verify_publish_set(&ptf, &record).unwrap();
     }
 
     // Certify-only primary plus signing subkey: loading by the

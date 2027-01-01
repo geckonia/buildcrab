@@ -330,6 +330,23 @@ mod tests {
             ),
             FailureKind::MissingBuildDependencies
         );
+        // The buildreqs marker is the whole Wrote line: a
+        // Wrote line naming another package, or the buildreqs
+        // name without the Wrote prefix, is not the dynamic
+        // case.
+        for wrote in [
+            "Wrote: /topdir/SRPMS/demo-1-1.src.rpm\n",
+            "/topdir/SRPMS/demo-1-1.buildreqs.nosrc.rpm\n",
+        ] {
+            assert_eq!(
+                kind(
+                    Some(11),
+                    &format!("error: Failed build dependencies:\n\tfoo is needed\n{wrote}")
+                ),
+                FailureKind::MissingBuildDependencies,
+                "{wrote:?}"
+            );
+        }
         assert_eq!(kind(None, ""), FailureKind::Unknown);
         // A probe contract failure ends the replayed
         // diagnostics with its own final error line.
@@ -411,6 +428,14 @@ mod tests {
             ("error: macro expansion failed\n", FailureKind::MacroError),
             ("error: Macro expansion failed\n", FailureKind::MacroError),
             (
+                "error: unterminated macro in demo.spec\n",
+                FailureKind::MacroError,
+            ),
+            (
+                "error: Unterminated macro in demo.spec\n",
+                FailureKind::MacroError,
+            ),
+            (
                 "error: Bad source: demo.tar.gz\n",
                 FailureKind::MissingSource,
             ),
@@ -491,8 +516,11 @@ mod tests {
         // The patch tool's own shapes classify in %prep.
         for marker in [
             "Hunk #2 FAILED at 10.\n",
+            "Hunk #12 FAILED at 10.\n",
             "1 out of 1 hunk FAILED -- saving rejects to file demo.c.rej\n",
             "2 out of 3 hunks FAILED -- saving rejects to file demo.c.rej\n",
+            "12 out of 34 hunks FAILED -- saving rejects to file demo.c.rej\n",
+            "demo.c: patch does not apply (enforce with -f)\n",
         ] {
             assert_eq!(
                 kind(
@@ -510,6 +538,9 @@ mod tests {
             "Patch failed, retrying with the fallback\n",
             "this does not apply to us\n",
             "Hunk #2 failed at 10.\n",
+            "Hunk # FAILED at 10.\n",
+            "x out of 1 hunk FAILED -- saving rejects to file demo.c.rej\n",
+            "1 out of 1 hunk succeeded\n",
         ] {
             assert_eq!(
                 kind(

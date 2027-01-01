@@ -2043,3 +2043,125 @@ fn legacy_refusal_and_unsupported_algorithm_diagnostics_are_exact() {
     assert_eq!(error.to_string(), "unsupported key algorithm rsa");
     assert!(!path.exists());
 }
+
+#[test]
+fn signer_validation_disjuncts_refuse_individually() {
+    use std::error::Error as _;
+
+    // Each legacy target spelling alone allows a legacy
+    // family; separated modern spellings refuse even
+    // beside a PTF marker.
+    for (project, repository) in [
+        ("SUSE:SLE11SP4:Update", "standard"),
+        ("SUSE:SLE12SP5:Update", "standard"),
+        ("SUSE:SLES11SP4:Update", "standard"),
+        ("SUSE:SLES12SP5:Update", "standard"),
+        ("SUSE:SLE:11:Update", "standard"),
+        ("SUSE:SLES:12:Update", "standard"),
+        ("openSUSE:Leap15.6:Update", "standard"),
+    ] {
+        assert!(
+            algorithm_allowed_for_publish_target(OPENPGP_DSA_ALGORITHM, project, repository),
+            "{project}/{repository}"
+        );
+    }
+    for (project, repository) in [("SUSE:PTF", "Leap 16.0"), ("SUSE:PTF", "SLE 16.0")] {
+        assert!(
+            !algorithm_allowed_for_publish_target(OPENPGP_DSA_ALGORITHM, project, repository),
+            "{project}/{repository}"
+        );
+    }
+
+    struct StubSigner {
+        validity: KeyValidity,
+    }
+    impl Signer for StubSigner {
+        fn key_id(&self) -> &str {
+            "stub-key"
+        }
+        fn algorithm(&self) -> &str {
+            ED25519_ALGORITHM
+        }
+        fn validity(&self) -> KeyValidity {
+            self.validity
+        }
+        fn sign(&self, _payload: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(vec![0xab])
+        }
+    }
+    struct StubVerifier;
+    impl Verifier for StubVerifier {
+        fn key_id(&self) -> &str {
+            "stub-key"
+        }
+        fn algorithm(&self) -> &str {
+            ED25519_ALGORITHM
+        }
+        fn validity(&self) -> KeyValidity {
+            OLD_WINDOW
+        }
+        fn verify(&self, _payload: &[u8], _signature: &[u8]) -> bool {
+            false
+        }
+    }
+
+    // The default public-key surface exposes nothing, and
+    // the default verify_at judges exactly as verify.
+    let signer = StubSigner {
+        validity: OLD_WINDOW,
+    };
+    assert_eq!(signer.public_key_hex(), None);
+    assert!(!StubVerifier.verify_at(b"payload", &[0xab], 1_500));
+
+    // An inverted validity window refuses as inverted,
+    // not as merely outside; equal bounds are a valid
+    // one-instant window.
+    let inverted = StubSigner {
+        validity: KeyValidity {
+            not_before: 2_000,
+            not_after: 1_000,
+        },
+    };
+    assert!(matches!(
+        sign_publish_set(&inverted, &publish_set(), 1_500),
+        Err(SigningError::InvalidValidityWindow { .. })
+    ));
+    let instant = StubSigner {
+        validity: KeyValidity {
+            not_before: 1_500,
+            not_after: 1_500,
+        },
+    };
+    assert!(sign_publish_set(&instant, &publish_set(), 1_500).is_ok());
+
+    // Signature record field shapes, each refusal alone:
+    // digest length, digest case, empty signature,
+    // signature case, odd length, non-hex.
+    let record = |index_sha256: String, signature: &str| buildcrab_scheduler::SignatureRecord {
+        key_id: "stub-key".to_owned(),
+        algorithm: ED25519_ALGORITHM.to_owned(),
+        signed_at: 1_500,
+        index_sha256,
+        signature: signature.to_owned(),
+    };
+    assert!(record("a".repeat(64), "ab").validate().is_ok());
+    for (index_sha256, signature) in [
+        ("a".repeat(62), "ab"),
+        ("A".repeat(64), "ab"),
+        ("a".repeat(64), ""),
+        ("a".repeat(64), "AB"),
+        ("a".repeat(64), "abc"),
+        ("a".repeat(64), "zz"),
+    ] {
+        assert!(
+            record(index_sha256, signature).validate().is_err(),
+            "{signature}"
+        );
+    }
+
+    // The wrapped scheduler error is the source.
+    let wrapped =
+        SigningError::Invalid(buildcrab_scheduler::SchedulerError::EmptyField { field: "key_id" });
+    assert!(wrapped.source().is_some());
+    assert!(SigningError::EmptySignature.source().is_none());
+}

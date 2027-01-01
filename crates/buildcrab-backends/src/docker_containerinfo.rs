@@ -771,4 +771,48 @@ mod tests {
         info.file = Some("dir/container.tar".into());
         assert!(info.render().is_err());
     }
+
+    #[test]
+    fn validation_disjuncts_refuse_individually() {
+        // Each refusal shape alone, so no disjunct in a
+        // validation chain can hide behind another.
+        for name in ["", "-x", "a b", "a%b", "a$b", "a\"b", "a\\b", "a\u{1}b"] {
+            let text = serde_json::json!({"buildtime": 1, "name": name}).to_string();
+            let error = ContainerInfo::parse(&text).unwrap_err();
+            assert!(
+                error.to_string().contains("bare token"),
+                "{name:?}: {error}"
+            );
+        }
+        for url in [
+            "https:///path",
+            "https://user@example.invalid/",
+            "https://example.invalid/a b",
+            "https://example.invalid/a\u{1}b",
+            "https://example.invalid/a\"b",
+            "https://example.invalid/a\\b",
+        ] {
+            let text = serde_json::json!({"buildtime": 1, "repos": [{"url": url}]}).to_string();
+            assert!(ContainerInfo::parse(&text).is_err(), "{url}");
+        }
+        // The epoch ceiling itself is modelled; past it refuses.
+        let at_ceiling = serde_json::json!({"buildtime": 4_102_444_800u64}).to_string();
+        assert!(ContainerInfo::parse(&at_ceiling).is_ok());
+        // Priority text shapes at both ends of the
+        // leading-zero rule are modelled.
+        for priority in ["0", "10", "99"] {
+            let text = serde_json::json!({
+                "buildtime": 1,
+                "repos": [{"url": "https://example.invalid/", "priority": priority}]
+            })
+            .to_string();
+            assert!(ContainerInfo::parse(&text).is_ok(), "{priority}");
+        }
+        for file in [".tar", "a/b.tar", "a\\b.tar", "a.tgz", "..tar", "...tar"] {
+            let text = serde_json::json!({"buildtime": 1, "file": file}).to_string();
+            assert!(ContainerInfo::parse(&text).is_err(), "{file}");
+        }
+        let bare = serde_json::json!({"buildtime": 1, "file": "a.tar"}).to_string();
+        assert!(ContainerInfo::parse(&bare).is_ok());
+    }
 }

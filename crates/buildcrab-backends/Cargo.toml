@@ -11,7 +11,7 @@ description = "Recipe backends for the buildcrab build engine"
 workspace = true
 
 [dependencies]
-buildcrab-core = { version = "0.1.1", path = "../buildcrab-core" }
+buildcrab-core = { version = "0.1.2", path = "../buildcrab-core" }
 alpm-srcinfo = "0.7"
 alpm-types = "0.14"
 # alpm-srcinfo 0.7 still depends on alpm-types 0.13; the alias names

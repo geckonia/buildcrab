@@ -3843,8 +3843,15 @@ mod tests {
         let buildinfo = std::fs::read_to_string(root.join("hello_1.0-1_amd64.buildinfo")).unwrap();
         assert!(buildinfo.contains("Build-Date: Thu, 01 Jan 1970 00:00:10 +0000"));
         let changes = std::fs::read_to_string(root.join("hello_1.0-1_amd64.changes")).unwrap();
-        assert!(changes.contains(&digest_hex("sha256", buildinfo.as_bytes())));
-        assert!(changes.contains(&digest_hex("md5", buildinfo.as_bytes())));
+        let size = buildinfo.len();
+        assert!(changes.contains(&format!(
+            " {} {size} hello_1.0-1_amd64.buildinfo\n",
+            digest_hex("sha256", buildinfo.as_bytes())
+        )));
+        assert!(changes.contains(&format!(
+            " {} {size} misc optional hello_1.0-1_amd64.buildinfo\n",
+            digest_hex("md5", buildinfo.as_bytes())
+        )));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3886,6 +3893,235 @@ mod tests {
             assert_eq!(result.is_ok(), ok, "{required} {files:?}: {result:?}");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn deb_epoch_digest_and_pin_rows_are_exact() {
+        // Known-answer digests pin every algorithm arm.
+        assert_eq!(
+            digest_hex("md5", b"abc"),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            digest_hex("sha1", b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            digest_hex("sha256", b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(digest_hex("other", b"abc"), digest_hex("sha256", b"abc"));
+
+        let root = temp_root("epoch-pin-exact");
+        std::fs::create_dir_all(root.join("src/debian")).unwrap();
+        std::fs::write(
+            root.join("src/debian/changelog"),
+            "hello (1.0-1) unstable; urgency=medium\n\n -- A <a@e>  Thu, 01 Jan 1970 00:00:10 +0000\n",
+        )
+        .unwrap();
+        let changelog = PosixPath::new("/src/debian/changelog").unwrap();
+        let outcome = deb_epoch(&root, &changelog, &BTreeMap::new()).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.output.contains("\"record\":\"deb-epoch\""));
+        assert!(outcome.output.contains("\"epoch\":10"));
+        assert_eq!(
+            outcome
+                .exported_env
+                .get("SOURCE_DATE_EPOCH")
+                .map(String::as_str),
+            Some("10")
+        );
+        // A declared epoch wins over the changelog and the
+        // disagreement is recorded, not hidden.
+        let declared = BTreeMap::from([("SOURCE_DATE_EPOCH".to_owned(), "42".to_owned())]);
+        let outcome = deb_epoch(&root, &changelog, &declared).unwrap();
+        assert!(outcome.output.contains("\"epoch\":42"));
+        assert!(outcome.output.contains("\"epoch_agrees\":false"));
+        assert_eq!(
+            outcome
+                .exported_env
+                .get("SOURCE_DATE_EPOCH")
+                .map(String::as_str),
+            Some("42")
+        );
+
+        // A failed op is a recorded step failure: exit 1
+        // with the failed record, never a silent success.
+        let mut step = Step::new(
+            "pin",
+            crate::contract::Stage::Build,
+            crate::backend::BuildCommand::new("true", Vec::new()).unwrap(),
+        );
+        step.op = Some(StepOp::DebBuildDatePin {
+            source_dir: PosixPath::new("/src").unwrap(),
+            changelog: changelog.clone(),
+            required: true,
+        });
+        let outcome = run_op(&step, &root, &BTreeMap::new(), None).unwrap();
+        assert_eq!(outcome.exit_code, Some(1));
+        assert!(outcome.output.contains("\"status\":\"failed\""));
+        assert!(outcome.output.contains("found 0 .buildinfo and 0 .changes"));
+
+        // Pinning recomputes every checksum field as found,
+        // counts the rows, leaves short/foreign rows alone,
+        // and ignores directories wearing pair suffixes.
+        std::fs::create_dir_all(root.join("zzz.buildinfo")).unwrap();
+        std::fs::create_dir_all(root.join("zzz.changes")).unwrap();
+        std::fs::write(
+            root.join("hello.buildinfo"),
+            "Format: 1.0\nBuild-Date: Wed, 31 Dec 2025 23:59:59 +0000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("hello.changes"),
+            "Format: 1.8\nChecksums-Sha1:\n 0000 1 hello.buildinfo\nChecksums-Sha256:\n comment: pinned\n 0000 1 hello.buildinfo\n 1111 hello.buildinfo\nFiles:\n 0000 1 misc optional hello.buildinfo\n 2222 2 misc optional other.buildinfo\n",
+        )
+        .unwrap();
+        let outcome = deb_build_date_pin(
+            &root,
+            &PosixPath::new("/src").unwrap(),
+            &changelog,
+            true,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.output.contains("recomputed 3 checksum rows"));
+        let buildinfo = std::fs::read_to_string(root.join("hello.buildinfo")).unwrap();
+        let changes = std::fs::read_to_string(root.join("hello.changes")).unwrap();
+        // Every rewritten row is exact: recomputed size
+        // (not the placeholder 1) and the digest for that
+        // field's algorithm (sha1, sha256, md5 for Files).
+        let size = buildinfo.len();
+        assert_ne!(size, 1);
+        // Section-scoped: sha1/sha256 rows share a suffix,
+        // so an unscoped contains would survive swapping
+        // the field-to-algorithm mapping.
+        for (field, algorithm, suffix) in [
+            ("Checksums-Sha1", "sha1", "hello.buildinfo"),
+            ("Checksums-Sha256", "sha256", "hello.buildinfo"),
+            ("Files", "md5", "misc optional hello.buildinfo"),
+        ] {
+            let row = format!(
+                " {} {size} {suffix}\n",
+                digest_hex(algorithm, buildinfo.as_bytes())
+            );
+            let section = changes
+                .split(&format!("{field}:\n"))
+                .nth(1)
+                .unwrap_or_default();
+            // Bound at the next field header so each
+            // assertion is exact on its own.
+            let section = section.split("\nChecksums-").next().unwrap_or_default();
+            let section = section.split("\nFiles:").next().unwrap_or_default();
+            // Bounding ate the row's trailing newline.
+            let section = format!("{section}\n");
+            assert!(
+                section.starts_with(&row) || section.contains(&format!("\n{row}")),
+                "{field} row not exact in:\n{changes}"
+            );
+        }
+        assert!(changes.contains(" comment: pinned\n"));
+        assert!(changes.contains(" 1111 hello.buildinfo\n"));
+        assert!(changes.contains(" 2222 2 misc optional other.buildinfo\n"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_date_pin_no_epoch_pair_policy() {
+        // No epoch anywhere: optional+neither and a
+        // complete pair (required or not) record the
+        // left-as-found note; required+neither or a
+        // partial pair fails.
+        for (required, files, ok, note) in [
+            (
+                false,
+                vec![],
+                true,
+                "no epoch declared or derivable; left as found",
+            ),
+            (
+                false,
+                vec!["a.buildinfo", "a.changes"],
+                true,
+                "no epoch declared or derivable; left as found",
+            ),
+            (
+                true,
+                vec!["a.buildinfo", "a.changes"],
+                true,
+                "no epoch declared or derivable; left as found",
+            ),
+            (true, vec![], false, ""),
+            (false, vec!["a.buildinfo"], false, ""),
+            (false, vec!["a.changes"], false, ""),
+            (true, vec!["a.buildinfo"], false, ""),
+            (true, vec!["a.changes"], false, ""),
+        ] {
+            let root = temp_root("date-pin-no-epoch");
+            std::fs::create_dir_all(root.join("src/debian")).unwrap();
+            std::fs::write(
+                root.join("src/debian/changelog"),
+                "hello (1.0-1) unstable\n",
+            )
+            .unwrap();
+            for file in &files {
+                std::fs::write(root.join(file), "x\n").unwrap();
+            }
+            let result = deb_build_date_pin(
+                &root,
+                &PosixPath::new("/src").unwrap(),
+                &PosixPath::new("/src/debian/changelog").unwrap(),
+                required,
+                &BTreeMap::new(),
+            );
+            assert_eq!(result.is_ok(), ok, "{required} {files:?}: {result:?}");
+            if ok {
+                let outcome = result.unwrap();
+                assert!(outcome.output.contains(note), "{}", outcome.output);
+                assert!(
+                    outcome.output.contains("\"pinned\":null"),
+                    "{}",
+                    outcome.output
+                );
+                // Left as found means byte-identical.
+                for file in &files {
+                    assert_eq!(
+                        std::fs::read_to_string(root.join(file)).unwrap(),
+                        "x\n",
+                        "{file} rewritten without an epoch"
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn write_ar_name_field_boundary() {
+        // A 15-byte name carries the `/` terminator; a
+        // full-width 16-byte name stands without it.
+        let members = [
+            ArMember {
+                name: "123456789012345".to_owned(),
+                mode: 0o100644,
+                mtime: 10,
+                data: b"x".to_vec(),
+            },
+            ArMember {
+                name: "1234567890123456".to_owned(),
+                mode: 0o100644,
+                mtime: 10,
+                data: b"y".to_vec(),
+            },
+        ];
+        let bytes = write_ar(&members, 10);
+        assert_eq!(&bytes[8..24], b"123456789012345/");
+        let second = 8 + 60 + 2;
+        assert_eq!(&bytes[second..second + 16], b"1234567890123456");
+        let parsed = parse_ar(&bytes).unwrap();
+        assert_eq!(parsed[0].name, "123456789012345");
+        assert_eq!(parsed[1].name, "1234567890123456");
     }
 
     #[test]

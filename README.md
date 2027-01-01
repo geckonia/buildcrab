@@ -10,8 +10,10 @@ obs-build predates VMs and containers; its premise is buried under
 pre-container surface (14 isolation backends, 20 recipe formats, 84
 distro configs, ~31k lines of Perl/shell). buildcrab will implement only
 the premise, as an obs-build worker-engine replacement — not an OBS
-backend replacement. Scheduler, signing, and publishing stay
-OBS-owned; the engine never sees signing keys.
+backend replacement. The engine does not schedule, sign, or
+publish; the scheduler and publisher implementation is
+`buildcrab-scheduler` and signing stays with the signer, so the
+engine never sees signing keys.
 
 Target deployment: Helm-deployed OBS services, Kubernetes worker fleet
 (one Pod per build: arch node pool, resource limits, no network,

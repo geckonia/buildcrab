@@ -219,7 +219,8 @@ Ownership follows the layer:
 | Caller contract (request, verdict, exit semantics) | buildcrab |
 | OBS access, buildinfo/buildconfig fetch, dependency resolution and download | geectl locally, OBS on workers |
 | Container shape, local OBS provisioning, end-to-end local build | geectl |
-| Scheduler, dispatch, signing, publishing | OBS |
+| Scheduler, dispatch, publishing | buildcrab-scheduler |
+| Signing | signer; engine never sees signing keys |
 
 geectl is the integration harness: its end-to-end local-build
 job provisions a local OBS instance, resolves dependencies from

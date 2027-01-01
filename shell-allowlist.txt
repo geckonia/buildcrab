@@ -26,8 +26,6 @@ harness scripts/deb-dsc-shapes-dualrun.sh lines 260
 harness scripts/deb-obscpio-dualrun.sh lines 229
 harness scripts/deb-origtar-dualrun.sh lines 242
 harness scripts/deb-overlay-dualrun.sh lines 193
-harness scripts/e2e-live-test.sh lines 242
-harness scripts/e2e-live.sh lines 132
 harness tests/obs-harness/budget.sh lines 436
 harness tests/obs-harness/call-flatpak-builder-shim.sh lines 44
 harness tests/obs-harness/capture-shim.sh lines 325

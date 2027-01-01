@@ -13,7 +13,7 @@
 # otherwise, removes the directory, moves the
 # sources to BUILD, and dpkg-buildpackage builds
 # source-inclusive. This script runs that stock arm and
-# the engine arm (scripts/e2e-live.sh deb_origtar_builds,
+# the engine arm (the e2e-live runner, deb_origtar_builds,
 # claimed Debian 13 tuple) over the same fixture tree in
 # the same Debian 13 e2e image and compares the artifact
 # name set, the .deb identity fields (Package, Version,
@@ -101,8 +101,8 @@ podman run --rm --network=none \
 
 # Engine arm: the claimed-tuple live e2e case, keeping its
 # case root so the artifacts compare against stock.
-BUILDCRAB_E2E_KEEP=1 scripts/e2e-live.sh deb_origtar_builds \
-    >"$work/engine.log" 2>&1 || {
+BUILDCRAB_E2E_KEEP=1 cargo run --locked -p buildcrab --features e2e-live \
+    --bin e2e-live -- deb_origtar_builds >"$work/engine.log" 2>&1 || {
     cat "$work/engine.log" >&2
     exit 1
 }

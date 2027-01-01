@@ -28,9 +28,18 @@ name = "dev-validate"
 path = "src/bin/dev-validate.rs"
 required-features = ["dev-validate"]
 
+[[bin]]
+# Feature-gated live e2e runner: builds the static test and
+# helper binaries and runs the ignored corpus by exact name.
+# Never linked into the shipped binary.
+name = "e2e-live"
+path = "src/bin/e2e-live.rs"
+required-features = ["e2e-live"]
+
 [features]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
 dev-validate = []
+e2e-live = []
 # Harness-only seams (payload directory order perturbation,
 # corpus auxiliary macro judgement) for the obs-harness
 # legs. Never a default: the shipped binary carries

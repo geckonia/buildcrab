@@ -10,7 +10,7 @@
 # -us -uc, adding --source-option=--include-binaries when
 # a quilt .dsc carries DEBTRANSFORM-FILES. This script
 # runs that stock arm and the engine arms
-# (scripts/e2e-live.sh deb_dsc_stampinc_builds and
+# (the e2e-live runner: deb_dsc_stampinc_builds and
 # deb_dsc_git_builds, claimed Debian 13 tuple) over the
 # same fixture sources in the same Debian 13 e2e image
 # and compares, per shape, the artifact name set, the
@@ -104,8 +104,8 @@ run_engine() {
     case_name=$1
     deb_name=$2
     out_dir=$3
-    BUILDCRAB_E2E_KEEP=1 scripts/e2e-live.sh "$case_name" \
-        >"$work/engine-$case_name.log" 2>&1 || {
+    BUILDCRAB_E2E_KEEP=1 cargo run --locked -p buildcrab --features e2e-live \
+        --bin e2e-live -- "$case_name" >"$work/engine-$case_name.log" 2>&1 || {
         cat "$work/engine-$case_name.log" >&2
         exit 1
     }

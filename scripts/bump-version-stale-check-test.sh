@@ -140,6 +140,11 @@ case_slug() {
 # fixture_case NAME — fresh fixture in $dir.
 fixture_case() {
   dir="${TMP}/$(case_slug "$1")"
+  if [ -e "$dir" ]; then
+    echo "FAIL: $1 (fixture dir $dir already exists; case name collision)" >&2
+    failures=1
+    return 1
+  fi
   make_fixture "$dir"
 }
 
@@ -718,8 +723,8 @@ fi
 # A symlinked surface is never written through; the link target
 # and the link itself both survive the refusal unchanged.
 for surface in "${edited_surfaces[@]}"; do
-  fixture_case "symlink-surface-$(printf '%s' "$surface" | tr '/' '_')"
-  target="${TMP}/symlink-target-$(printf '%s' "$surface" | tr '/' '_')"
+  fixture_case "symlink-surface-$surface"
+  target="${TMP}/$(case_slug "symlink-target-$surface")"
   cp "$dir/$surface" "$target"
   cp "$target" "${target}.before"
   (cd "$dir" && git rm -q "$surface" && mkdir -p "$(dirname "$surface")" \
@@ -774,8 +779,8 @@ fi
 # entry refuses: none of these paths is a named surface or
 # component, so only the scan catches them.
 while IFS='|' read -r label path; do
-  fixture_case "symlink-${label// /-}"
-  outside="${TMP}/outside-${label// /-}"
+  fixture_case "symlink-$label"
+  outside="${TMP}/$(case_slug "outside-$label")"
   printf 'stale 9.9.9\n' > "$outside"
   cp "$outside" "${outside}.before"
   (cd "$dir" && git rm -qr --ignore-unmatch "$path" && ln -s "$outside" "$path" \

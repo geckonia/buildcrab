@@ -765,7 +765,7 @@ pub struct Step {
     /// as for a typed op. [`RunAs::BuildUser`] is
     /// honoured, never dropped: the operation's
     /// external tools spawn as the build user and its
-    /// published sidecars belong to that identity. A
+    /// published files belong to that identity. A
     /// `host`
     /// declaration is the stock host-side shape and
     /// passes; an install phase refuses.

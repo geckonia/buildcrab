@@ -1,5 +1,6 @@
-//! SUSE `.changes` to rpm changelog conversion for the
-//! OBS-compat surface (`--changelog`).
+//! SUSE `.changes` to rpm changelog conversion for OBS
+//! callers (`--changelog`): the obs-build adapter and
+//! geectl local builds link this one conversion.
 //!
 //! Narrow logical core over the shared stock heading/date grammar
 //! (`opensuse-source-validator`): entries separated by a dashed rule, each
@@ -22,8 +23,9 @@
 //! Thu Jan  2 1997 as rpm cannot represent earlier changelog
 //! dates), `%` escaped as `%%`, and continuation lines indented.
 
-use buildcrab_backends::deb::{valid_debian_version, valid_package_name};
-use buildcrab_backends::rpm::escape_changelog_percent;
+use crate::deb::{valid_debian_version, valid_package_name};
+
+use super::escape_changelog_percent;
 use opensuse_source_validator::changelog::stock::{
     StockHeading, is_stock_rule, is_stock_weekday, parse_stock_heading, parse_stock_time,
     render_stock_date, stock_date_epoch, stock_month_number, stock_zone_offset_seconds,
@@ -34,7 +36,7 @@ use opensuse_source_validator::changelog::stock::{
 /// address (the SLE stock behaviour); otherwise the heading's
 /// author text is kept verbatim.
 #[cfg(test)]
-pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<String, String> {
+pub fn convert_suse_changes(text: &str, email_only: bool) -> Result<String, String> {
     convert_suse_changes_with_epoch(text, email_only).map(|(converted, _epoch)| converted)
 }
 
@@ -42,7 +44,7 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
 /// obs-build derives SOURCE_DATE_EPOCH from it, so the
 /// caller stamps it on the build beside the changelog
 /// text. An empty `.changes` has no epoch.
-pub(crate) fn convert_suse_changes_with_epoch(
+pub fn convert_suse_changes_with_epoch(
     text: &str,
     email_only: bool,
 ) -> Result<(String, Option<u64>), String> {
@@ -182,7 +184,7 @@ pub(crate) fn convert_suse_changes_with_epoch(
 /// a `Name <mail>` trailer keeps only the address, the form
 /// stock's `--emailonly` gives SUSE headings and the Debian
 /// trailer needs the same way.
-pub(crate) fn convert_changes_with_epoch(
+pub fn convert_changes_with_epoch(
     text: &str,
     email_only: bool,
 ) -> Result<(String, Option<u64>), String> {

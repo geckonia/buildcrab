@@ -10,6 +10,12 @@ description = "Recipe backends for the buildcrab build engine"
 [lints]
 workspace = true
 
+[features]
+# Harness-only corpus auxiliary macro judgement, forwarded
+# by the binary crate's obs-harness feature. Never a
+# default: a shipped consumer judges no harness data.
+obs-harness = []
+
 [dependencies]
 buildcrab-core = { version = "0.1.2", path = "../buildcrab-core" }
 alpm-srcinfo = "0.7"
@@ -21,6 +27,7 @@ alpm-types-srcinfo = { package = "alpm-types", version = "0.13" }
 cpio = "0.5"
 deb822-lossless = { version = "0.5", default-features = false }
 debversion = { version = "0.5", default-features = false }
+opensuse-source-validator.workspace = true
 opensuse-spec-model.workspace = true
 regex = "1"
 rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] }

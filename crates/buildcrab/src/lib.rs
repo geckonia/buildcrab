@@ -21,6 +21,7 @@
 pub(crate) mod bwrap_shim;
 pub(crate) mod changes;
 pub(crate) mod executor;
+pub(crate) mod fsutil;
 pub(crate) mod json;
 pub(crate) mod obs;
 

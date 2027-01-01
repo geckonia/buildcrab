@@ -9,7 +9,6 @@
 
 #[cfg(test)]
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use buildcrab_core::backend::Registry;
@@ -33,25 +32,12 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|error| format!("cannot serialize {}: {error}", path.display()))?;
     text.push('\n');
-    let parent = parent_dir(path);
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    temp.write_all(text.as_bytes())
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    temp.persist(path)
-        .map_err(|error| format!("cannot write {}: {}", path.display(), error.error))?;
-    Ok(())
-}
-
-/// Directory the temporary file is created in: the target's
-/// parent, so the rename stays on one filesystem, or `.` for a
-/// bare file name with no parent component.
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
+    crate::fsutil::atomic_write(
+        path,
+        text.as_bytes(),
+        None,
+        crate::fsutil::AtomicTarget::ReplaceName,
+    )
 }
 
 /// Write a stable refusal verdict for failures before the engine
@@ -395,13 +381,6 @@ mod tests {
             "claimed JSON request refused at the login shell: {text}"
         );
         assert_eq!(value["stage"], "build", "{text}");
-    }
-
-    #[test]
-    fn parent_dir_is_the_targets_directory() {
-        assert_eq!(parent_dir(Path::new("sub/info.json")), Path::new("sub"));
-        assert_eq!(parent_dir(Path::new("/info.json")), Path::new("/"));
-        assert_eq!(parent_dir(Path::new("info.json")), Path::new("."));
     }
 
     #[test]

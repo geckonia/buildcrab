@@ -15,8 +15,8 @@ use buildcrab_core::backend::Registry;
 use buildcrab_core::contract::{ErrorKind, Verdict, parse_request};
 use buildcrab_core::engine;
 
-use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, RootExecutor};
-use crate::obs::read_text_capped;
+use buildcrab_core::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, RootExecutor};
+use buildcrab_core::fsutil::read_text_capped;
 
 /// Request read cap: contract bounds keep a real request far
 /// below this; an oversized file refuses with a stable
@@ -32,12 +32,12 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|error| format!("cannot serialize {}: {error}", path.display()))?;
     text.push('\n');
-    crate::fsutil::atomic_write(
+    buildcrab_core::fsutil::atomic_write(
         path,
         text.as_bytes(),
         None,
-        crate::fsutil::AtomicTarget::ReplaceName,
-        crate::fsutil::AtomicParent::Resolve,
+        buildcrab_core::fsutil::AtomicTarget::ReplaceName,
+        buildcrab_core::fsutil::AtomicParent::Resolve,
     )
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn write_refusal_verdict(path: &Path, message: &str) {
 
 /// `info <info.json>`: write discovery output, exit 0; an
 /// unwritable path exits 1 with a stderr diagnostic.
-pub fn run_info(path: &Path, registry: &Registry) -> i32 {
+pub(crate) fn run_info(path: &Path, registry: &Registry) -> i32 {
     let info = match engine::info(registry) {
         Ok(info) => info,
         Err(error) => {
@@ -77,7 +77,7 @@ pub fn run_info(path: &Path, registry: &Registry) -> i32 {
 /// `run <request.json> <verdict.json>`: always write a verdict when
 /// the verdict path is writable; exit 0 iff the verdict outcome is
 /// success.
-pub fn run_run(request_path: &Path, verdict_path: &Path, registry: &Registry) -> i32 {
+pub(crate) fn run_run(request_path: &Path, verdict_path: &Path, registry: &Registry) -> i32 {
     let verdict = match read_text_capped(request_path, MAX_REQUEST_BYTES, "request") {
         Ok(text) => match parse_request(&text, engine::ENGINE_VERSION) {
             Ok(request) => {
@@ -128,7 +128,7 @@ pub fn run_run(request_path: &Path, verdict_path: &Path, registry: &Registry) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry;
+    use crate::dispatch::registry;
 
     /// The request cap as a literal, deliberately not
     /// `MAX_REQUEST_BYTES`: fixtures derived from the

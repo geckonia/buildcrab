@@ -1,5 +1,7 @@
-//! In-root step executor for the standalone binary: the
-//! canonical deployment executor.
+//! In-root step executor: the canonical deployment executor,
+//! carried by `buildcrab-core` so an embedder binary linking
+//! the engine (geectl) self-executes the same executor and
+//! identity-drop helper the standalone binary runs.
 //!
 //! Deployment is the binary running as root inside the
 //! per-build container or Pod, with [`RootExecutor`] running
@@ -50,7 +52,7 @@
 //! root helper. Any denied step of the sequence — including a
 //! rootless user namespace whose gid_map setup denies
 //! `setgroups` — refuses as
-//! [`buildcrab_core::install::ExecutorErrorKind::Unsupported`] naming the construct;
+//! [`crate::install::ExecutorErrorKind::Unsupported`] naming the construct;
 //! the step never runs with inherited supplementary groups or
 //! a downgraded identity. A step already at the engine's exact
 //! identity runs directly and keeps that identity's groups,
@@ -79,19 +81,19 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use buildcrab_core::install::{
+use crate::install::{
     BoundedStepOutput, CapturePreparation, ExecutorError, ExecutorFields, InstallPhase,
     ProgramState, Step, StepExecutor, StepOutcome, classify_program_path_in_root,
     expand_step_argv_globs, normalize_step_tar_xattrs, prepare_output_capture, resolve_dir_in_root,
     run_typed_step, step_combination_refusal, typed_step_env,
 };
-use buildcrab_core::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
+use crate::runner::{RunAs, SPAWN_BUSY_WAIT, spawn_retry_busy_until};
 
 /// Default build user identity inside the root. Binary-internal:
 /// embedders name the identity they seed in the root.
-pub(crate) const DEFAULT_BUILD_UID: u32 = 399;
+pub const DEFAULT_BUILD_UID: u32 = 399;
 /// Default build group identity inside the root.
-pub(crate) const DEFAULT_BUILD_GID: u32 = 399;
+pub const DEFAULT_BUILD_GID: u32 = 399;
 
 /// Payload directory entry order inside the prepared root.
 ///
@@ -142,7 +144,7 @@ fn mounts_root_for_phase(phase: Option<InstallPhase>) -> bool {
 /// while the executor sorts the plain file below the
 /// root, a different file.
 #[cfg(unix)]
-fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> bool {
+fn chroot_mount_shadows_archive(archive: &crate::runner::PosixPath) -> bool {
     let path = archive.as_str();
     path == "/proc"
         || path.starts_with("/proc/")
@@ -158,7 +160,7 @@ fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> 
 /// shapes still refuse here so the declaration never
 /// sorts a path a mount would shadow.
 #[cfg(not(unix))]
-fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> bool {
+fn chroot_mount_shadows_archive(archive: &crate::runner::PosixPath) -> bool {
     let path = archive.as_str();
     path == "/proc" || path.starts_with("/proc/") || path == "/sys" || path.starts_with("/sys/")
 }
@@ -166,7 +168,7 @@ fn chroot_mount_shadows_archive(archive: &buildcrab_core::runner::PosixPath) -> 
 /// Hidden first argv token selecting the identity-drop helper
 /// in this binary. Not a caller surface: the OBS-compat parser
 /// refuses it as an unknown option in every other position.
-pub(crate) const EXEC_AS_TOKEN: &str = buildcrab_core::image_operation::EXEC_AS_TOKEN;
+pub const EXEC_AS_TOKEN: &str = crate::image_operation::EXEC_AS_TOKEN;
 
 /// The stock dummy `sign` program planted under
 /// `--signdummy`: detached signatures are a fixed
@@ -562,7 +564,7 @@ fn mount_points(context: &str) -> Result<std::collections::BTreeSet<PathBuf>, Ex
                  to verify no mount crossing: {error}"
             ))
         })?;
-        let entries = crate::obs::mountinfo_entries(&text)
+        let entries = crate::fsutil::mountinfo_entries(&text)
             .map_err(|message| ExecutorError::other(format!("{context} refuses: {message}")))?;
         Ok(entries
             .into_iter()
@@ -1324,7 +1326,7 @@ impl RootExecutor {
     /// Replant the engine marker at `relative` with `content`
     /// before the first step when it is absent. Binary-internal:
     /// the marker is the OBS surface's root lifecycle claim.
-    pub(crate) fn with_engine_marker(mut self, relative: PathBuf, content: String) -> Self {
+    pub fn with_engine_marker(mut self, relative: PathBuf, content: String) -> Self {
         self.engine_marker = Some((relative, content));
         self
     }
@@ -1391,7 +1393,7 @@ impl RootExecutor {
             // trees and the build home.
             for tree in &all_trees {
                 if let Ok(relative) = tree.strip_prefix(&self.root)
-                    && buildcrab_core::contract::is_system_tree_ancestor(relative)
+                    && crate::contract::is_system_tree_ancestor(relative)
                 {
                     return Err(ExecutorError::other(format!(
                         "build ownership hand-over refuses {}: the root or a \
@@ -1538,15 +1540,13 @@ impl RootExecutor {
     /// embedder's own binary with the helper token and fails
     /// closed when it does not implement it. The name
     /// resolves to an absolute program here
-    /// ([`buildcrab_core::image_operation::resolve_helper_program`]):
+    /// ([`crate::image_operation::resolve_helper_program`]):
     /// the helper launches with a cleared environment, so a
     /// bare name is searched on this process's `PATH` at
     /// naming time, never at launch.
     #[cfg(target_os = "linux")]
     pub fn with_helper_program(mut self, helper: PathBuf) -> Self {
-        self.helper = Some(buildcrab_core::image_operation::resolve_helper_program(
-            helper,
-        ));
+        self.helper = Some(crate::image_operation::resolve_helper_program(helper));
         self
     }
 }
@@ -1937,9 +1937,7 @@ impl RootExecutor {
 /// sizing, refused here instead of silently building under
 /// whatever limit the caller happened to set. An executor
 /// that creates the isolation itself applies them instead.
-pub(crate) fn refuse_unhonourable_executor_fields(
-    fields: &ExecutorFields,
-) -> Result<(), ExecutorError> {
+pub fn refuse_unhonourable_executor_fields(fields: &ExecutorFields) -> Result<(), ExecutorError> {
     if fields.memory_bytes.is_some() {
         return Err(ExecutorError::unsupported(
             "request field memory_bytes is not supported by this executor: \
@@ -2076,7 +2074,7 @@ impl StepExecutor for RootExecutor {
                 // executor.
                 let env = typed_step_env(step, &self.root);
                 let identity = match step.run_as {
-                    RunAs::BuildUser => Some(buildcrab_core::image_operation::ToolIdentity::new(
+                    RunAs::BuildUser => Some(crate::image_operation::ToolIdentity::new(
                         self.build_uid,
                         self.build_gid,
                         {
@@ -2094,7 +2092,7 @@ impl StepExecutor for RootExecutor {
                 };
                 return run_typed_step(timeout, || {
                     Ok(
-                        match buildcrab_core::image_operation::run_image_operation_as(
+                        match crate::image_operation::run_image_operation_as(
                             operation, &self.root, &env, identity,
                         ) {
                             Ok(output) => StepOutcome {
@@ -2190,7 +2188,7 @@ impl StepExecutor for RootExecutor {
             #[cfg(not(target_os = "linux"))]
             let helper = helper.as_deref();
             return run_typed_step(timeout, || {
-                buildcrab_core::step_op::run_op(step, &self.root, &env, helper)
+                crate::step_op::run_op(step, &self.root, &env, helper)
             });
         }
         let expanded = expand_step_argv_globs(step, &self.root);
@@ -2334,9 +2332,8 @@ impl StepExecutor for RootExecutor {
         // and this step's capture files stay untouched.
         if let Some(program) = &step.run_if_program_absent {
             let mut probe_step = step.clone();
-            probe_step.command =
-                buildcrab_core::backend::BuildCommand::new(program.clone(), Vec::new())
-                    .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+            probe_step.command = crate::backend::BuildCommand::new(program.clone(), Vec::new())
+                .map_err(|error| ExecutorError::invocation(error.to_string()))?;
             match self.program_state(&probe_step, chroot, &env, &workdir) {
                 ProgramState::Absent => {}
                 ProgramState::Present | ProgramState::Broken(_) => {
@@ -2411,7 +2408,7 @@ impl StepExecutor for RootExecutor {
         #[cfg(not(unix))]
         let same_identity = true;
         #[cfg(target_os = "linux")]
-        let mut denial_file: Option<buildcrab_core::image_operation::ExecAsHandoff> = None;
+        let mut denial_file: Option<crate::image_operation::ExecAsHandoff> = None;
         // Scriptlet-capable install steps run rpm/dpkg
         // scriptlets chrooted into the root by the package
         // tool itself; stock init_buildsystem mounts /proc
@@ -2496,12 +2493,7 @@ impl StepExecutor for RootExecutor {
                 // could swap before the helper opens it.
                 let env_entries: Vec<(OsString, OsString)> = env.into_iter().collect();
                 let (helper_command, denial) =
-                    match buildcrab_core::image_operation::exec_as_command(
-                        helper,
-                        uid,
-                        gid,
-                        &env_entries,
-                    ) {
+                    match crate::image_operation::exec_as_command(helper, uid, gid, &env_entries) {
                         Ok(pair) => pair,
                         Err(error) => {
                             abort_capture();
@@ -2886,7 +2878,7 @@ fn collect_late(
 /// Returns `None` when `args` does not select the helper.
 /// The drop is Linux-only; elsewhere the token refuses
 /// with exit 125.
-pub(crate) fn run_exec_helper(args: &[OsString]) -> Option<i32> {
+pub fn run_exec_helper(args: &[OsString]) -> Option<i32> {
     if args.first().map(OsString::as_os_str) != Some(std::ffi::OsStr::new(EXEC_AS_TOKEN)) {
         return None;
     }
@@ -3047,14 +3039,14 @@ fn exec_helper(args: &[OsString]) -> i32 {
         use std::os::unix::ffi::OsStringExt as _;
         let read = open_carried(env_fd, false).and_then(|file| {
             let mut bytes = Vec::new();
-            file.take(buildcrab_core::image_operation::EXEC_AS_ENV_LIMIT as u64 + 1)
+            file.take(crate::image_operation::EXEC_AS_ENV_LIMIT as u64 + 1)
                 .read_to_end(&mut bytes)?;
             Ok(bytes)
         });
         let _ = nix::unistd::close(report_fd);
         let _ = nix::unistd::close(env_fd);
         match read {
-            Ok(bytes) if bytes.len() <= buildcrab_core::image_operation::EXEC_AS_ENV_LIMIT => bytes
+            Ok(bytes) if bytes.len() <= crate::image_operation::EXEC_AS_ENV_LIMIT => bytes
                 .split(|byte| *byte == 0)
                 .filter(|entry| !entry.is_empty())
                 .map(|entry| OsString::from_vec(entry.to_vec()))
@@ -3452,8 +3444,8 @@ fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use buildcrab_core::backend::BuildCommand;
-    use buildcrab_core::install::ExecutorErrorKind;
+    use crate::backend::BuildCommand;
+    use crate::install::ExecutorErrorKind;
 
     fn current_id(flag: &str) -> u32 {
         let output = std::process::Command::new("id").arg(flag).output().unwrap();
@@ -3487,8 +3479,8 @@ mod tests {
         // Handed the step directly, bypassing plan
         // validation, the executor refuses the same
         // combination instead of dropping one side.
-        use buildcrab_core::install::{OutputCapture, StepOp};
-        use buildcrab_core::runner::PosixPath;
+        use crate::install::{OutputCapture, StepOp};
+        use crate::runner::PosixPath;
 
         let dir = tempfile::tempdir().unwrap();
         let mut executor = executor(dir.path());
@@ -3511,8 +3503,8 @@ mod tests {
     fn output_capture_notes_absent_program_and_publishes_report() {
         use std::os::unix::fs::PermissionsExt;
 
-        use buildcrab_core::install::OutputCapture;
-        use buildcrab_core::runner::{PosixPath, StepText};
+        use crate::install::OutputCapture;
+        use crate::runner::{PosixPath, StepText};
 
         let dir = tempfile::tempdir().unwrap();
         let capture = || {
@@ -3581,8 +3573,8 @@ mod tests {
     fn run_if_program_absent_skips_whole_when_primary_present() {
         use std::os::unix::fs::PermissionsExt;
 
-        use buildcrab_core::install::OutputCapture;
-        use buildcrab_core::runner::PosixPath;
+        use crate::install::OutputCapture;
+        use crate::runner::PosixPath;
 
         let dir = tempfile::tempdir().unwrap();
         let other = dir.path().join("OTHER");
@@ -3662,8 +3654,8 @@ mod tests {
         use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt;
 
-        use buildcrab_core::install::OutputCapture;
-        use buildcrab_core::runner::{PosixPath, StepText};
+        use crate::install::OutputCapture;
+        use crate::runner::{PosixPath, StepText};
 
         let dir = tempfile::tempdir().unwrap();
         // Relative PATH entry resolves against the step
@@ -4131,9 +4123,9 @@ mod tests {
                     "-c".into(),
                     "pwd; cat \"$1\"; cat \"$2\"".into(),
                     "host-probe".into(),
-                    buildcrab_core::runner::StepText::literal(host_config.display().to_string()),
-                    buildcrab_core::runner::StepText::root_path(
-                        buildcrab_core::runner::PosixPath::new("/OTHER/archive.tar").unwrap(),
+                    crate::runner::StepText::literal(host_config.display().to_string()),
+                    crate::runner::StepText::root_path(
+                        crate::runner::PosixPath::new("/OTHER/archive.tar").unwrap(),
                     ),
                 ],
             )
@@ -4174,7 +4166,7 @@ mod tests {
         let mut executor = executor(dir.path());
         let declare = |program: &str, args: &[&str]| {
             step(program, args).with_normalize_tar_xattrs(
-                buildcrab_core::runner::PosixPath::new("/OTHER/preinstallimage.tar").unwrap(),
+                crate::runner::PosixPath::new("/OTHER/preinstallimage.tar").unwrap(),
             )
         };
         let outcome = executor
@@ -4206,9 +4198,8 @@ mod tests {
             "/sys/preinstallimage.tar",
             "/dev/null",
         ] {
-            let step = step("/bin/sh", &["-c", "exit 0"]).with_normalize_tar_xattrs(
-                buildcrab_core::runner::PosixPath::new(archive).unwrap(),
-            );
+            let step = step("/bin/sh", &["-c", "exit 0"])
+                .with_normalize_tar_xattrs(crate::runner::PosixPath::new(archive).unwrap());
             let error = chrooted.run_step(&step, None).unwrap_err();
             assert_eq!(error.kind, ExecutorErrorKind::Unsupported);
             assert!(error.message.contains("shadow"), "{archive}: {error}");
@@ -4484,7 +4475,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("home/abuild/src")).unwrap();
         let mut executor = executor(dir.path());
         let step = step("sh", &["-c", "pwd"])
-            .with_workdir(buildcrab_core::runner::PosixPath::new("/home/abuild/src").unwrap());
+            .with_workdir(crate::runner::PosixPath::new("/home/abuild/src").unwrap());
         let outcome = executor.run_step(&step, None).unwrap();
         assert_eq!(outcome.exit_code, Some(0));
         assert!(
@@ -4826,7 +4817,7 @@ mod tests {
         );
         executor
             .apply_executor_fields(&ExecutorFields {
-                build_user: Some(buildcrab_core::contract::BuildUserRef::new(1000, 1001).unwrap()),
+                build_user: Some(crate::contract::BuildUserRef::new(1000, 1001).unwrap()),
                 ..ExecutorFields::default()
             })
             .unwrap();
@@ -5000,10 +4991,7 @@ mod tests {
                 Some(Duration::from_secs(30)),
             )
             .unwrap_err();
-        assert_eq!(
-            error.kind,
-            buildcrab_core::install::ExecutorErrorKind::Spawn
-        );
+        assert_eq!(error.kind, crate::install::ExecutorErrorKind::Spawn);
         assert!(
             started.elapsed() >= SPAWN_BUSY_WAIT,
             "busy spawn returned before its bound: {:?}",
@@ -5029,10 +5017,7 @@ mod tests {
         let error = executor
             .run_step(&step("buildcrab-no-such-program", &[]), None)
             .unwrap_err();
-        assert_eq!(
-            error.kind,
-            buildcrab_core::install::ExecutorErrorKind::Spawn
-        );
+        assert_eq!(error.kind, crate::install::ExecutorErrorKind::Spawn);
     }
 
     #[cfg(target_os = "linux")]
@@ -5053,8 +5038,8 @@ mod tests {
         // its own environment, and the carried
         // environment beside itself, then refuses.
         let dir = tempfile::tempdir().unwrap();
-        let helper = buildcrab_core::test_helper::install_fake_helper(
-            "buildcrab-fake-exec-helper",
+        let helper = crate::test_helper::install_fake_helper(
+            "buildcrab-core-fake-exec-helper",
             dir.path(),
             "refuse-helper",
         );
@@ -5127,13 +5112,9 @@ mod tests {
                 nix::unistd::close(fd).unwrap();
             }
             let env = vec![(OsString::from("MARKER"), OsString::from("yes"))];
-            let (command, mut handoff) = buildcrab_core::image_operation::exec_as_command(
-                Path::new("/bin/true"),
-                0,
-                0,
-                &env,
-            )
-            .unwrap();
+            let (command, mut handoff) =
+                crate::image_operation::exec_as_command(Path::new("/bin/true"), 0, 0, &env)
+                    .unwrap();
             let args: Vec<String> = command
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -5229,7 +5210,7 @@ mod tests {
     fn root_relative_env_and_argv_resolve_against_root() {
         use std::collections::BTreeMap;
 
-        use buildcrab_core::runner::{PosixPath, StepText};
+        use crate::runner::{PosixPath, StepText};
 
         let dir = tempfile::tempdir().unwrap();
         let mut executor = executor(dir.path());
@@ -5268,7 +5249,7 @@ mod tests {
     fn expansion_unsafe_root_refuses_root_relative_step_before_spawn() {
         use std::collections::BTreeMap;
 
-        use buildcrab_core::runner::{PosixPath, StepText};
+        use crate::runner::{PosixPath, StepText};
 
         // The in-root counterpart of an expansion-unsafe
         // mount point: the prepared root directory is the
@@ -5291,7 +5272,7 @@ mod tests {
             let error = executor.run_step(&root_step, None).unwrap_err();
             assert_eq!(
                 error.kind,
-                buildcrab_core::install::ExecutorErrorKind::Invocation,
+                crate::install::ExecutorErrorKind::Invocation,
                 "{segment}"
             );
             assert!(
@@ -5314,7 +5295,7 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        use buildcrab_core::runner::{PosixPath, StepText};
+        use crate::runner::{PosixPath, StepText};
 
         // The refusal is on the root path value, before spawn;
         // the directory is not created (APFS rejects non-UTF-8
@@ -5331,10 +5312,7 @@ mod tests {
             StepText::root_path(PosixPath::new("/OTHER").unwrap()),
         )]));
         let error = executor.run_step(&step, None).unwrap_err();
-        assert_eq!(
-            error.kind,
-            buildcrab_core::install::ExecutorErrorKind::Invocation
-        );
+        assert_eq!(error.kind, crate::install::ExecutorErrorKind::Invocation);
         assert!(error.message.contains("UTF-8"), "{}", error.message);
     }
 
@@ -5342,7 +5320,7 @@ mod tests {
     fn relative_or_empty_root_refuses_root_relative_step_before_spawn() {
         use std::collections::BTreeMap;
 
-        use buildcrab_core::runner::{PosixPath, StepText};
+        use crate::runner::{PosixPath, StepText};
 
         // A relative root prefix resolves against the step
         // workdir (`root/SOURCES/root/OTHER`) and an empty one
@@ -5367,7 +5345,7 @@ mod tests {
             let error = executor.run_step(&step, None).unwrap_err();
             assert_eq!(
                 error.kind,
-                buildcrab_core::install::ExecutorErrorKind::Invocation,
+                crate::install::ExecutorErrorKind::Invocation,
                 "{root:?}"
             );
             assert!(

@@ -812,7 +812,7 @@ pub fn changelog_from_changes(
     let stem = file_name
         .strip_suffix(".src.rpm")
         .or_else(|| file_name.strip_suffix(".spec"))
-        .unwrap_or(&file_name);
+        .unwrap_or(file_name);
     let mut candidates: Vec<String> = Vec::new();
     let entries = fs::read_dir(recipe_dir)
         .map_err(|error| format!("cannot read {}: {error}", recipe_dir.display()))?;

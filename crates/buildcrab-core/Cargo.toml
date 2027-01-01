@@ -36,6 +36,9 @@ tar = "0.4"
 # member and extract without a bound.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 url = "2.5"
+# Atomic-write temporary files in fsutil (the JSON verdict
+# and OBS layout publish path).
+tempfile = "3"
 
 [target."cfg(windows)".dependencies]
 # Hardlink count via GetFileInformationByHandle
@@ -47,20 +50,29 @@ libc = "0.2"
 # Descriptor-relative no-follow opens for the tar xattr
 # ordering traversal; unsafe_code is forbidden workspace-wide.
 rustix = { version = "1", features = ["fs", "process"] }
-# Safe close wrapper for the fake helper's inherited
-# handoff descriptors (test-helper only, never in the
-# shipped library): rustix close is unsafe and
-# unsafe_code is forbidden workspace-wide.
-nix = { version = "0.32", default-features = false, optional = true }
+# Safe setgroups/setgid/setuid/getgroups wrappers for the
+# executor identity drop, plus unshare/mount for the chroot
+# procfs; rustix exposes no setters and unsafe_code is
+# forbidden workspace-wide. The drop is Linux-only: nix has
+# no setgroups/getgroups on Apple platforms, and other
+# platforms refuse identity switching as Unsupported instead
+# of inheriting groups. Also the safe close wrapper for the
+# fake helper's inherited handoff descriptors.
+nix = { version = "0.32", default-features = false, features = ["user", "fs", "mount", "sched"] }
 
 
 [features]
+# Harness-only payload directory order perturbation in the
+# executor, forwarded by the binary crate's obs-harness
+# feature. Never a default: a shipped consumer carries no
+# env-controlled root mutation.
+obs-harness = []
 # Test-only fake identity-drop helper (see
 # src/test_helper.rs), built as an example target so
 # `cargo test` produces a plain binary unit tests can
 # install. Never a default: the shipped library and
 # any installed binary carry no fake helper.
-test-helper = ["dep:nix"]
+test-helper = []
 
 [[example]]
 name = "buildcrab-core-fake-exec-helper"

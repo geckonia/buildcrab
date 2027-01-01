@@ -18,6 +18,11 @@ obs-harness = []
 
 [dependencies]
 buildcrab-core = { version = "0.1.2", path = "../buildcrab-core" }
+# The dispatch CLI definition (info/run help, man pages,
+# completions) lives with the dispatch it describes, so an
+# embedder self-executing the engine and the standalone
+# binary render the same surface.
+clap = { version = "4", features = ["derive"] }
 alpm-srcinfo = "0.7"
 alpm-types = "0.14"
 # alpm-srcinfo 0.7 still depends on alpm-types 0.13; the alias names
@@ -41,9 +46,14 @@ yaml_serde = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The bwrap shim descriptor handling (dispatch surface):
+# safe descriptor wrappers, unsafe_code is forbidden.
+rustix = { version = "1", features = ["fs"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "user"] }
 
 [dev-dependencies]
 criterion = "0.8.2"
+tempfile = "3"
 
 [[bench]]
 name = "spec_parse"

@@ -68,7 +68,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Read;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -88,10 +87,13 @@ use buildcrab_core::engine;
 use buildcrab_core::install::ExecutorFields;
 use buildcrab_core::{named_symlink_metadata, physical_path};
 
-use crate::executor::{
+use buildcrab_core::executor::{
     DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, PayloadDirOrder, RootExecutor,
     refuse_unhonourable_executor_fields,
 };
+#[cfg(target_os = "linux")]
+use buildcrab_core::fsutil::mountinfo_entries;
+use buildcrab_core::fsutil::read_text_capped;
 
 /// Buildconfig directives as distro settings: the conversion
 /// lives in `buildcrab_backends::rpm::obs_conversion`, linked
@@ -616,86 +618,6 @@ fn looks_like_url(value: &str) -> bool {
 pub(crate) const MAX_RPMLIST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BUILDCONFIG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RECIPE_PROBE_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Read a caller text file whole, capped: the opened
-/// descriptor is judged (regular file, length), and the
-/// read itself is bounded one byte past the cap so a file
-/// growing under the read still refuses naming the bound.
-/// Regular files only, deliberately: a FIFO or device
-/// (such as `/dev/stdin`) refuses naming the file instead
-/// of blocking on open or streaming unbounded input;
-/// callers pass placed regular files. The path is judged
-/// before opening so a FIFO refuses without blocking,
-/// and the opened descriptor is judged again so a swap
-/// under the open still refuses.
-pub(crate) fn read_bytes_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, String> {
-    let path_metadata = fs::metadata(path)
-        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
-    if !path_metadata.is_file() {
-        return Err(format!(
-            "cannot read {what} {}: not a regular file; refusing",
-            path.display()
-        ));
-    }
-    // Non-blocking open: a FIFO swapped in after the
-    // path judgement above refuses on the descriptor
-    // judgement below instead of blocking the open
-    // until a writer appears.
-    #[cfg(unix)]
-    let mut file = {
-        use rustix::fs::{Mode, OFlags};
-        let fd = rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
-        fs::File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let mut file = fs::File::open(path)
-        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "cannot read {what} {}: not a regular file; refusing",
-            path.display()
-        ));
-    }
-    if metadata.len() > cap {
-        return Err(format!(
-            "cannot read {what} {}: {} bytes exceeds the {cap} byte cap; refusing",
-            path.display(),
-            metadata.len()
-        ));
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(cap + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
-    if bytes.len() as u64 > cap {
-        return Err(format!(
-            "cannot read {what} {}: exceeds the {cap} byte cap; refusing",
-            path.display()
-        ));
-    }
-    Ok(bytes)
-}
-
-/// [`read_bytes_capped`] as UTF-8 text; invalid UTF-8
-/// refuses naming the file, never transcoded by guess.
-pub(crate) fn read_text_capped(path: &Path, cap: u64, what: &str) -> Result<String, String> {
-    let bytes = read_bytes_capped(path, cap, what)?;
-    String::from_utf8(bytes).map_err(|error| {
-        format!(
-            "cannot read {what} {} as UTF-8 text: {error}; refusing",
-            path.display()
-        )
-    })
-}
 
 /// Replace control characters (including CR/LF) in a value
 /// interpolated into a log line, so a field cannot forge lines.
@@ -3625,7 +3547,7 @@ fn write_plain_file_relative(base: &Path, rel: &Path, bytes: &[u8]) -> Result<()
         // Create the temporary file in the opened directory,
         // exclusively: a planted name retries with a fresh
         // name instead of being truncated.
-        let (temp_name, mut temp) = crate::fsutil::create_exclusive_temp(&dir)
+        let (temp_name, mut temp) = buildcrab_core::fsutil::create_exclusive_temp(&dir)
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
         // Private while writing; the published mode is
         // set on the descriptor before the rename.
@@ -3784,8 +3706,8 @@ fn copy_plain_file_relative(
                 return Err(format!("cannot stat {}: {error}", dest_rel.display()));
             }
         }
-        let (temp_name, mut temp) =
-            crate::fsutil::create_exclusive_temp(&dest_dir).map_err(|error| {
+        let (temp_name, mut temp) = buildcrab_core::fsutil::create_exclusive_temp(&dest_dir)
+            .map_err(|error| {
                 format!(
                     "cannot stage artifact {} to {}: {error}",
                     src_rel.display(),
@@ -3889,7 +3811,7 @@ fn copy_plain_file_relative(
         // on the destination name.
         let dest = base.join(dest_rel);
         let dest_parent = dest.parent().unwrap_or(base);
-        let (temp, mut temp_file) = crate::fsutil::create_exclusive_temp_path(dest_parent)
+        let (temp, mut temp_file) = buildcrab_core::fsutil::create_exclusive_temp_path(dest_parent)
             .map_err(|error| {
                 format!(
                     "cannot stage artifact {} to {}: {error}",
@@ -4183,7 +4105,11 @@ fn ensure_root_dir(root: &Path) -> Result<(), String> {
 /// other component keeps an existing 0o1777.
 fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     ensure_root_dir(root)?;
-    crate::fsutil::ensure_dir_no_symlink(root, rel, crate::fsutil::EnsureDirWording::Layout)
+    buildcrab_core::fsutil::ensure_dir_no_symlink(
+        root,
+        rel,
+        buildcrab_core::fsutil::EnsureDirWording::Layout,
+    )
 }
 
 /// Ensure `root/rel` and record every component for chown, so
@@ -4228,12 +4154,12 @@ fn atomic_write_no_symlink_mode(
     bytes: &[u8],
     mode: Option<u32>,
 ) -> Result<(), String> {
-    crate::fsutil::atomic_write(
+    buildcrab_core::fsutil::atomic_write(
         path,
         bytes,
         mode,
-        crate::fsutil::AtomicTarget::RefuseNonRegular,
-        crate::fsutil::AtomicParent::RefuseSymlink,
+        buildcrab_core::fsutil::AtomicTarget::RefuseNonRegular,
+        buildcrab_core::fsutil::AtomicParent::RefuseSymlink,
     )
 }
 
@@ -4244,12 +4170,12 @@ fn atomic_write_no_symlink_mode(
 /// refuses instead of being replaced or written
 /// through.
 fn atomic_write_caller_owned(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    crate::fsutil::atomic_write(
+    buildcrab_core::fsutil::atomic_write(
         path,
         bytes,
         None,
-        crate::fsutil::AtomicTarget::RefuseNonRegular,
-        crate::fsutil::AtomicParent::Resolve,
+        buildcrab_core::fsutil::AtomicTarget::RefuseNonRegular,
+        buildcrab_core::fsutil::AtomicParent::Resolve,
     )
 }
 
@@ -5179,33 +5105,6 @@ fn signal_tied(proc: ProcId) -> Result<(), String> {
 /// escapes in the mountpoint decoded. A malformed line is an
 /// error, not a dropped mount: the callers prove a negative
 /// (no mount inside the root, no hidepid) from this list.
-#[cfg(target_os = "linux")]
-pub(crate) fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let malformed = || {
-            format!(
-                "cannot parse /proc/self/mountinfo line {line:?}; \
-                 enumeration cannot be verified"
-            )
-        };
-        let (left, right) = line.split_once(" - ").ok_or_else(malformed)?;
-        let left_fields: Vec<&str> = left.split_whitespace().collect();
-        let right_fields: Vec<&str> = right.split_whitespace().collect();
-        if left_fields.len() < 6 || right_fields.len() < 3 {
-            return Err(malformed());
-        }
-        entries.push((
-            PathBuf::from(crate::fsutil::unescape_mountinfo(left_fields[4])),
-            right_fields[2].to_owned(),
-        ));
-    }
-    Ok(entries)
-}
-
 /// The hidepid setting of the `/proc` mount this process
 /// sees (the last such mount wins), as `(hidepid, gid
 /// exception)`. No `/proc` mount listed, or a hidepid/gid
@@ -5946,12 +5845,12 @@ fn write_typed_verdict(records: &TypedRecords, verdict: &Verdict) -> Result<(), 
     // worker directory (the parent resolves), or a
     // stale verdict survives; the target name itself
     // still refuses a symlink.
-    crate::fsutil::atomic_write(
+    buildcrab_core::fsutil::atomic_write(
         path,
         text.as_bytes(),
         None,
-        crate::fsutil::AtomicTarget::RefuseNonRegular,
-        crate::fsutil::AtomicParent::Resolve,
+        buildcrab_core::fsutil::AtomicTarget::RefuseNonRegular,
+        buildcrab_core::fsutil::AtomicParent::Resolve,
     )
     .map_err(|message| format!("cannot write typed verdict: {message}"))
 }
@@ -6088,22 +5987,22 @@ fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String>
     // FIFO target refuses instead of being written
     // through or replaced; the parent syncs after
     // the rename.
-    crate::fsutil::atomic_write_with(
+    buildcrab_core::fsutil::atomic_write_with(
         target,
         None,
-        crate::fsutil::AtomicTarget::RefuseNonRegular,
-        crate::fsutil::AtomicParent::RefuseSymlink,
+        buildcrab_core::fsutil::AtomicTarget::RefuseNonRegular,
+        buildcrab_core::fsutil::AtomicParent::RefuseSymlink,
         &format!("cannot write typed rpmcrab document {}", target.display()),
         |temp| {
             let mut input = fs::File::open(&source).map_err(|error| {
-                crate::fsutil::AtomicWriteError::Message(format!(
+                buildcrab_core::fsutil::AtomicWriteError::Message(format!(
                     "cannot read staged rpmcrab document {}: {error}",
                     source.display()
                 ))
             })?;
             std::io::copy(&mut input, temp)
                 .map(|_| ())
-                .map_err(crate::fsutil::AtomicWriteError::from)
+                .map_err(buildcrab_core::fsutil::AtomicWriteError::from)
         },
     )
 }
@@ -9640,7 +9539,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let error = read_bytes_capped(&fifo, MAX_RPMLIST_BYTES, "rpmlist").unwrap_err();
+        let error = buildcrab_core::fsutil::read_bytes_capped(&fifo, MAX_RPMLIST_BYTES, "rpmlist")
+            .unwrap_err();
         assert!(error.contains("not a regular file"), "{error}");
     }
 

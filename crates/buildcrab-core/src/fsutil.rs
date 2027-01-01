@@ -1,17 +1,18 @@
-//! Filesystem helpers shared by the CLI surfaces (the OBS
-//! adapter, the executor, and the JSON surface), so the
-//! symlink, atomic-publish, and temporary-name discipline
+//! Filesystem helpers shared by the engine surfaces (the OBS
+//! adapter in the binary crate, the executor, and the JSON
+//! dispatch in `buildcrab-backends`), so the symlink,
+//! atomic-publish, capped-read, and temporary-name discipline
 //! exists once instead of per surface.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// Which surface's error wording [`ensure_dir_no_symlink`]
 /// reports. The judgement is identical; the surfaces name
 /// the refusal differently and callers match on it.
 #[derive(Clone, Copy)]
-pub(crate) enum EnsureDirWording {
+pub enum EnsureDirWording {
     /// Executor build-ownership hand-over. Unix-only: the
     /// executor hand-over surface does not exist elsewhere.
     #[cfg(unix)]
@@ -27,7 +28,7 @@ pub(crate) enum EnsureDirWording {
 /// step and can plant intermediate symlinks (`usr -> /etc`).
 /// The root itself is the caller's: an existing root is not
 /// created or judged here.
-pub(crate) fn ensure_dir_no_symlink(
+pub fn ensure_dir_no_symlink(
     root: &Path,
     rel: &Path,
     wording: EnsureDirWording,
@@ -77,7 +78,7 @@ pub(crate) fn ensure_dir_no_symlink(
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                buildcrab_core::create_dir_capped(&current).map_err(|error| match wording {
+                crate::create_dir_capped(&current).map_err(|error| match wording {
                     #[cfg(unix)]
                     EnsureDirWording::Ownership => format!(
                         "build ownership hand-over cannot create {}: {error}",
@@ -102,8 +103,8 @@ pub(crate) fn ensure_dir_no_symlink(
                 });
             }
         };
-        buildcrab_core::ensure_root_component_mode(&prefix, &current, created, None).map_err(
-            |error| match wording {
+        crate::ensure_root_component_mode(&prefix, &current, created, None).map_err(|error| {
+            match wording {
                 #[cfg(unix)]
                 EnsureDirWording::Ownership => format!(
                     "build ownership hand-over cannot set mode on {}: {error}",
@@ -112,14 +113,14 @@ pub(crate) fn ensure_dir_no_symlink(
                 EnsureDirWording::Layout => {
                     format!("cannot set mode on {}: {error}", current.display())
                 }
-            },
-        )?;
+            }
+        })?;
     }
     Ok(current)
 }
 
 /// How [`atomic_write_with`] judges a pre-existing target.
-pub(crate) enum AtomicTarget {
+pub enum AtomicTarget {
     /// A symlinked, directory, or other non-regular target
     /// refuses; the rename publish never destroys it.
     RefuseNonRegular,
@@ -131,7 +132,7 @@ pub(crate) enum AtomicTarget {
 
 /// How [`atomic_write_with`] judges a symlinked parent
 /// directory.
-pub(crate) enum AtomicParent {
+pub enum AtomicParent {
     /// A symlinked parent refuses instead of being
     /// written through (the OBS layout discipline).
     RefuseSymlink,
@@ -144,7 +145,7 @@ pub(crate) enum AtomicParent {
 }
 
 /// Failure from the writer closure of [`atomic_write_with`].
-pub(crate) enum AtomicWriteError {
+pub enum AtomicWriteError {
     /// An I/O failure, reported under the caller's error
     /// prefix.
     Io(std::io::Error),
@@ -163,7 +164,7 @@ impl From<std::io::Error> for AtomicWriteError {
 /// so a reader never sees a truncated file and a failed
 /// write leaves the previous file intact. Errors report as
 /// `cannot write <path>: <error>`.
-pub(crate) fn atomic_write(
+pub fn atomic_write(
     path: &Path,
     bytes: &[u8],
     mode: Option<u32>,
@@ -185,7 +186,7 @@ pub(crate) fn atomic_write(
 /// is then mode-pinned (Unix, when `mode` is given),
 /// synced, and renamed over `path`. I/O failures report
 /// as `<error_prefix>: <error>`.
-pub(crate) fn atomic_write_with(
+pub fn atomic_write_with(
     path: &Path,
     mode: Option<u32>,
     target: AtomicTarget,
@@ -372,7 +373,7 @@ fn create_with_retry<T, E>(
 /// rename/unlink in the same directory) and the open file.
 /// A planted name retries with a fresh name.
 #[cfg(unix)]
-pub(crate) fn create_exclusive_temp(
+pub fn create_exclusive_temp(
     dir: &std::os::fd::OwnedFd,
 ) -> Result<(String, fs::File), rustix::io::Errno> {
     create_exclusive_temp_with_name(dir, temp_name)
@@ -406,9 +407,7 @@ fn create_exclusive_temp_with_name(
 /// this form serves surfaces without a directory
 /// descriptor.
 #[cfg(any(not(unix), test))]
-pub(crate) fn create_exclusive_temp_path(
-    parent: &Path,
-) -> Result<(PathBuf, fs::File), std::io::Error> {
+pub fn create_exclusive_temp_path(parent: &Path) -> Result<(PathBuf, fs::File), std::io::Error> {
     create_exclusive_temp_path_with_name(parent, temp_name)
 }
 
@@ -436,7 +435,7 @@ fn create_exclusive_temp_path_with_name(
 /// UTF-8 sequence decodes to the character it encodes,
 /// never to one character per byte.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn unescape_mountinfo(field: &str) -> String {
+pub fn unescape_mountinfo(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -454,6 +453,117 @@ pub(crate) fn unescape_mountinfo(field: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Read a caller file whole, capped: the opened descriptor
+/// is judged (regular file, length), and the read itself is
+/// bounded one byte past the cap so a file growing under the
+/// read still refuses naming the bound. Regular files only,
+/// deliberately: a FIFO or device (such as `/dev/stdin`)
+/// refuses naming the file instead of blocking on open or
+/// streaming unbounded input; callers pass placed regular
+/// files. The path is judged before opening so a FIFO
+/// refuses without blocking, and the opened descriptor is
+/// judged again so a swap under the open still refuses.
+pub fn read_bytes_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, String> {
+    let path_metadata = fs::metadata(path)
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    if !path_metadata.is_file() {
+        return Err(format!(
+            "cannot read {what} {}: not a regular file; refusing",
+            path.display()
+        ));
+    }
+    // Non-blocking open: a FIFO swapped in after the
+    // path judgement above refuses on the descriptor
+    // judgement below instead of blocking the open
+    // until a writer appears.
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot read {what} {}: not a regular file; refusing",
+            path.display()
+        ));
+    }
+    if metadata.len() > cap {
+        return Err(format!(
+            "cannot read {what} {}: {} bytes exceeds the {cap} byte cap; refusing",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "cannot read {what} {}: exceeds the {cap} byte cap; refusing",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// [`read_bytes_capped`] as UTF-8 text; invalid UTF-8
+/// refuses naming the file, never transcoded by guess.
+pub fn read_text_capped(path: &Path, cap: u64, what: &str) -> Result<String, String> {
+    let bytes = read_bytes_capped(path, cap, what)?;
+    String::from_utf8(bytes).map_err(|error| {
+        format!(
+            "cannot read {what} {} as UTF-8 text: {error}; refusing",
+            path.display()
+        )
+    })
+}
+
+/// Mount points and super options from `/proc/self/mountinfo`
+/// text: `(mountpoint, super_options)` per line, octal
+/// escapes in the mountpoint decoded. A malformed line is an
+/// error, not a dropped mount: the callers prove a negative
+/// (no mount inside the root, no hidepid) from this list.
+#[cfg(target_os = "linux")]
+pub fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let malformed = || {
+            format!(
+                "cannot parse /proc/self/mountinfo line {line:?}; \
+                 enumeration cannot be verified"
+            )
+        };
+        let (left, right) = line.split_once(" - ").ok_or_else(malformed)?;
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 6 || right_fields.len() < 3 {
+            return Err(malformed());
+        }
+        entries.push((
+            PathBuf::from(unescape_mountinfo(left_fields[4])),
+            right_fields[2].to_owned(),
+        ));
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

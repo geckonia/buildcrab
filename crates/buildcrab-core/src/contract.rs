@@ -269,6 +269,28 @@ fn opaque_colons_valid(value: &str) -> bool {
 /// whitespace/control, and no URL/credential shape: no `@`
 /// (userinfo), and colons only in the name forms
 /// [`opaque_colons_valid`] admits.
+/// Solver-origin label form: bounded, no whitespace/control,
+/// and no URL/credential shape. Colons are admitted — OBS
+/// project names (`openSUSE:Factory:ARM`) carry several.
+fn validate_origin(value: &str) -> Result<(), ContractError> {
+    if value.is_empty() {
+        return Err(ContractError::EmptyField { field: "origin" });
+    }
+    let valid = value.len() <= 256
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !value.contains("://")
+        && !value.contains('@')
+        && !value.contains(['?', '#', '=', '%']);
+    if valid {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidField {
+            field: "origin",
+            reason: "must be a bounded origin label without URL credentials",
+        })
+    }
+}
+
 pub(crate) fn validate_opaque_name(field: &'static str, value: &str) -> Result<(), ContractError> {
     if value.is_empty() {
         return Err(ContractError::EmptyField { field });
@@ -2559,10 +2581,14 @@ impl DependencyRef {
         Ok(self)
     }
 
-    /// Attach the solver-recorded origin, verbatim.
+    /// Attach the solver-recorded origin, verbatim. The origin
+    /// names where the solver found the package — an OBS
+    /// project such as `openSUSE:Factory:ARM`, colons and all —
+    /// not a dependency name, so it validates as a bounded
+    /// origin label, not with the dependency-name colon rules.
     pub fn with_origin(mut self, origin: impl Into<String>) -> Result<Self, ContractError> {
         let origin = origin.into();
-        validate_opaque_name("origin", &origin)?;
+        validate_origin(&origin)?;
         self.origin = Some(origin);
         Ok(self)
     }
@@ -7622,6 +7648,19 @@ mod tests {
         assert_eq!(dep.constraint(), Some(">= 2.0"));
         assert_eq!(dep.hdrmd5(), Some("0123456789abcdef0123456789abcdef"));
         assert_eq!(dep.origin(), Some("solver"));
+        // An OBS project origin carries several colons; the
+        // dependency-name colon rules must not refuse it.
+        let origin_dep = DependencyRef::new("bash")
+            .unwrap()
+            .with_origin("openSUSE:Factory:ARM")
+            .unwrap();
+        assert_eq!(origin_dep.origin(), Some("openSUSE:Factory:ARM"));
+        assert!(
+            DependencyRef::new("bash")
+                .unwrap()
+                .with_origin("https://user@example.invalid/repo")
+                .is_err()
+        );
         assert!(dep.is_installonly());
         assert!(dep.is_sysroot());
     }

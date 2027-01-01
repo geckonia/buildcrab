@@ -11,6 +11,8 @@ pub mod backend;
 pub mod contract;
 pub mod declaration;
 pub mod engine;
+pub mod executor;
+pub mod fsutil;
 pub mod image_operation;
 pub mod install;
 pub mod metrics;

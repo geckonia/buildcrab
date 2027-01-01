@@ -27,10 +27,13 @@
 
 pub mod apk;
 pub mod arch;
+pub(crate) mod bwrap_shim;
 pub mod deb;
+pub mod dispatch;
 pub mod docker;
 pub mod docker_containerinfo;
 pub mod flatpak;
+pub(crate) mod json;
 pub mod kiwi;
 pub mod preinstallimage;
 pub mod productcompose;
@@ -45,6 +48,46 @@ pub use kiwi::KiwiBackend;
 pub use preinstallimage::PreinstallImageBackend;
 pub use productcompose::ProductComposeBackend;
 pub use rpm::RpmBackend;
+
+/// The engine version this crate's dispatch reports: the
+/// linked `buildcrab-core` version, so an embedder probing its
+/// own self-exec copy checks the version it linked, never a
+/// separately pinned binary version.
+pub use buildcrab_core::engine::ENGINE_VERSION;
+
+/// Test-side registry of the engine-info entries, one
+/// row per backend: `(backend, [(distro, release,
+/// arches)])`. Surface tests read this table instead of
+/// branching per backend. A backend absent from the
+/// table reports no entries.
+#[cfg(test)]
+pub(crate) type ClaimedRow = (&'static str, Option<&'static str>, &'static [&'static str]);
+#[cfg(test)]
+pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
+    ("apk", &[("alpine", Some("3.20"), &["x86_64"])]),
+    ("arch", &[("archlinux", None, &["x86_64"])]),
+    ("deb", &[("debian", Some("13"), &["x86_64"])]),
+    (
+        "flatpak",
+        &[("org.freedesktop.Platform", Some("24.08"), &["x86_64"])],
+    ),
+    (
+        "kiwi",
+        &[("openSUSE:Factory", None, &["x86_64", "aarch64"])],
+    ),
+    (
+        "rpm",
+        &[
+            ("openSUSE:Factory", None, &["x86_64"]),
+            ("openSUSE:Leap", Some("16.0"), &["x86_64"]),
+            ("openSUSE:Factory", None, &["aarch64"]),
+            ("openSUSE:Factory", None, &["ppc64le"]),
+            ("openSUSE:Factory", None, &["s390x"]),
+            ("openSUSE:Factory", None, &["riscv64"]),
+            ("openSUSE:Factory", None, &["i586"]),
+        ],
+    ),
+];
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};

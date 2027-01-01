@@ -22,9 +22,8 @@
 //! - a name containing `launcher` opens the report and
 //!   environment files named in argv without close-on-exec
 //!   and execs the named helper with the descriptor
-//!   protocol; the buildcrab wrapper first takes
-//!   supplementary groups 0 and 1234 for
-//!   `setgroups-launcher` (rustix has no setter);
+//!   protocol; `setgroups-launcher` first takes
+//!   supplementary groups 0 and 1234 (rustix has no setter);
 //! - a name containing `umask-probe` prints its umask and
 //!   creates the file named in argv;
 //! - a name containing `probe` prints pid, uid, gid, the
@@ -197,6 +196,18 @@ fn run() -> std::io::Result<i32> {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let beside = exe.parent().unwrap_or(Path::new(".")).to_owned();
+    // The setgroups launcher first takes supplementary
+    // groups 0 and 1234, which needs the `nix` setter
+    // rustix does not expose; it lives here so every fake
+    // helper binary shares the one implementation.
+    #[cfg(target_os = "linux")]
+    if mode.contains("setgroups") {
+        nix::unistd::setgroups(&[
+            nix::unistd::Gid::from_raw(0),
+            nix::unistd::Gid::from_raw(1234),
+        ])
+        .expect("take supplementary groups for the drop probe");
+    }
     if mode.contains("launcher") {
         // <report> <env> <helper> <uid> <gid> -- <program>
         let arg = |index: usize| {

@@ -3028,6 +3028,8 @@ packagesets:
         std::fs::hard_link(&pool, other.join("example/pool.rpm")).unwrap();
         for (path, mode) in [
             (other.join("disc.iso"), 0o600),
+            (other.join("-disc.iso"), 0o600),
+            (other.join(".hidden"), 0o600),
             (other.join("summary.report"), 0o640),
             (other.join("example"), 0o700),
             (other.join("example/repodata/repomd.xml"), 0o640),

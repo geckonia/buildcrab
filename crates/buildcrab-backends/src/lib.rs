@@ -1714,7 +1714,7 @@ pub(crate) fn operation_step(
 /// An image-operation step declaring `run_as`: the
 /// engine logic stays in the engine process, while
 /// the operation's external tools spawn as that
-/// identity and its published sidecars belong to it.
+/// identity and its published files belong to it.
 pub(crate) fn operation_step_as(
     id: &str,
     operation: buildcrab_core::image_operation::ImageOperation,

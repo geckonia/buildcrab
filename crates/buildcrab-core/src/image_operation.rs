@@ -46,7 +46,7 @@ use crate::runner::{PosixPath, SPAWN_BUSY_WAIT, kill_process_group, spawn_retry_
 pub const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
 
 /// The identity an operation's external tools spawn as
-/// and its published sidecars belong to: the prepared
+/// and its published files belong to: the prepared
 /// root's build user. Dropping to a different identity
 /// routes through the engine binary's identity-drop
 /// helper, which clears supplementary groups before
@@ -319,7 +319,7 @@ struct Context<'a> {
     env: &'a BTreeMap<String, String>,
     log: String,
     /// The identity external tools spawn as and
-    /// published sidecars belong to, when the step
+    /// published files belong to, when the step
     /// declares the build user. `None` is the engine
     /// identity.
     identity: Option<ToolIdentity>,
@@ -388,7 +388,7 @@ pub fn run_image_operation(
 
 /// Run one operation with its external tools spawned
 /// as `identity` (the prepared root's build user) and
-/// its published sidecars owned by that identity, so
+/// its published files owned by that identity, so
 /// a root engine never leaves build-user outputs the
 /// build user cannot update. The engine logic itself
 /// stays in the engine process; only the spawned
@@ -463,7 +463,7 @@ fn run_operation(ctx: &mut Context<'_>, operation: &ImageOperation) -> Result<()
                 // A wrapper shape that cannot retar
                 // refuses by name; the original bytes
                 // stand and nothing publishes unpinned.
-                retar_pinned(&archive, *epoch).map_err(|error| {
+                retar_pinned(&archive, *epoch, ctx.owner()).map_err(|error| {
                     format!(
                         "archive {} cannot retar under the declared \
                          epoch: {error}; refusing",
@@ -623,10 +623,6 @@ fn hand_over(path: &Path, identity: Option<(u32, u32)>) -> Result<(), String> {
 /// temp name is never followed, the destination name is
 /// replaced rather than written through, and a failed
 /// publish leaves the existing file standing.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_atomic_as(path, bytes, None)
-}
-
 fn write_atomic_as(path: &Path, bytes: &[u8], identity: Option<(u32, u32)>) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let (tmp, mut file) = exclusive_temp_file(dir, "write")
@@ -2824,7 +2820,7 @@ fn kiwi_container_postprocess(
 /// 0755/0644, and member mtimes at the epoch. Member
 /// payloads spool through temporary files, so a large
 /// blob never loads whole.
-fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
+fn retar_pinned(archive: &Path, epoch: u64, owner: Option<(u32, u32)>) -> Result<(), String> {
     let file =
         std::fs::File::open(archive).map_err(|error| io_error("cannot open", archive, &error))?;
     let mut reader = tar::Archive::new(file);
@@ -2922,12 +2918,11 @@ fn retar_pinned(archive: &Path, epoch: u64) -> Result<(), String> {
             .map_err(|error| format!("cannot retar archive {}: {error}", archive.display()))
     })();
     write?;
-    let renamed = std::fs::rename(out_path.path(), archive)
-        .map_err(|error| io_error("cannot publish", archive, &error));
-    if renamed.is_ok() {
+    let published = publish_temp(out_path.path(), archive, owner);
+    if published.is_ok() {
         out_path.disarm();
     }
-    renamed
+    published
 }
 
 // ---- kiwi archive-internal pin ----
@@ -3711,8 +3706,7 @@ fn kiwi_internal_archive_pin(
     // atomic, the set is not).
     for (name, mut tmp) in staged {
         let archive = dir.join(&name);
-        std::fs::rename(tmp.path(), &archive)
-            .map_err(|error| io_error("cannot publish", &archive, &error))?;
+        publish_temp(tmp.path(), &archive, ctx.owner())?;
         tmp.disarm();
         if sidecars.contains(&format!("{name}.sha256")) {
             write_sha256_sidecar(&archive, ctx.owner())?;
@@ -8973,9 +8967,11 @@ fn milestone_stamps(
         let Some(stem) = stem else { continue };
         let stamp = sanitised_bare_join(&dir, &format!("{stem}.milestone"))
             .map_err(|error| error.to_string())?;
-        // Publish by rename over any existing stamp; a
-        // failed write leaves the old stamp standing.
-        write_atomic(&stamp, format!("{milestone}\n").as_bytes())?;
+        // Publish by rename over any existing stamp,
+        // handed to the operation identity before the
+        // rename; a failed write or hand-over leaves
+        // the old stamp standing.
+        write_atomic_as(&stamp, format!("{milestone}\n").as_bytes(), ctx.owner())?;
         if let Some(epoch) = epoch {
             pin_file(&stamp, epoch)?;
         }
@@ -9094,6 +9090,15 @@ echo ok
             minimal_iso(124, "2024010203040500"),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                other.join("image.iso"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
         std::fs::write(other.join("product/file"), b"data").unwrap();
         let env = BTreeMap::new();
         run_image_operation(
@@ -10123,6 +10128,107 @@ echo ok
         assert!(error.contains("cannot hand"), "{error}");
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "original");
         assert_eq!(entries(&root).unwrap(), ["image.spdx.json"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transformed_publish_hands_over_before_rename() {
+        // Every engine-created transformed output
+        // publishes through the owner-aware helper: the
+        // kiwi archive beside its build-user sidecar,
+        // the retarred oci wrapper, and the milestone
+        // stamp. A denied hand-over (foreign uid under
+        // a non-root engine) fails before the rename,
+        // so each original stands and no temporary
+        // remains; publishing engine-owned beside a
+        // build-user sidecar is the shape refused.
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let foreign = ToolIdentity::new(
+            rustix::process::geteuid().as_raw() + 4242,
+            rustix::process::getegid().as_raw(),
+            None,
+        );
+        // Kiwi archive and its sha256 sidecar.
+        let fixture = kiwi_docker_fixture("2027-06-01T12:00:00Z", 1_800_000_000, "alice", false);
+        let (root, archive) = kiwi_pin_dir("kiwi-pin-owner", "img.docker.tar", &fixture);
+        std::fs::write(root.join("OTHER/img.docker.tar.sha256"), "stale\n").unwrap();
+        let error = run_image_operation_as(
+            &ImageOperation::KiwiArchivePin {
+                dir: posix("/OTHER"),
+                epoch: KIWI_EPOCH,
+            },
+            &root,
+            &BTreeMap::new(),
+            Some(foreign.clone()),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot hand"), "{error}");
+        assert!(
+            std::fs::read(&archive).unwrap() == fixture,
+            "archive original stands"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/img.docker.tar.sha256")).unwrap(),
+            "stale\n",
+            "sidecar original stands"
+        );
+        assert_eq!(
+            entries(&root.join("OTHER")).unwrap(),
+            ["img.docker.tar", "img.docker.tar.sha256"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        // Retarred oci wrapper.
+        let root = temp_root("retar-owner");
+        let bytes = kiwi_tar(&[
+            kiwi_member("oci-layout", 42, b"{}"),
+            kiwi_member("index.json", 42, b"{}"),
+        ]);
+        std::fs::write(root.join("image.oci.tar"), &bytes).unwrap();
+        let error = run_image_operation_as(
+            &ImageOperation::ArchivePin {
+                archive: posix("/image.oci.tar"),
+                epoch: KIWI_EPOCH,
+                oci: true,
+            },
+            &root,
+            &BTreeMap::new(),
+            Some(foreign.clone()),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot hand"), "{error}");
+        assert!(
+            std::fs::read(root.join("image.oci.tar")).unwrap() == bytes,
+            "wrapper original stands"
+        );
+        assert_eq!(entries(&root).unwrap(), ["image.oci.tar"]);
+        let _ = std::fs::remove_dir_all(&root);
+        // Milestone stamp.
+        let root = temp_root("milestone-owner");
+        let other = root.join("OTHER");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("disc.iso"), b"iso").unwrap();
+        std::fs::write(other.join("disc.milestone"), "old\n").unwrap();
+        let error = run_image_operation_as(
+            &ImageOperation::Milestone {
+                dir: posix("/OTHER"),
+                milestone: "Beta1".into(),
+                epoch: Some(KIWI_EPOCH),
+            },
+            &root,
+            &BTreeMap::new(),
+            Some(foreign),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot hand"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(other.join("disc.milestone")).unwrap(),
+            "old\n",
+            "stamp original stands"
+        );
+        assert_eq!(entries(&other).unwrap(), ["disc.iso", "disc.milestone"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -12193,6 +12299,11 @@ echo ok
             )
             .unwrap();
             std::fs::write(other.join("disc.iso"), minimal_iso(year, stamp)).unwrap();
+            std::fs::set_permissions(
+                other.join("disc.iso"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
             std::fs::write(
                 other.join("disc.iso.sha256"),
                 format!("{}  disc.iso\n", "0".repeat(64)),

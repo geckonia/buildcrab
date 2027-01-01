@@ -2884,6 +2884,20 @@ mod tests {
             std::fs::write(target.join("img.packages"), "bash\n").unwrap();
             std::fs::write(target.join(".hidden"), "hidden\n").unwrap();
             std::os::unix::fs::symlink("img.docker.tar", target.join("KIWIROOT-docker")).unwrap();
+            // Every top-level regular file starts at
+            // 0600, so the 0644 assertion below proves
+            // the pin set the mode instead of reading
+            // the ambient fixture mode back.
+            for file in [
+                "img.docker.tar",
+                "img.docker.tar.sha256",
+                "img.docker.containerinfo",
+                "img.packages",
+                ".hidden",
+            ] {
+                std::fs::set_permissions(target.join(file), std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
             let output = run_pin(&target);
             assert!(output.is_ok(), "pin run {index}: {output:?}");
             pinned.push(std::fs::read(&archive).unwrap());
@@ -3150,7 +3164,11 @@ mod tests {
         std::fs::write(other.join("img.spdx.json"), "{}").unwrap();
         std::fs::write(target.join(".hidden"), "hidden").unwrap();
         std::fs::write(other.join(".hidden"), "hidden").unwrap();
-        for file in [target.join(".hidden"), other.join(".hidden")] {
+        for file in [
+            target.join(".hidden"),
+            other.join(".hidden"),
+            target.join("img.packages"),
+        ] {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         for file in [target.join("img.tbz"), other.join("img.spdx.json")] {

@@ -19,7 +19,6 @@
 //! caught panic at the dispatch boundary; it never exits 101.
 
 pub(crate) mod bwrap_shim;
-pub(crate) mod changes;
 pub(crate) mod executor;
 pub(crate) mod fsutil;
 pub(crate) mod json;

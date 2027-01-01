@@ -1038,6 +1038,18 @@ RegistryURL: https://registry.opensuse.org\n\
             prefer("%if \"a\" == \"a\"\nPrefer: a\n%elif \"a\" == \"a\"\nPrefer: b\n%else\nPrefer: c\n%endif\n").unwrap(),
             ["a"]
         );
+        // An %elif whose condition fails does not select:
+        // the %else branch is the one that runs, and with
+        // no %else nothing runs.
+        assert_eq!(
+            prefer("%if 0\nPrefer: a\n%elif 0\nPrefer: b\n%else\nPrefer: c\n%endif\n").unwrap(),
+            ["c"]
+        );
+        assert!(
+            prefer("%if 0\nPrefer: a\n%elif 0\nPrefer: b\n%endif\n")
+                .unwrap()
+                .is_empty()
+        );
         // Nested conditionals inside an inactive branch keep
         // the nesting balanced.
         assert_eq!(
@@ -1201,6 +1213,40 @@ RegistryURL: https://registry.opensuse.org\n\
         // Arch-blind, _target_cpu is unknown, never seeded
         // empty to select a branch keyed on it.
         assert!(parse_buildconfig("%if \"%{_target_cpu}\" == \"\"\nPrefer: a\n%endif\n").is_err());
+        // Definedness reads a final %undef as absent, so
+        // the %else branch selects; a trailing comment is
+        // the same %undef.
+        for undef in ["%undef stage", "%undef stage # done"] {
+            let text = format!(
+                "%define stage 1\n{undef}\n%if 0%{{?stage}}\nPrefer: a\n%else\nPrefer: b\n%endif\n"
+            );
+            assert_eq!(
+                parse_buildconfig_for_arch(&text, "x86_64").unwrap().prefer,
+                ["b"],
+                "{text:?}"
+            );
+        }
+        // A continued definition is defined but has no
+        // modelled value: definedness refuses instead of
+        // reading it as absent and selecting %else.
+        let continued = "Macros:\n%stage 1 \\\n 2\n:Macros\n%if 0%{?stage}\nPrefer: a\n%else\nPrefer: b\n%endif\n";
+        let error = parse_buildconfig_for_arch(continued, "x86_64").unwrap_err();
+        assert!(
+            matches!(error, BackendError::Unsupported(_)),
+            "{continued:?}: {error}"
+        );
+        // %undef takes exactly one macro name: a missing
+        // or invalid name and trailing junk refuse with
+        // the arity error, never a dropped tail.
+        for text in ["%undef\n", "%undef 9stage\n", "%undef stage junk\n"] {
+            let error = parse_buildconfig_for_arch(text, "x86_64")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("%undef needs one macro name"),
+                "{text:?}: {error}"
+            );
+        }
     }
 
     #[test]

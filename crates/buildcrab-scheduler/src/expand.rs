@@ -6,11 +6,11 @@
 //! dependency text converts through [`DependencyExpr::parse`],
 //! or a parsed `opensuse_spec_model::capability::RichDependency`
 //! through `TryFrom`, both judging the canonical boolean text
-//! the shared grammar records. The old prjconf spellings that
-//! grammar does not record yet -- `=>` and `=<` bounds, `|`
-//! alternatives, `!foo` removal -- are refused whole, never
-//! token-filtered into a judged shape here; recording them is
-//! spec-model grammar work. Capability names, EVR spellings,
+//! the shared grammar records, the old `=>` and `=<` bounds
+//! normalised to `>=` and `<=` by that grammar. Spellings
+//! expansion does not judge -- `!foo`
+//! removal, a `-foo` leaf -- are refused whole, never
+//! token-filtered into a judged shape here. Capability names, EVR spellings,
 //! and EVR ordering are `opensuse-spec-model`'s: a name or
 //! bound that grammar refuses is refused here, never widened.
 //! Non-RPM version orderings are refused by the EVR grammar
@@ -245,8 +245,8 @@ impl std::fmt::Display for CapabilityRef {
 /// is refused, as is nesting past the expansion bound.
 /// [`DependencyExpr::parse`] and `TryFrom<RichDependency>`
 /// convert the canonical boolean text the shared grammar
-/// records; `not` has no source spelling there, so a `Not`
-/// is hand-built only.
+/// records; a parsed `Not` is refused there, so a `Not`
+/// expression is hand-built only.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DependencyExpr {
@@ -313,12 +313,11 @@ impl DependencyExpr {
     /// shared spec-model grammar: `foo >= 1`, `(a or b)`,
     /// `((a with b) if c else d)`. Text that grammar does
     /// not record is refused whole, never filtered into a
-    /// judged shape: the old prjconf spellings `=>` and `=<`
-    /// bounds, `|` alternatives, and `!foo` removal, an
+    /// judged shape: `!foo` removal, an
     /// unparenthesised boolean, a mixed-operator level, and
-    /// a `-foo` leaf all refuse. Recording the old spellings
-    /// is spec-model grammar work, not scheduler token
-    /// filtering.
+    /// a `-foo` leaf all refuse. The old `=>` and `=<`
+    /// bounds are recorded grammar, normalised by
+    /// spec-model to `>=` and `<=`.
     pub fn parse(text: &str) -> Result<Self, SchedulerError> {
         let rich = RichDependency::parse(text).ok_or(SchedulerError::InvalidField {
             field: "dependency",
@@ -514,8 +513,8 @@ impl TryFrom<RichDependency> for DependencyExpr {
 
     /// Convert one parsed rich dependency: a parenthesised
     /// group unwraps to its operand, operators map one to
-    /// one, and a versioned leaf keeps its bound. The source
-    /// grammar has no `not`, so no `Not` is produced. The
+    /// one, and a versioned leaf keeps its bound. A parsed
+    /// `Not` is refused, so no `Not` is produced. The
     /// converted expression is judged whole: a hand-built
     /// source carrying a `-foo` leaf, an operator word as a
     /// name, a mismatched bound, a chain under two operands,
@@ -552,15 +551,23 @@ impl TryFrom<RichDependency> for DependencyExpr {
             }
             match rich {
                 RichDependency::Capability(capability) => {
+                    let op = capability
+                        .op
+                        .map(|op| match op {
+                            CapabilityOp::Less => Ok(VersionOp::Less),
+                            CapabilityOp::LessEq => Ok(VersionOp::LessEq),
+                            CapabilityOp::Equal => Ok(VersionOp::Equal),
+                            CapabilityOp::GreaterEq => Ok(VersionOp::GreaterEq),
+                            CapabilityOp::Greater => Ok(VersionOp::Greater),
+                            _ => Err(SchedulerError::InvalidField {
+                                field: "dependency",
+                                reason: "carries a comparison expansion does not judge",
+                            }),
+                        })
+                        .transpose()?;
                     Ok(DependencyExpr::Capability(CapabilityRef {
                         name: capability.name,
-                        op: capability.op.map(|op| match op {
-                            CapabilityOp::Less => VersionOp::Less,
-                            CapabilityOp::LessEq => VersionOp::LessEq,
-                            CapabilityOp::Equal => VersionOp::Equal,
-                            CapabilityOp::GreaterEq => VersionOp::GreaterEq,
-                            CapabilityOp::Greater => VersionOp::Greater,
-                        }),
+                        op,
                         evr: capability.evr,
                     }))
                 }
@@ -599,6 +606,15 @@ impl TryFrom<RichDependency> for DependencyExpr {
                     otherwise: else_required
                         .map(|fallback| convert(*fallback, depth + 1, nodes).map(Box::new))
                         .transpose()?,
+                }),
+                // Macro-bearing, negated, depreferred,
+                // namespace, locale, split-provides, and
+                // other-provider leaves are recorded grammar
+                // expansion does not judge: refused whole,
+                // never read as a plain capability.
+                _ => Err(SchedulerError::InvalidField {
+                    field: "dependency",
+                    reason: "is not a plain or rich dependency expansion judges",
                 }),
             }
         }

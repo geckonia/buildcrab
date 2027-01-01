@@ -1690,19 +1690,31 @@ fn dependency_expr_parse_converts_canonical_boolean_text() {
     let dash = RichDependency::parse("-foo").unwrap();
     assert!(DependencyExpr::try_from(dash).is_err());
 
-    // Old prjconf spellings and other unrecorded shapes are
-    // refused whole, never filtered into a judged shape:
-    // `=>`/`=<` bounds, `|` alternatives, `!foo` removal, a
-    // `-foo` leaf, `not` (no source spelling), an
-    // unparenthesised or mixed-operator boolean.
+    // The old `=>`/`=<` bounds are recorded grammar now,
+    // normalised to `>=`/`<=` by spec-model.
+    assert_eq!(
+        DependencyExpr::parse("foo => 1").unwrap(),
+        DependencyExpr::parse("foo >= 1").unwrap()
+    );
+    assert_eq!(
+        DependencyExpr::parse("(foo =< 1 or bar)").unwrap(),
+        DependencyExpr::parse("(foo <= 1 or bar)").unwrap()
+    );
+
+    assert_eq!(
+        DependencyExpr::parse("foo | bar").unwrap(),
+        DependencyExpr::parse("(foo or bar)").unwrap()
+    );
+
+    // Other unjudged shapes are refused whole, never
+    // filtered into a judged shape: `!foo` removal, a
+    // `-foo` leaf, `not`, macro-bearing and namespace
+    // leaves, an unparenthesised or mixed-operator boolean.
     for text in [
-        "foo => 1",
-        "foo =< 1",
-        "(foo => 1 or bar)",
-        "(foo =< 1 or bar)",
-        "foo | bar",
-        "(foo | bar)",
         "!foo",
+        "%{foo}",
+        "(%{foo} or bar)",
+        "(modalias(pci:v1) or bar)",
         "-foo",
         "(-foo or bar)",
         "(not foo)",

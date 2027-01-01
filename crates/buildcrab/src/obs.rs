@@ -1685,9 +1685,20 @@ fn private_tempdir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
             format!("cannot create temporary directory {prefix}*: {error}"),
         )
     })?;
-    // make_dir_private names the temp path and the mode
-    // operation in its error.
-    buildcrab_core::make_dir_private(temp.path())?;
+    // The mode pin is part of creating the private
+    // tempdir: its failure carries the creation context
+    // as well as the path and mode operation
+    // make_dir_private names, matching exclusive_temp_dir.
+    // Returning drops `temp`, removing the directory.
+    buildcrab_core::make_dir_private(temp.path()).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot create temporary directory {}: {error}",
+                temp.path().display()
+            ),
+        )
+    })?;
     Ok(temp)
 }
 

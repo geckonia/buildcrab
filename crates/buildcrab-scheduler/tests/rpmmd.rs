@@ -761,3 +761,130 @@ fn dependency_names_and_evrs_are_judged_by_the_spec_grammar() {
         );
     }
 }
+
+#[test]
+fn validation_disjuncts_refuse_individually() {
+    let set = publish_set(vec![artifact("hello-1.2.3-4.1.x86_64.rpm", 4096, SHA_A)]);
+    let good = package("hello-1.2.3-4.1.x86_64.rpm", "hello");
+    let refused_field = |pkg: RpmmdPackage| match write_rpmmd(&set, &input(vec![pkg])) {
+        Err(SchedulerError::InvalidField { field, .. }) => field,
+        other => panic!("expected InvalidField refusal, got {other:?}"),
+    };
+
+    // A boolean dependency carrying any one bound field
+    // refuses as a name, whichever field it is.
+    for bound in [
+        RpmmdDependency {
+            flags: Some(RpmmdDependencyFlags::Equal),
+            ..dependency("(foo or bar)")
+        },
+        RpmmdDependency {
+            epoch: Some(1),
+            ..dependency("(foo or bar)")
+        },
+        RpmmdDependency {
+            version: Some("1.0".to_owned()),
+            ..dependency("(foo or bar)")
+        },
+        RpmmdDependency {
+            release: Some("1".to_owned()),
+            ..dependency("(foo or bar)")
+        },
+    ] {
+        let mut pkg = good.clone();
+        pkg.requires = vec![bound];
+        assert_eq!(refused_field(pkg), "dependency name");
+    }
+    // Flags, epoch, or release without a version each
+    // refuse as a missing version.
+    for bound in [
+        RpmmdDependency {
+            flags: Some(RpmmdDependencyFlags::Equal),
+            ..dependency("foo")
+        },
+        RpmmdDependency {
+            epoch: Some(1),
+            ..dependency("foo")
+        },
+        RpmmdDependency {
+            release: Some("1".to_owned()),
+            ..dependency("foo")
+        },
+    ] {
+        let mut pkg = good.clone();
+        pkg.requires = vec![bound];
+        assert_eq!(refused_field(pkg), "dependency version");
+    }
+    // A bare file name refusal for slash, backslash, and
+    // each dot segment alone.
+    for file_name in ["a/b.rpm", "a\\b.rpm", ".", ".."] {
+        let mut pkg = good.clone();
+        pkg.file_name = file_name.to_owned();
+        assert_eq!(refused_field(pkg), "file_name", "{file_name}");
+    }
+    // Control and XML-illegal noncharacters in a
+    // dependency name, each alone.
+    for name in ["foo\u{1}", "foo\u{fffe}", "foo\u{ffff}"] {
+        let mut pkg = good.clone();
+        pkg.requires = vec![dependency(name)];
+        // The reason, not just the field: the grammar
+        // downstream refuses these names too, and only
+        // this check names the control/noncharacter rule.
+        match write_rpmmd(&set, &input(vec![pkg])) {
+            Err(SchedulerError::InvalidField { field, reason }) => {
+                assert_eq!(field, "dependency name", "{name:?}");
+                assert!(reason.contains("control characters"), "{name:?}: {reason}");
+            }
+            other => panic!("expected InvalidField refusal, got {other:?}"),
+        }
+    }
+    // A bound spelled into the name refuses in plain and
+    // boolean sections alike.
+    for section in ["provides", "requires"] {
+        let mut pkg = good.clone();
+        match section {
+            "provides" => pkg.provides = vec![dependency("foo >= 1.0")],
+            _ => pkg.requires = vec![dependency("foo >= 1.0")],
+        }
+        assert_eq!(refused_field(pkg), "dependency name", "{section}");
+    }
+    // A capability spelling that is not the plain name
+    // itself refuses in plain and boolean sections.
+    for name in [" foo", "foo ", "foo >", "foo >="] {
+        for section in ["provides", "requires"] {
+            let mut pkg = good.clone();
+            match section {
+                "provides" => pkg.provides = vec![dependency(name)],
+                _ => pkg.requires = vec![dependency(name)],
+            }
+            assert_eq!(refused_field(pkg), "dependency name", "{section} {name:?}");
+        }
+    }
+    // An EVR spelling that reads back as different
+    // components refuses: epoch or release smuggled into
+    // the version field.
+    for version in ["1:2", "1-2"] {
+        let mut pkg = good.clone();
+        pkg.requires = vec![RpmmdDependency {
+            flags: Some(RpmmdDependencyFlags::Equal),
+            version: Some(version.to_owned()),
+            ..dependency("foo")
+        }];
+        assert_eq!(refused_field(pkg), "dependency version", "{version}");
+    }
+    // Text refusals: noncharacters and controls in the
+    // multiline description, a newline in the one-line
+    // summary; tab and newline stay modelled in the
+    // description.
+    for description in ["a\u{fffe}b", "a\u{ffff}b", "a\u{1}b"] {
+        let mut pkg = good.clone();
+        pkg.description = description.to_owned();
+        assert_eq!(refused_field(pkg), "description", "{description:?}");
+    }
+    let mut pkg = good.clone();
+    pkg.description = "line one\n\tline two".to_owned();
+    assert!(write_rpmmd(&set, &input(vec![pkg])).is_ok());
+    let mut pkg = good.clone();
+    pkg.summary = "two\nlines".to_owned();
+    assert_eq!(refused_field(pkg), "summary");
+}

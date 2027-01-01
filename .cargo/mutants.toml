@@ -1,0 +1,23 @@
+# Equivalent mutants in paths.rs, excluded by exact
+# path, line and description (a line shift stops the
+# exclusion matching, so the mutant reappears rather
+# than staying silently excluded): disjoint open-flag
+# bits compose the same under | and ^; the mode
+# recheck sits behind the already-correct return, so
+# with unchanged metadata reaching it means the
+# permission bits differ from the requested mode, and
+# either replacement retains the file-type bits, so
+# for a permission-only mode argument the comparison
+# stays unequal and the requested mode is applied
+# just as the original applies it; a non-directory,
+# non-symlink component refuses the same whether or
+# not it is first judged as a link.
+exclude_re = [
+    "^crates/buildcrab-core/src/paths\\.rs:465:(40|60): replace \\| with \\^",
+    "^crates/buildcrab-core/src/paths\\.rs:549:38: replace \\| with \\^",
+    "^crates/buildcrab-core/src/paths\\.rs:677:(44|63): replace \\| with \\^",
+    "^crates/buildcrab-core/src/paths\\.rs:1069:41: replace \\| with \\^",
+    "^crates/buildcrab-core/src/paths\\.rs:1288:49: replace \\| with \\^",
+    "^crates/buildcrab-core/src/paths\\.rs:699:42: replace & with (\\||\\^)",
+    "^crates/buildcrab-core/src/paths\\.rs:(959|997):(37|53): replace match guard metadata\\.file_type\\(\\)\\.is_symlink\\(\\) with true",
+]

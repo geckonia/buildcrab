@@ -544,7 +544,7 @@ fn chmod_via_path_handle(
     use std::os::unix::fs::OpenOptionsExt;
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::io::AsRawFd;
         let mut flags = libc::O_PATH | libc::O_CLOEXEC;
         if !follow {
@@ -558,7 +558,7 @@ fn chmod_via_path_handle(
             .custom_flags(flags)
             .open(named_path(target))?;
         let opened = handle.metadata()?;
-        if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        if !same_identity(identity_pair(&opened), identity_pair(expected)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} changed identity during chmod", target.display()),
@@ -572,7 +572,7 @@ fn chmod_via_path_handle(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         // No O_PATH here: pin the child itself. A
         // directory opens search-only where available,
         // so an exec-only directory still chmods through
@@ -618,7 +618,7 @@ fn chmod_via_path_handle(
             Err(error) => return Err(error),
         };
         let opened = handle.metadata()?;
-        if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        if !same_identity(identity_pair(&opened), identity_pair(expected)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} changed identity during chmod", target.display()),
@@ -626,6 +626,24 @@ fn chmod_via_path_handle(
         }
         handle.set_permissions(fs::Permissions::from_mode(mode))
     }
+}
+
+/// The identity of a metadata sample as a
+/// `(device, inode)` pair: both halves name the inode,
+/// since inode numbers repeat across filesystems.
+#[cfg(unix)]
+fn identity_pair(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+/// Whether two identity pairs name the same inode.
+/// Both halves must match: a same-filesystem swap
+/// changes only the inode number, and equal inode
+/// numbers on different devices are different files.
+#[cfg(unix)]
+fn same_identity(opened: (u64, u64), expected: (u64, u64)) -> bool {
+    opened == expected
 }
 
 /// Set `mode` on a plain file (or device node) through a
@@ -666,14 +684,11 @@ pub fn set_file_mode_no_follow(target: &Path, mode: u32) -> io::Result<()> {
             Err(_) => return chmod_via_path_handle(target, mode, false, false, &named),
         };
         let metadata = file.metadata()?;
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.dev() != named.dev() || metadata.ino() != named.ino() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} changed identity during chmod", target.display()),
-                ));
-            }
+        if !same_identity(identity_pair(&metadata), identity_pair(&named)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} changed identity during chmod", target.display()),
+            ));
         }
         if metadata.is_dir() {
             return Err(io::Error::new(
@@ -786,7 +801,7 @@ pub fn ensure_root_component_mode(
 fn pin_created_dir(target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let created = named_symlink_metadata(target)?;
         if !created.is_dir() || created.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -797,7 +812,7 @@ fn pin_created_dir(target: &Path) -> io::Result<()> {
         match open_plain_dir(target) {
             Ok(dir) => {
                 let metadata = dir.metadata()?;
-                if metadata.dev() != created.dev() || metadata.ino() != created.ino() {
+                if !same_identity(identity_pair(&metadata), identity_pair(&created)) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("{} changed identity during creation", target.display()),
@@ -814,8 +829,7 @@ fn pin_created_dir(target: &Path) -> io::Result<()> {
                 // its path handle, then re-verify identity.
                 chmod_via_path_handle(target, 0o755, false, true, &created)?;
                 let after = named_symlink_metadata(target)?;
-                if after.dev() != created.dev()
-                    || after.ino() != created.ino()
+                if !same_identity(identity_pair(&after), identity_pair(&created))
                     || after.permissions().mode() & 0o7777 != 0o755
                 {
                     return Err(io::Error::new(
@@ -1049,13 +1063,13 @@ pub fn ensure_staged_dir(target: &Path) -> io::Result<()> {
 /// receive the caller's mode change.
 #[cfg(unix)]
 fn open_expected_dir(target: &Path, expected: &fs::Metadata) -> io::Result<fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(named_path(target))?;
     let opened = dir.metadata()?;
-    if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+    if !same_identity(identity_pair(&opened), identity_pair(expected)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} changed identity during open", target.display()),
@@ -1081,7 +1095,7 @@ fn open_expected_dir(target: &Path, expected: &fs::Metadata) -> io::Result<fs::F
 pub fn sanitize_dir_mode(target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        sanitize_dir_mode_with(target, open_plain_dir)
+        sanitize_dir_mode_with(target, open_plain_dir, open_expected_dir)
     }
     #[cfg(not(unix))]
     {
@@ -1094,6 +1108,7 @@ pub fn sanitize_dir_mode(target: &Path) -> io::Result<()> {
 fn sanitize_dir_mode_with(
     target: &Path,
     open_plain: impl Fn(&Path) -> io::Result<fs::File>,
+    open_expected: impl Fn(&Path, &fs::Metadata) -> io::Result<fs::File>,
 ) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = match open_plain(target) {
@@ -1128,7 +1143,7 @@ fn sanitize_dir_mode_with(
                 }
                 Err(error) => return Err(error),
             };
-            match open_expected_dir(target, &expected) {
+            match open_expected(target, &expected) {
                 Ok(dir) => dir,
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                     let mode = expected.permissions().mode() & 0o7777;
@@ -1324,10 +1339,9 @@ pub(crate) fn open_contained_file(source: &Path, root_physical: &Path) -> io::Re
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let opened = input.metadata()?;
         let named = fs::metadata(&resolved)?;
-        if [opened.dev(), opened.ino()] != [named.dev(), named.ino()] {
+        if !same_identity(identity_pair(&opened), identity_pair(&named)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -1454,14 +1468,12 @@ fn hard_link_publish_with(
                 // renaming the candidate over it is a no-op
                 // that leaves the candidate name behind, so
                 // drop the candidate instead.
-                use std::os::unix::fs::MetadataExt;
                 let same_inode = match (
                     fs::symlink_metadata(&candidate),
                     fs::symlink_metadata(target),
                 ) {
                     (Ok(candidate_meta), Ok(target_meta)) => {
-                        candidate_meta.dev() == target_meta.dev()
-                            && candidate_meta.ino() == target_meta.ino()
+                        same_identity(identity_pair(&candidate_meta), identity_pair(&target_meta))
                     }
                     _ => false,
                 };
@@ -1714,6 +1726,26 @@ mod tests {
                 | rustix::fs::Mode::WOTH,
         )
         .map_err(io::Error::from)
+    }
+
+    // Run an operation that must not block on a FIFO in a
+    // thread with a bound, so a blocking open fails this
+    // test instead of hanging the whole suite.
+    #[cfg(unix)]
+    fn bounded<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(operation());
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(value) => value,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("operation blocked instead of refusing the FIFO")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("operation panicked instead of refusing the FIFO")
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -2473,9 +2505,13 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let error =
-            copy_contained_file_masked(&fifo, &tree_physical, &refused, |mode| mode & 0o777)
-                .unwrap_err();
+        let fifo_copy = fifo.clone();
+        let tree_copy = tree_physical.clone();
+        let refused_copy = refused.clone();
+        let error = bounded(move || {
+            copy_contained_file_masked(&fifo_copy, &tree_copy, &refused_copy, |mode| mode & 0o777)
+        })
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
         assert!(!refused.exists());
         // The mode handed to `mode_of` is the opened
@@ -3193,8 +3229,11 @@ mod tests {
         assert_eq!(mode_of(&file), 0o777);
         let fifo = dir.path().join("fifo");
         make_fifo(&fifo).unwrap();
+        let fifo_copy = fifo.clone();
         assert_eq!(
-            sanitize_dir_mode(&fifo).unwrap_err().kind(),
+            bounded(move || sanitize_dir_mode(&fifo_copy))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotADirectory
         );
         assert_eq!(
@@ -3295,17 +3334,55 @@ mod tests {
         let plain = dir.path().join("plain");
         fs::create_dir(&plain).unwrap();
         fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
-        let error =
-            sanitize_dir_mode_with(&plain, |_| Err(io::Error::from_raw_os_error(libc::EMFILE)))
-                .unwrap_err();
+        let error = sanitize_dir_mode_with(
+            &plain,
+            |_| Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            open_expected_dir,
+        )
+        .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
-        sanitize_dir_mode_with(&plain, |_| {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "open refused",
-            ))
-        })
+        sanitize_dir_mode_with(
+            &plain,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "open refused",
+                ))
+            },
+            open_expected_dir,
+        )
         .unwrap();
+        // Through a container link, only a permission-denied
+        // expected open takes the masked-mode branch: a
+        // resource error propagates instead of reading as a
+        // clean no-op, and a permission-denied open of an
+        // unclean superset mode still masks it.
+        let linked = dir.path().join("linked-unclean-seam");
+        fs::create_dir(&linked).unwrap();
+        fs::set_permissions(&linked, fs::Permissions::from_mode(0o2777)).unwrap();
+        let seam_link = dir.path().join("seam-link");
+        std::os::unix::fs::symlink(&linked, &seam_link).unwrap();
+        let error = sanitize_dir_mode_with(
+            &seam_link,
+            |_| Err(io::Error::from_raw_os_error(libc::ELOOP)),
+            |_, _| Err(io::Error::from_raw_os_error(libc::EMFILE)),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+        assert_eq!(mode_of(&linked), 0o2777);
+        let result = sanitize_dir_mode_with(
+            &seam_link,
+            |_| Err(io::Error::from_raw_os_error(libc::ELOOP)),
+            |_, _| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "open refused",
+                ))
+            },
+        );
+        result.unwrap();
+        assert_eq!(mode_of(&linked), 0o755);
+        fs::set_permissions(&linked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(mode_of(&plain), 0o755);
         // Pinning a created directory: an unreadable
         // exec-only directory pins 0o755 through the
@@ -3675,6 +3752,27 @@ mod tests {
         assert_eq!(mode_of(&file), 0o600);
         set_file_mode_no_follow(&file, 0o644).unwrap();
         assert_eq!(mode_of(&file), 0o644);
+        // Identity needs both halves: another file on the
+        // same filesystem differs only by inode number,
+        // and equal inode numbers on different devices
+        // are different files.
+        let other = dir.path().join("other");
+        fs::write(&other, "y").unwrap();
+        assert!(same_identity(
+            identity_pair(&fs::metadata(&file).unwrap()),
+            identity_pair(&fs::metadata(&file).unwrap())
+        ));
+        assert!(!same_identity(
+            identity_pair(&fs::metadata(&file).unwrap()),
+            identity_pair(&fs::metadata(&other).unwrap())
+        ));
+        assert!(same_identity((7, 42), (7, 42)));
+        assert!(!same_identity((7, 42), (8, 42)));
+        assert!(!same_identity((7, 42), (7, 43)));
+        // The pair is (device, inode), in that order.
+        let sample = fs::metadata(&file).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(identity_pair(&sample), (sample.dev(), sample.ino()));
         // A directory is refused even at its own mode:
         // the already-correct no-op never applies to a
         // non-file.
@@ -3698,7 +3796,8 @@ mod tests {
         let fifo = dir.path().join("fifo");
         make_fifo(&fifo).unwrap();
         fs::set_permissions(&fifo, fs::Permissions::from_mode(0o644)).unwrap();
-        set_file_mode_no_follow(&fifo, 0o600).unwrap();
+        let fifo_copy = fifo.clone();
+        bounded(move || set_file_mode_no_follow(&fifo_copy, 0o600)).unwrap();
         assert_eq!(mode_of(&fifo), 0o600);
         // A socket cannot be opened or pinned: the open
         // failure propagates as itself, never rewritten

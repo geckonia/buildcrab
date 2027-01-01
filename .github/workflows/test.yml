@@ -57,7 +57,7 @@ jobs:
       # running. Fail-fast inside the shared check set: a
       # failing fmt, clippy, or test leg stops the job before
       # the bench leg, and the job is red either way.
-      - uses: geckonia/shared-ci-actions/rust-checks@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/rust-checks@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           toolchain: stable
           components: rustfmt,clippy
@@ -73,11 +73,11 @@ jobs:
       # an earlier leg fails; the rust-checks cache above is
       # the job cache, so assets-drift runs cache-free.
       - if: ${{ !cancelled() }}
-        uses: geckonia/shared-ci-actions/rust-deny@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+        uses: geckonia/shared-ci-actions/rust-deny@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           audit: "true"
       - if: ${{ !cancelled() }}
-        uses: geckonia/shared-ci-actions/assets-drift@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+        uses: geckonia/shared-ci-actions/assets-drift@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           toolchain: stable
           cache: "false"
@@ -93,7 +93,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/rust-checks@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           toolchain: beta
           components: clippy
@@ -116,9 +116,9 @@ jobs:
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; rust-checks asserts it.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         id: toolchain
-      - uses: geckonia/shared-ci-actions/rust-checks@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/rust-checks@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           cache: "true"
@@ -145,7 +145,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/rust-checks@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         id: checks
         with:
           toolchain: stable
@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: geckonia/shared-ci-actions/gate@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/gate@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           results: success
           infra-results: >-
@@ -185,7 +185,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/rust-checks@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           toolchain: stable
           components: clippy

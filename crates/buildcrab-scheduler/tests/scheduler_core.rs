@@ -414,3 +414,68 @@ fn id_diagnostics_name_the_serialized_field() {
         Err(SchedulerError::InvalidField { field: "id", .. })
     ));
 }
+
+#[test]
+fn job_id_as_str_returns_the_id() {
+    assert_eq!(JobId::new("pkg.x86_64").unwrap().as_str(), "pkg.x86_64");
+}
+
+#[test]
+fn artifact_file_names_refuse_dot_components() {
+    for bad in [".", ".."] {
+        assert!(
+            matches!(
+                publish_set(vec![artifact(bad, 1, SHA_A)]).validate(),
+                Err(SchedulerError::InvalidField {
+                    field: "file_name",
+                    ..
+                })
+            ),
+            "file_name={bad:?} must be refused"
+        );
+    }
+}
+
+#[test]
+fn publish_diff_is_empty_only_when_nothing_changed() {
+    assert!(PublishDiff::default().is_empty());
+    assert!(
+        PublishDiff {
+            unchanged: vec!["keep.rpm".to_owned()],
+            ..PublishDiff::default()
+        }
+        .is_empty()
+    );
+    for diff in [
+        PublishDiff {
+            added: vec!["new.rpm".to_owned()],
+            ..PublishDiff::default()
+        },
+        PublishDiff {
+            removed: vec!["drop.rpm".to_owned()],
+            ..PublishDiff::default()
+        },
+        PublishDiff {
+            changed: vec!["change.rpm".to_owned()],
+            ..PublishDiff::default()
+        },
+    ] {
+        assert!(!diff.is_empty(), "{diff:?} must not be empty");
+    }
+}
+
+#[test]
+fn first_publish_diff_names_every_artifact_as_added() {
+    let set = publish_set(vec![
+        artifact("b.rpm", 2, SHA_B),
+        artifact("a.rpm", 1, SHA_A),
+    ]);
+    let decision = publish_decision(None, &set).unwrap();
+    let PublishDecision::Publish(diff) = decision else {
+        panic!("expected Publish, got {decision:?}");
+    };
+    assert_eq!(diff.added, vec!["a.rpm", "b.rpm"]);
+    assert!(diff.removed.is_empty());
+    assert!(diff.changed.is_empty());
+    assert!(diff.unchanged.is_empty());
+}

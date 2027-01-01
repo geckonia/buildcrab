@@ -275,9 +275,29 @@ fn temp_tag(tag: &str) -> String {
 /// truncated. The caller owns removal, normally by
 /// wrapping the path in a [`TempFile`] guard.
 pub fn exclusive_temp_file(dir: &Path, tag: &str) -> io::Result<(PathBuf, fs::File)> {
+    exclusive_temp_file_mode(dir, tag, false)
+}
+
+/// `exclusive_temp_file` opened read-write: for a
+/// handoff file whose contents the creator reads back
+/// or a child reads through an inherited descriptor.
+/// Unix-only, like its identity-handoff caller.
+#[cfg(unix)]
+pub(crate) fn exclusive_temp_file_read_write(
+    dir: &Path,
+    tag: &str,
+) -> io::Result<(PathBuf, fs::File)> {
+    exclusive_temp_file_mode(dir, tag, true)
+}
+
+fn exclusive_temp_file_mode(
+    dir: &Path,
+    tag: &str,
+    read_write: bool,
+) -> io::Result<(PathBuf, fs::File)> {
     exclusive_temp_with(dir, tag, "file", |candidate| {
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.write(true).read(read_write).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

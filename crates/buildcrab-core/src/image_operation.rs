@@ -31,6 +31,8 @@ use crate::archive_names::{
     MAX_PAX_RECORDS, WrapperNameIndex, judge_pax_plain, judge_wrapper_member_name,
     pax_numeric_value_plain, pax_timestamp_past_epoch,
 };
+#[cfg(unix)]
+use crate::paths::exclusive_temp_file_read_write;
 use crate::paths::{
     TempFile, contained_ancestors, contained_dir, contained_path, exclusive_temp_dir,
     exclusive_temp_file, sanitised_bare_join, sanitised_join, set_dir_mode,
@@ -43,11 +45,223 @@ use crate::runner::{PosixPath, SPAWN_BUSY_WAIT, kill_process_group, spawn_retry_
 
 /// Hidden first argv token selecting the identity-drop
 /// helper in the engine binary. The helper protocol is
-/// `--buildcrab-exec-as <uid> <gid> <report-file>
-/// <env-count> <KEY=VALUE>... -- <program> [args...]`;
-/// it runs setgroups/setgid/setuid, applies the carried
-/// environment, and execs the program.
+/// `--buildcrab-exec-as <uid> <gid> <report-fd> <env-fd>
+/// [options] -- <program> [args...]`: the report and the
+/// NUL-separated `KEY=VALUE` environment travel on
+/// inherited descriptors, never in argv (readable through
+/// `/proc/<pid>/cmdline`) and never by path (a swapped
+/// path could forge the report or block the helper on a
+/// FIFO). It runs setgroups/setgid/setuid, applies the
+/// carried environment, and execs the program.
 pub const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
+
+/// Bound on the carried step environment, in
+/// serialised bytes (`KEY=VALUE` plus the NUL
+/// separator per entry). One limit shared by the
+/// writer here and the helper reader, so an oversized
+/// environment refuses before it is materialised
+/// instead of after the whole file is written.
+pub const EXEC_AS_ENV_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Parent side of one identity-drop helper launch: the
+/// report and environment files whose duplicates the
+/// helper inherits, plus those duplicate descriptor
+/// numbers. The caller closes the duplicates with
+/// [`ExecAsHandoff::close_inherited`] once the spawn
+/// returns (success or failure) and reads the report
+/// through the created handle, never by reopening a
+/// path another identity could have swapped.
+#[cfg(unix)]
+pub struct ExecAsHandoff {
+    report: std::fs::File,
+    inherited: Vec<std::os::fd::OwnedFd>,
+}
+
+/// Non-unix shape of the handoff: identity switching
+/// refuses before a handoff exists there, but callers
+/// name the type unconditionally.
+#[cfg(not(unix))]
+pub struct ExecAsHandoff;
+
+#[cfg(not(unix))]
+impl ExecAsHandoff {
+    pub fn close_inherited(&mut self) {}
+
+    pub fn report(&mut self) -> String {
+        String::new()
+    }
+}
+
+#[cfg(unix)]
+impl ExecAsHandoff {
+    /// Close the parent copies of the descriptors the
+    /// helper inherited. Idempotent; the report handle
+    /// itself stays open for [`ExecAsHandoff::report`].
+    pub fn close_inherited(&mut self) {
+        // Dropping the owned duplicates closes them.
+        self.inherited.clear();
+    }
+
+    /// The helper's refusal report, read capped through
+    /// the created handle from the start of the file.
+    pub fn report(&mut self) -> String {
+        use std::io::Seek as _;
+        if self.report.seek(std::io::SeekFrom::Start(0)).is_err() {
+            return String::new();
+        }
+        let mut bytes = Vec::new();
+        let _ = (&self.report)
+            .take(DENIAL_REPORT_CAP)
+            .read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ExecAsHandoff {
+    fn drop(&mut self) {
+        self.close_inherited();
+    }
+}
+
+/// Build the identity-drop helper command for `uid`/`gid`
+/// carrying `env` on an inherited descriptor, with the
+/// refusal report on another. Neither the environment
+/// nor a report path appears in argv. The caller adds
+/// helper options and `-- <program> [args...]`, clears
+/// the command environment, spawns, then closes the
+/// handoff's inherited descriptors.
+#[cfg(unix)]
+pub fn exec_as_command(
+    helper: &Path,
+    uid: u32,
+    gid: u32,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::io::Result<(Command, ExecAsHandoff)> {
+    use std::io::Seek as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    // Validate before materialising anything: the
+    // helper splits entries at NUL and at the first
+    // `=`, so a NUL in a key or value, an `=` or empty
+    // key, or a serialised size past the shared bound
+    // (separators counted) would corrupt or overflow
+    // the handoff the direct command path refuses.
+    let mut serialised = 0usize;
+    for (key, value) in env {
+        let key_bytes = key.as_os_str().as_bytes();
+        let value_bytes = value.as_os_str().as_bytes();
+        if key_bytes.is_empty() || key_bytes.contains(&b'=') || key_bytes.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "identity-drop environment key is empty or carries `=` or NUL",
+            ));
+        }
+        if value_bytes.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "identity-drop environment value carries NUL",
+            ));
+        }
+        serialised = serialised
+            .checked_add(key_bytes.len() + 1 + value_bytes.len() + 1)
+            .filter(|total| *total <= EXEC_AS_ENV_LIMIT)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "identity-drop environment exceeds the carried bound",
+                )
+            })?;
+    }
+    // Each operation names itself: a preparation
+    // failure is never reported as a different step.
+    let context = |what: &str, error: std::io::Error| {
+        std::io::Error::new(error.kind(), format!("{what}: {error}"))
+    };
+    let (report_path, report) =
+        exclusive_temp_file_read_write(&std::env::temp_dir(), "identity-report")
+            .map_err(|error| context("cannot create identity-drop report file", error))?;
+    // The guard retries removal on every failure path
+    // below; a successful unlink disarms it. Unlink
+    // each name immediately after creation, before the
+    // next fallible operation, and require success:
+    // the handles and their duplicates are the whole
+    // handoff, so the carried environment never sits
+    // named on disk (or forever if this process is
+    // killed), and no failure leaves a name behind.
+    // The report is read back through its handle; the
+    // helper uses the inherited descriptors.
+    let mut report_guard = TempFile::new(report_path);
+    std::fs::remove_file(report_guard.path())
+        .map_err(|error| context("cannot unlink identity-drop report file", error))?;
+    report_guard.disarm();
+    let (env_path, mut env_file) =
+        exclusive_temp_file_read_write(&std::env::temp_dir(), "identity-env")
+            .map_err(|error| context("cannot create identity-drop environment file", error))?;
+    let mut env_guard = TempFile::new(env_path);
+    std::fs::remove_file(env_guard.path())
+        .map_err(|error| context("cannot unlink identity-drop environment file", error))?;
+    env_guard.disarm();
+    for (key, value) in env {
+        env_file
+            .write_all(key.as_os_str().as_bytes())
+            .map_err(|error| context("cannot write identity-drop environment", error))?;
+        env_file
+            .write_all(b"=")
+            .map_err(|error| context("cannot write identity-drop environment", error))?;
+        env_file
+            .write_all(value.as_os_str().as_bytes())
+            .map_err(|error| context("cannot write identity-drop environment", error))?;
+        env_file
+            .write_all(&[0])
+            .map_err(|error| context("cannot write identity-drop environment", error))?;
+    }
+    env_file
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|error| context("cannot rewind identity-drop environment", error))?;
+    // Duplicates without close-on-exec survive into the
+    // helper; the originals stay close-on-exec here and
+    // the helper closes the inherited numbers after
+    // opening its own handles, so the step program never
+    // inherits them.
+    let mut inherited = Vec::new();
+    let mut dup_fd = |file: &std::fs::File, what: &str| -> std::io::Result<i32> {
+        // Above the standard descriptors: with some of
+        // 0..=2 closed a plain duplicate could land
+        // there, which the helper refuses as malformed.
+        // Keep each low duplicate alive while duplicating
+        // again so the next lands higher, then drop the
+        // low ones.
+        let mut low = Vec::new();
+        let dup = loop {
+            let dup = rustix::io::dup(file)
+                .map_err(std::io::Error::from)
+                .map_err(|error| context(what, error))?;
+            if dup.as_raw_fd() > 2 {
+                break dup;
+            }
+            low.push(dup);
+        };
+        drop(low);
+        let fd = dup.as_raw_fd();
+        inherited.push(dup);
+        Ok(fd)
+    };
+    let report_fd = dup_fd(&report, "cannot duplicate identity-drop report descriptor")?;
+    let env_fd = dup_fd(
+        &env_file,
+        "cannot duplicate identity-drop environment descriptor",
+    )?;
+    drop(env_file);
+    let mut command = Command::new(helper);
+    command
+        .arg(EXEC_AS_TOKEN)
+        .arg(uid.to_string())
+        .arg(gid.to_string())
+        .arg(report_fd.to_string())
+        .arg(env_fd.to_string());
+    Ok((command, ExecAsHandoff { report, inherited }))
+}
 
 /// The identity an operation's external tools spawn as
 /// and its published files belong to: the prepared
@@ -789,18 +1003,8 @@ fn set_pipe_nonblocking<T>(_pipe: &T) {}
 /// cannot materialise an unbounded file here. Lossy,
 /// so invalid UTF-8 or a multi-byte character split
 /// at the cap cannot discard the refusal prefix.
+#[cfg(unix)]
 const DENIAL_REPORT_CAP: u64 = 64 * 1024;
-
-fn read_denial_report(report: &Path) -> String {
-    std::fs::File::open(report)
-        .and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(DENIAL_REPORT_CAP).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        })
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
-}
 
 /// Spawn one external tool with typed argv under a wall
 /// timeout and bounded capture. Stdin binds to bytes or
@@ -854,7 +1058,7 @@ pub(crate) fn run_bounded_tool_as(
     // engine's supplementary groups, that identity's
     // own groups (see ToolIdentity).
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut identity_report: Option<TempFile> = None;
+    let mut identity_report: Option<ExecAsHandoff> = None;
     let drop_needed = identity.is_some_and(|identity| {
         #[cfg(unix)]
         {
@@ -867,11 +1071,12 @@ pub(crate) fn run_bounded_tool_as(
             true
         }
     });
-    // The helper carries the tool environment in its
-    // argv and applies it after the identity switch;
-    // its own process environment stays clear, exactly
-    // as the in-root executor launches it. A direct
-    // tool launch carries the environment itself.
+    // The helper carries the tool environment on an
+    // inherited descriptor and applies it after the
+    // identity switch; its own process environment
+    // stays clear, exactly as the in-root executor
+    // launches it. A direct tool launch carries the
+    // environment itself.
     let via_helper = identity.is_some() && drop_needed;
     let mut command = match identity {
         Some(identity) if drop_needed => {
@@ -893,20 +1098,21 @@ pub(crate) fn run_bounded_tool_as(
                         identity.uid, identity.gid
                     ));
                 };
-                let (report, _file) = exclusive_temp_file(&std::env::temp_dir(), "identity-report")
-                    .map_err(|error| format!("cannot create identity-drop report file: {error}"))?;
-                let mut command = Command::new(helper);
-                command
-                    .arg(EXEC_AS_TOKEN)
-                    .arg(identity.uid.to_string())
-                    .arg(identity.gid.to_string())
-                    .arg(&report)
-                    .arg(envs.len().to_string());
-                for (key, value) in envs {
-                    command.arg(format!("{key}={value}"));
-                }
+                let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = envs
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            std::ffi::OsString::from(key),
+                            std::ffi::OsString::from(value),
+                        )
+                    })
+                    .collect();
+                let (mut command, handoff) =
+                    exec_as_command(helper, identity.uid, identity.gid, &env).map_err(|error| {
+                        format!("cannot prepare identity-drop handoff: {error}")
+                    })?;
                 command.arg("--").arg(program).args(args);
-                identity_report = Some(TempFile::new(report));
+                identity_report = Some(handoff);
                 command
             }
         }
@@ -979,6 +1185,9 @@ pub(crate) fn run_bounded_tool_as(
         }
         Err(error) => return Err(format!("cannot run {program}: {error}")),
     };
+    if let Some(handoff) = &mut identity_report {
+        handoff.close_inherited();
+    }
     if let Some(pipe) = &child.stdin {
         set_pipe_nonblocking(pipe);
     }
@@ -1212,8 +1421,8 @@ pub(crate) fn run_bounded_tool_as(
             format!("{failure}; stderr: {}", stderr.trim())
         });
     }
-    if let Some(report) = &identity_report {
-        let denial = read_denial_report(report.path());
+    if let Some(report) = &mut identity_report {
+        let denial = report.report();
         if !denial.trim().is_empty() {
             return Err(format!(
                 "cannot run {program} as the build user: {}",
@@ -10337,44 +10546,32 @@ echo ok
     #[cfg(unix)]
     #[test]
     fn identity_drop_helper_protocol_and_denial_cap() {
-        use std::os::unix::fs::PermissionsExt;
         // A foreign identity routes through the helper
         // with the EXEC_AS_TOKEN protocol: uid, gid,
-        // report file, env count and entries, then the
-        // program. The stub helper records its argv and
-        // execs the program, so the spawn shape is
-        // pinned at this layer; the setgroups/setgid/
-        // setuid sequence itself is the engine helper's.
+        // report descriptor, environment descriptor,
+        // then the program. The environment itself
+        // never appears in argv. The fake helper is the
+        // feature-gated Rust binary, installed under a
+        // mode name: it records its argv beside itself,
+        // applies the carried environment, and runs the
+        // program, so the spawn shape is pinned at this
+        // layer; the setgroups/setgid/setuid sequence
+        // itself is the engine helper's.
         let root = temp_root("image-identity-helper");
         let log = root.join("helper.log");
-        let helper = root.join("helper");
-        // The helper process environment is clear: the
-        // stub records to a path baked into the script,
-        // never one read from its environment, and
-        // records that environment beside the argv.
-        std::fs::write(
-            &helper,
-            format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$@\" >> {}\n\
-                 printf 'helper-env:%s\\n' \"${{MARKER:-unset}}\" >> {}\n\
-                 count=$5; shift 5; \
-                 while [ \"$count\" -gt 0 ]; do export \"$1\"; shift; count=$((count-1)); done; \
-                 shift; exec \"$@\"\n",
-                log.display(),
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = crate::test_helper::install_fake_helper(
+            "buildcrab-core-fake-exec-helper",
+            &root,
+            "helper",
+        );
         let identity = ToolIdentity::new(
             rustix::process::geteuid().as_raw() + 4242,
             rustix::process::getegid().as_raw(),
-            Some(helper.clone()),
+            Some(helper),
         );
         let output = run_bounded_tool_as(
-            "sh",
-            &["-c".into(), "echo marker=$MARKER".into()],
+            "/usr/bin/printenv",
+            &["MARKER".into()],
             &[
                 ("HELPER_LOG".into(), log.to_string_lossy().into_owned()),
                 ("MARKER".into(), "yes".into()),
@@ -10387,31 +10584,39 @@ echo ok
             Some(&identity),
         )
         .unwrap();
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "marker=yes\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "yes\n");
         let recorded = std::fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines[0], EXEC_AS_TOKEN, "{recorded}");
         assert_eq!(lines[1], identity.uid.to_string(), "{recorded}");
         assert_eq!(lines[2], identity.gid.to_string(), "{recorded}");
-        assert_eq!(lines[4], "2", "env count: {recorded}");
+        let report_fd: i32 = lines[3].parse().expect("report descriptor number");
+        let env_fd: i32 = lines[4].parse().expect("env descriptor number");
         assert!(
-            lines.contains(&"MARKER=yes"),
-            "env entry carried: {recorded}"
+            report_fd > 2 && env_fd > 2 && report_fd != env_fd,
+            "descriptors above the standard three and distinct, \
+             not paths or entries: {recorded}"
+        );
+        assert!(
+            !lines.contains(&"MARKER=yes"),
+            "env entry must not travel in argv: {recorded}"
         );
         assert!(
             lines.contains(&"helper-env:unset"),
-            "helper environment clear, tool env only in argv: {recorded}"
+            "helper environment clear, tool env only on the descriptor: {recorded}"
         );
         assert!(
-            lines.windows(2).any(|pair| pair == ["--", "sh"]),
+            lines
+                .windows(2)
+                .any(|pair| pair == ["--", "/usr/bin/printenv"]),
             "separator before program: {recorded}"
         );
         // A direct launch (no identity drop) carries
         // the tool environment in its own process
         // environment, unchanged.
         let direct = run_bounded_tool_as(
-            "sh",
-            &["-c".into(), "echo marker=$MARKER".into()],
+            "/usr/bin/printenv",
+            &["MARKER".into()],
             &[("MARKER".into(), "direct".into())],
             None,
             None,
@@ -10421,18 +10626,18 @@ echo ok
             None,
         )
         .unwrap();
-        assert_eq!(String::from_utf8_lossy(&direct.stdout), "marker=direct\n");
+        assert_eq!(String::from_utf8_lossy(&direct.stdout), "direct\n");
         // A denial report past the cap surfaces capped,
         // never materialised whole into the error.
-        std::fs::write(
-            &helper,
-            "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' x > \"$4\"\nexit 125\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let denial = crate::test_helper::install_fake_helper(
+            "buildcrab-core-fake-exec-helper",
+            &root,
+            "denial-helper",
+        );
+        let identity = ToolIdentity::new(identity.uid, identity.gid, Some(denial));
         let error = run_bounded_tool_as(
-            "sh",
-            &["-c".into(), "true".into()],
+            "true",
+            &[],
             &[],
             None,
             None,
@@ -10444,7 +10649,7 @@ echo ok
         .err()
         .expect("denial is an error");
         assert!(
-            error.starts_with("cannot run sh as the build user: xxx"),
+            error.starts_with("cannot run true as the build user: xxx"),
             "{}",
             &error[..error.len().min(80)]
         );
@@ -10454,6 +10659,105 @@ echo ok
             error.len()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_drop_helper_child_inherits_no_handoff() {
+        // Production closes both inherited handoff
+        // descriptors before executing the step, so the
+        // step cannot forge a refusal report or read the
+        // carried environment. The fake helper matches:
+        // the probe step's open descriptors carry neither
+        // handoff number the helper recorded.
+        let root = temp_root("image-identity-handoff");
+        let helper = crate::test_helper::install_fake_helper(
+            "buildcrab-core-fake-exec-helper",
+            &root,
+            "helper",
+        );
+        let probe = crate::test_helper::install_fake_helper(
+            "buildcrab-core-fake-exec-helper",
+            &root,
+            "probe",
+        );
+        let identity = ToolIdentity::new(
+            rustix::process::geteuid().as_raw() + 4242,
+            rustix::process::getegid().as_raw(),
+            Some(helper),
+        );
+        let output = run_bounded_tool_as(
+            &probe.to_string_lossy(),
+            &[],
+            &[("MARKER".into(), "yes".into())],
+            None,
+            None,
+            None,
+            Duration::from_secs(10),
+            None,
+            Some(&identity),
+        )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let recorded = std::fs::read_to_string(root.join("helper.log")).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        let report_fd: i32 = lines[3].parse().expect("report descriptor number");
+        let env_fd: i32 = lines[4].parse().expect("env descriptor number");
+        let fds: Vec<i32> = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("fds:"))
+            .unwrap_or_else(|| panic!("probe descriptor line: {stdout}"))
+            .split(',')
+            .filter(|fd| !fd.is_empty())
+            .map(|fd| fd.parse().expect("descriptor number"))
+            .collect();
+        // Stdout produced this output, so a real
+        // enumeration includes it; without that, an
+        // empty list would pass the negative
+        // assertions below vacuously.
+        assert!(fds.contains(&1), "probe list includes stdout: {fds:?}");
+        assert!(
+            !fds.contains(&report_fd) && !fds.contains(&env_fd),
+            "step inherited handoff descriptors \
+             report={report_fd} env={env_fd} open={fds:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_as_env_writer_rejects_unserialisable_and_oversized() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let helper = Path::new("/bin/true");
+        let pair = |key: Vec<u8>, value: Vec<u8>| {
+            vec![(OsString::from_vec(key), OsString::from_vec(value))]
+        };
+        for (env, what) in [
+            (pair(b"K\0EY".to_vec(), b"v".to_vec()), "NUL in key"),
+            (pair(b"KEY".to_vec(), b"v\0x".to_vec()), "NUL in value"),
+            (pair(b"K=EY".to_vec(), b"v".to_vec()), "`=` in key"),
+            (pair(Vec::new(), b"v".to_vec()), "empty key"),
+        ] {
+            let error = exec_as_command(helper, 0, 0, &env)
+                .err()
+                .expect("unserialisable env refuses");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{what}");
+        }
+        // Separators count: `K=` + value + NUL is the
+        // serialised size, so a value filling the bound
+        // exactly passes and one byte more refuses
+        // before anything is written.
+        let exact = pair(b"K".to_vec(), vec![b'v'; EXEC_AS_ENV_LIMIT - 3]);
+        let (_command, mut handoff) =
+            exec_as_command(helper, 0, 0, &exact).expect("exact bound passes");
+        handoff.close_inherited();
+        let over = pair(b"K".to_vec(), vec![b'v'; EXEC_AS_ENV_LIMIT - 2]);
+        let error = exec_as_command(helper, 0, 0, &over)
+            .err()
+            .expect("oversized env refuses");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("carried bound"), "{error}");
     }
 
     #[cfg(unix)]
@@ -10474,14 +10778,19 @@ echo ok
             Some(helper),
         );
         let reports = || {
-            let prefix = format!(".buildcrab-identity-report-{}-", std::process::id());
+            let prefixes = [
+                format!(".buildcrab-identity-report-{}-", std::process::id()),
+                format!(".buildcrab-identity-env-{}-", std::process::id()),
+            ];
             std::fs::read_dir(std::env::temp_dir())
                 .expect("list the shared temporary directory")
                 .flatten()
                 .map(|entry| entry.path())
                 .filter(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+                    path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        prefixes.iter().any(|prefix| name.starts_with(prefix))
+                    })
                 })
                 .collect::<std::collections::BTreeSet<_>>()
         };
@@ -10528,7 +10837,10 @@ echo ok
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(leaked.is_empty(), "identity report leaked: {leaked:?}");
+        assert!(
+            leaked.is_empty(),
+            "identity report/env temporary leaked: {leaked:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

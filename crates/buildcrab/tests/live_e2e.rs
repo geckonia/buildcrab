@@ -1233,10 +1233,9 @@ fn run_case_host(case: &Case) {
             // with empty supplementary groups.
             &format!(
                 "sh /out/prep.sh && : > /out/helper-report && \
-                 exec /usr/local/bin/buildcrab --buildcrab-exec-as 0 0 \
-                 /out/helper-report 3 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-                 BUILDCRAB_E2E_ENGINE_CASE={} \
-                 BUILDCRAB_E2E_HELPER=/usr/local/bin/buildcrab -- \
+                 printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\\0BUILDCRAB_E2E_ENGINE_CASE={}\\0BUILDCRAB_E2E_HELPER=/usr/local/bin/buildcrab\\0' > /out/helper-env && \
+                 exec 3>>/out/helper-report 4</out/helper-env && \
+                 exec /usr/local/bin/buildcrab --buildcrab-exec-as 0 0 3 4 -- \
                  /usr/local/bin/live_e2e --ignored --exact {} --nocapture",
                 case.key, case.key
             ),
@@ -1769,26 +1768,26 @@ fn engine_setgroups_drop_and_denial() {
     }
     // Root with supplementary groups 0 and 1234, through the
     // helper to uid/gid 399: Groups: must be empty.
+    let env_file = temp.path().join("env");
+    fs::write(&env_file, b"PATH=/usr/bin:/bin\0").expect("create env file");
+    let launcher = buildcrab_core::test_helper::install_fake_helper(
+        "buildcrab-fake-exec-helper",
+        temp.path(),
+        "setgroups-launcher",
+    );
+    let probe = buildcrab_core::test_helper::install_fake_helper(
+        "buildcrab-fake-exec-helper",
+        temp.path(),
+        "probe",
+    );
     let dropped = Command::new("sudo")
-        .args([
-            "-n",
-            "python3",
-            "-c",
-            "import os,sys; os.setgroups([0,1234]); os.execv(sys.argv[1], sys.argv[1:])",
-            binary,
-            "--buildcrab-exec-as",
-            "399",
-            "399",
-        ])
+        .arg("-n")
+        .arg(&launcher)
         .arg(&report)
-        .args([
-            "1",
-            "PATH=/usr/bin:/bin",
-            "--",
-            "sh",
-            "-c",
-            "id -u; id -g; grep '^Groups:' /proc/self/status",
-        ])
+        .arg(&env_file)
+        .arg(binary)
+        .args(["399", "399", "--"])
+        .arg(&probe)
         .output()
         .expect("run sudo identity drop");
     let drop_out = String::from_utf8_lossy(&dropped.stdout).into_owned();
@@ -1798,9 +1797,9 @@ fn engine_setgroups_drop_and_denial() {
         String::from_utf8_lossy(&dropped.stderr)
     );
     let lines: Vec<&str> = drop_out.lines().collect();
-    assert_eq!(lines[0], "399", "{drop_out}");
     assert_eq!(lines[1], "399", "{drop_out}");
-    assert_eq!(lines[2].trim_end(), "Groups:", "{drop_out}");
+    assert_eq!(lines[2], "399", "{drop_out}");
+    assert_eq!(lines[3].trim_end(), "Groups:", "{drop_out}");
     assert_eq!(fs::read_to_string(&report).unwrap(), "");
 
     // Unmapped user namespace: no uid/gid mapping is written
@@ -1811,10 +1810,18 @@ fn engine_setgroups_drop_and_denial() {
     // namespace that cannot be created at all fails this test
     // instead of skipping the denial proof.
     fs::write(&report, "").expect("reset report file");
+    let launcher = buildcrab_core::test_helper::install_fake_helper(
+        "buildcrab-fake-exec-helper",
+        temp.path(),
+        "launcher",
+    );
     let denied = Command::new("unshare")
-        .args(["--user", binary, "--buildcrab-exec-as", "399", "399"])
+        .arg("--user")
+        .arg(&launcher)
         .arg(&report)
-        .args(["1", "PATH=/usr/bin:/bin", "--", "sh", "-c", "echo step-ran"])
+        .arg(&env_file)
+        .arg(binary)
+        .args(["399", "399", "--", "true"])
         .output()
         .expect("run unshare identity drop");
     assert_eq!(denied.status.code(), Some(125), "{denied:?}");

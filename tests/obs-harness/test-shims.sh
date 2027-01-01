@@ -10326,36 +10326,28 @@ for value, kwargs in (
         raise AssertionError(f"parse_int accepted {len(value)} digits")
 assert shim.parse_int(b"0644", "mode", base=8,
                       maximum=0o7777) == 0o644
-# A successful filtered stream keeps the command and
-# drops only the namespace flags; zero arguments (an
-# empty descriptor, or a stream filtered down to
-# nothing) rewrite to zero bytes, never one empty
-# argument. The exec is captured, not performed.
-def rewritten(stream, argv_rest=()):
+# A successful filtered stream keeps the command and drops only
+# the namespace flags; zero arguments rewrite to zero bytes.
+def rewritten(stream, argv_rest=(), argv_before=()):
     args_file = tmp / "bwrap-stream"
     args_file.write_bytes(stream)
     fd = os.open(args_file, os.O_RDONLY)
     captured = {}
     real_exec_real, real_argv = shim.exec_real, sys.argv
     def fake_exec_real(argv, created=(), die_with_parent=False):
-        # Capture at the exec boundary: exec_real forks and
-        # exits when materialised files must be unlinked
-        # after bwrap, so mocking os.execv would capture in
-        # the child and the parent exit would end the test.
+        # Capture at the exec boundary, not os.execv: exec_real
+        # forks, so a mock would capture in the child.
         captured["argv"] = argv
         captured["created"] = created
         captured["die_with_parent"] = die_with_parent
-        handle = int(argv[2])
+        handle = int(argv[argv.index(b"--args") + 1])
         try:
             captured["bytes"] = os.pread(handle, 65536, 0)
         finally:
             os.close(handle)
     shim.exec_real = fake_exec_real
-    sys.argv = ["bwrap", "--args", str(fd), *argv_rest]
-    # The fake exec returns with main's terminate handlers
-    # and ARMED_TERMINATION installed; save and restore the
-    # dispositions and shim state so each case starts clean
-    # and later rewritten calls arm the usual signals.
+    sys.argv = ["bwrap", *argv_before, "--args", str(fd), *argv_rest]
+    # Save/restore dispositions and shim state per case.
     termination = (signal.SIGTERM, signal.SIGINT,
                    signal.SIGHUP, signal.SIGQUIT)
     saved = {signum: signal.getsignal(signum)
@@ -10387,10 +10379,10 @@ except SystemExit as refusal:
     assert "unmodelled bwrap option" in str(refusal), refusal
 else:
     raise AssertionError("empty argument accepted")
-argv_kept = rewritten(
-    b"--ro-bind\0/\0/\0",
-    ("--unshare-user-try", "--", "/bin/true"))
-assert argv_kept["argv"][3:] == [b"--", b"/bin/true"], argv_kept
+argv_kept = rewritten(b"--dir\0/dest\0", ("--unshare-user-try", "--", "/bin/true"),
+                      argv_before=("--perms", "0700"))  # argv keeps its --args position
+assert argv_kept["argv"][:4] == [b"bwrap-real", b"--perms", b"0700", b"--args"], argv_kept
+assert argv_kept["argv"][5:] == [b"--", b"/bin/true"], argv_kept
 # The args stream command tail is verbatim too: --file
 # after -- is a command argument, never a descriptor.
 command_tail = rewritten(
@@ -10403,10 +10395,7 @@ os.close(payload_fd)
 assert shim.filtered(
     [b"--level-prefix", b"--unshare-user", b"--", b"example"]
 ) == [b"--level-prefix", b"--", b"example"]
-# --unshare-all expands to the non-user namespaces;
-# --share-net stays in place so bwrap's order semantics
-# (share-net overrides an earlier net unshare, loses to
-# a later one) survive.
+# --unshare-all expands; --share-net stays in place (order semantics).
 assert shim.filtered([b"--unshare-all", b"--share-net"]) == [
     b"--unshare-ipc", b"--unshare-pid", b"--unshare-net",
     b"--unshare-uts", b"--unshare-cgroup-try", b"--share-net"]
@@ -10425,9 +10414,7 @@ assert kept["bytes"] == (
 assert kept["die_with_parent"] is False
 kept = rewritten(b"--die-with-parent\0--\0/bin/true\0")
 assert kept["die_with_parent"] is True
-# Outer argv is arity-aware too: --args as a --setenv
-# value is the environment value, not a descriptor, and
-# the -- after it starts the command.
+# Outer argv is arity-aware: --args as a --setenv value is not a descriptor.
 captured = {}
 real_exec_real, real_argv = shim.exec_real, sys.argv
 shim.exec_real = lambda argv, created=(), die=False: \
@@ -10457,11 +10444,8 @@ proc = subprocess.run(
     capture_output=True, text=True)
 assert proc.returncode != 0, proc
 assert "multiple --args" in proc.stderr, proc.stderr
-# A successful --file/--ro-bind-data rewrite with --perms
-# materialises the payload bytes, binds the materialised
-# path read-only, and drops the --perms pair. --file
-# strips the mode's write bits: a writable bind would
-# leak sandbox writes into the materialised TMPDIR file.
+# --file/--ro-bind-data with --perms materialises read-only and
+# drops the pair; --file strips write bits (no sandbox write leak).
 for option, bind, mode, want_mode in (
     (b"--file", b"--ro-bind", b"0640", 0o440),
     (b"--ro-bind-data", b"--ro-bind", b"0600", 0o600),
@@ -10485,18 +10469,14 @@ for option, bind, mode, want_mode in (
         assert materialised.read_bytes() == b"data"
         assert materialised.stat().st_mode & 0o7777 == \
             want_mode, oct(materialised.stat().st_mode)
-        # The backing file sits in a private directory:
-        # a world-readable bind mode never makes the
-        # payload world-readable through TMPDIR.
+        # Private directory: bind mode never widens TMPDIR access.
         assert materialised.parent.stat().st_mode & 0o7777 == \
             0o700, oct(materialised.parent.stat().st_mode)
     finally:
         materialised.unlink()
         materialised.parent.rmdir()
         shim.PRIVATE_DIR = None
-# A value spelling --perms is not the --perms option:
-# --setenv --perms 0644 before a --file keeps the setenv
-# pair and materialises at the default 0444, not 0644.
+# A value spelling --perms is not the option: default 0444 applies.
 payload_fd = os.open(payload, os.O_RDONLY)
 try:
     kept = rewritten(
@@ -10516,10 +10496,7 @@ finally:
     materialised.unlink()
     materialised.parent.rmdir()
     shim.PRIVATE_DIR = None
-# --ro-bind-fd preserves the source file's permission
-# bits: an owner-only source stays owner-only on the
-# materialised copy (in its private directory), never
-# widened to world-readable for the build.
+# --ro-bind-fd preserves source permission bits, never widened.
 for source_mode in (0o600, 0o640, 0o755):
     payload.chmod(source_mode)
     payload_fd = os.open(payload, os.O_RDONLY)
@@ -10592,7 +10569,7 @@ assert child_report.read_text() == repr({
 # subsequent one fails.
 leak_dir = tmp / "bwrap-tmpdir"
 leak_dir.mkdir()
-def refused_stream(stream, pass_fds=()):
+def refused_stream(stream, pass_fds=(), argv_before=()):
     args_file = tmp / "bwrap-refused"
     args_file.write_bytes(stream)
     fd = os.open(args_file, os.O_RDONLY)
@@ -10600,7 +10577,7 @@ def refused_stream(stream, pass_fds=()):
         return subprocess.run(
             [sys.executable,
              str(harness / "bwrap-no-userns-shim.py"),
-             "--args", str(fd)],
+             *argv_before, "--args", str(fd)],
             capture_output=True, text=True, timeout=20,
             pass_fds=(fd, *pass_fds),
             env={**os.environ, "TMPDIR": str(leak_dir)})
@@ -10630,22 +10607,39 @@ finally:
     os.close(payload_fd)
 assert proc.returncode != 0, proc
 assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
-# --bind-fd refuses: copying bytes would lose
-# write-through and directory semantics. Every other
-# materialised option requires a regular-file
-# descriptor: a directory, device or FIFO would bind
-# as copied bytes or block the copy loop. None leaks.
+# --bind-fd refuses in the harness shim (copying bytes would lose
+# write-through semantics); --perms split from a materialised
+# option refuses too, and stays pending across non-operation
+# options (flags, --unshare-all expansion, the --args boundary),
+# so a detached mode refuses exactly as an adjacent one does.
 payload_fd = os.open(payload, os.O_RDONLY)
 try:
-    proc = refused_stream(
-        b"--bind-fd\0" + str(payload_fd).encode()
-        + b"\0/dest\0", pass_fds=(payload_fd,))
-finally:
-    os.close(payload_fd)
-assert proc.returncode != 0, proc
-assert "--bind-fd" in proc.stderr, proc.stderr
-assert "cannot be materialised" in proc.stderr, proc.stderr
+    fd = str(payload_fd).encode()
+    for stream, argv_before, named in (
+            (b"--bind-fd\0" + fd + b"\0/dest\0", (), "cannot be materialised"),
+            (b"--bind-fd\0" + fd + b"\0/dest\0", ("--perms", "0700"), "--bind-fd"),
+            (b"--file\0" + fd + b"\0/dest\0", ("--perms", "0700"), "materialised"),
+            (b"--file\0" + fd + b"\0/dest\0", ("--perms", "0700", "--die-with-parent"), "materialised"),
+            (b"--file\0" + fd + b"\0/dest\0", ("--perms", "0700", "--unshare-all"), "materialised"),
+            (b"--die-with-parent\0--file\0" + fd + b"\0/dest\0", ("--perms", "0700"), "materialised"),
+            (b"--perms\0" b"0700\0--die-with-parent\0--file\0" + fd + b"\0/dest\0", (), "materialised"),
+            (b"--perms\0" b"0600\0--file\0" + fd + b"\0/dest\0", ("--perms", "0700"), "materialised"),
+            (b"--perms\0" b"0700\0--perms\0" b"0600\0--file\0" + fd + b"\0/dest\0", (), "materialised")):
+        proc = refused_stream(stream, pass_fds=(payload_fd,), argv_before=argv_before)
+        assert proc.returncode != 0 and named in proc.stderr, proc.stderr
+    # An intervening operation consumes the --perms and stays allowed.
+    kept = rewritten(b"--ro-bind\0/a\0/b\0--file\0" + fd + b"\0/dest\0",
+                     argv_before=("--perms", "0700"))
+finally: os.close(payload_fd)
 assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
+assert kept["argv"][:4] == [b"bwrap-real", b"--perms", b"0700", b"--args"], kept
+fields = kept["bytes"].split(b"\0")
+assert fields[:4] == [b"--ro-bind", b"/a", b"/b", b"--ro-bind"], kept["bytes"]
+materialised = pathlib.Path(os.fsdecode(fields[4]))
+try:
+    assert materialised.read_bytes() == b"data"
+finally:
+    materialised.unlink(); materialised.parent.rmdir(); shim.PRIVATE_DIR = None
 dir_fd = os.open(tmp, os.O_RDONLY)
 try:
     proc = refused_stream(

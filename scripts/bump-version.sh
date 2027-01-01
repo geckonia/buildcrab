@@ -20,6 +20,12 @@ new="$1"
 
 cd "$(git rev-parse --show-toplevel)"
 
+# Version surfaces, named once: loops below walk these arrays
+# instead of respelling them (diff counts still differ per surface).
+member_manifests=(crates/buildcrab{,-core,-backends,-scheduler}/Cargo.toml)
+manifests=(Cargo.toml "${member_manifests[@]}")
+surfaces=("${manifests[@]}" Cargo.lock)
+
 # The tree must be clean before the bump, so the restore on failure
 # below cannot discard unrelated work. Untracked files are forced
 # visible: status.showUntrackedFiles=no must not hide pre-existing
@@ -43,9 +49,7 @@ fi
 # symlinked or non-regular surface is never written through or
 # pruned. The asset directories are flat; the generator produces
 # only regular files directly under man/ and completions/.
-for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
+for surface in "${surfaces[@]}"; do
   if [ -L "$surface" ] || [ ! -f "$surface" ]; then
     echo "refusing to bump: $surface is missing or not a regular file" >&2
     exit 1
@@ -57,8 +61,7 @@ for asset_dir in man completions; do
     exit 1
   fi
 done
-for component in crates crates/buildcrab crates/buildcrab-core \
-  crates/buildcrab-backends crates/buildcrab-scheduler; do
+for component in crates "${member_manifests[@]%/*}"; do
   if [ -L "$component" ]; then
     echo "refusing to bump: $component is a symlink" >&2
     exit 1
@@ -74,21 +77,22 @@ if [ -n "$symlinked_surfaces" ]; then
   printf '%s\n' "$symlinked_surfaces" >&2
   exit 1
 fi
-non_regular=$(find man completions -mindepth 1 -maxdepth 1 ! -type f -print)
-if [ -n "$non_regular" ]; then
+refuse_non_regular_assets() {
+  local non_regular
+  non_regular=$(find man completions -mindepth 1 -maxdepth 1 ! -type f -print)
+  [ -z "$non_regular" ] && return
   echo "refusing to bump: man/ and completions/ must hold only regular files:" >&2
   printf '%s\n' "$non_regular" >&2
   exit 1
-fi
+}
+refuse_non_regular_assets
 # Ignored untracked files are invisible to the clean check above,
 # but the bump overwrites and prunes under man/ and completions/
 # and edits the manifests and the lockfile, and the rollback
 # cannot restore a file git does not track. Refuse them on every
 # surface the script touches, rather than delete or strand them.
 ignored_surfaces=$(git ls-files --others --ignored --exclude-standard -- \
-  Cargo.toml Cargo.lock crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml man completions)
+  "${surfaces[@]}" man completions)
 if [ -n "$ignored_surfaces" ]; then
   echo "refusing to bump: ignored untracked files on version surfaces:" >&2
   printf '%s\n' "$ignored_surfaces" >&2
@@ -119,9 +123,7 @@ cleanup() {
   if [ "$rc" -ne 0 ] && [ "$edited" -eq 1 ]; then
     # One file at a time: a single checkout naming a surface that is
     # not in the index (no Cargo.lock yet, say) restores neither.
-    for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-      crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-      crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
+    for surface in "${surfaces[@]}"; do
       git checkout -- "$surface" 2>/dev/null || true
     done
     if [ "$assets_touched" -eq 1 ]; then
@@ -157,36 +159,36 @@ inherits_workspace_version() {
 }
 
 # Internal dependency floors: exactly three entries across the
-# manifests checked below (the workspace root and every member,
-# scheduler included) may name a buildcrab crate as a dependency —
-# the buildcrab-backends and buildcrab-core floors in
-# crates/buildcrab/Cargo.toml and the buildcrab-core floor in
-# crates/buildcrab-backends/Cargo.toml.
+# manifests below (workspace root and every member, scheduler
+# included) may name a buildcrab crate: the buildcrab-backends
+# and buildcrab-core floors in crates/buildcrab/Cargo.toml and
+# the buildcrab-core floor in crates/buildcrab-backends/Cargo.toml
 # (a version floor, not path-only: cargo-deny bans wildcards).
-# The count is
-# taken from the parsed TOML, so every form counts: table, dotted,
-# quoted, simple-string, nested inline table, target-specific and
-# renamed (package =) entries alike. Any second entry is a version
-# copy this script does not own and fails closed below.
+# The count is from parsed TOML, so every form counts: table,
+# dotted, quoted, simple-string, nested inline table, target-
+# specific and renamed (package =) entries alike. Any second
+# entry is a version copy this script does not own and fails
+# closed below. The one exemption is a crate depending on itself,
+# by name or rename, by path = "." with no version; a version counts.
 internal_dep_count() {
-  python3 - Cargo.toml crates/buildcrab/Cargo.toml \
-    crates/buildcrab-core/Cargo.toml \
-    crates/buildcrab-backends/Cargo.toml \
-    crates/buildcrab-scheduler/Cargo.toml <<'PYEOF'
+  python3 - "${manifests[@]}" <<'PYEOF'
 import sys, tomllib
 count = 0
+internal = ("buildcrab", "buildcrab-backends", "buildcrab-core", "buildcrab-scheduler")
 def walk(node, counted=False):
     global count
     if isinstance(node, dict):
-        if not counted and node.get("package") in (
-            "buildcrab", "buildcrab-backends", "buildcrab-core",
-            "buildcrab-scheduler"):
+        package = node.get("package")
+        if not counted and package in internal and not (
+                package == own and node.get("path") == "." and "version" not in node):
             count += 1
         for key, value in node.items():
-            if key in ("buildcrab", "buildcrab-backends", "buildcrab-core",
-                    "buildcrab-scheduler") \
-                    and isinstance(value, (dict, str)):
-                count += 1
+            package = value.get("package", key) if isinstance(value, dict) else key
+            if (key in internal or package in internal) and isinstance(value, (dict, str)):
+                self_dep = (package == own and isinstance(value, dict)
+                            and value.get("path") == "." and "version" not in value)
+                if not self_dep:
+                    count += 1
                 walk(value, counted=True)
             else:
                 walk(value)
@@ -196,7 +198,9 @@ def walk(node, counted=False):
 for path in sys.argv[1:]:
     try:
         with open(path, "rb") as fh:
-            walk(tomllib.load(fh))
+            doc = tomllib.load(fh)
+        own = doc.get("package", {}).get("name")
+        walk(doc)
     except Exception as exc:
         print(f"refusing to bump: cannot parse {path}: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -221,8 +225,7 @@ if [ "$(printf '%s' "$old" | grep -c . || true)" -ne 1 ] || ! [[ "$old" =~ $semv
   echo "no single X.Y.Z [workspace.package] version found in Cargo.toml (got '$old')" >&2
   exit 1
 fi
-for manifest in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml \
-  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml; do
+for manifest in "${member_manifests[@]}"; do
   if ! inherits_workspace_version "$manifest"; then
     echo "$manifest does not inherit the workspace version (expected version.workspace = true in [package], no literal version)" >&2
     exit 1
@@ -352,7 +355,7 @@ if [ "$toml_diff" != "$(printf '1\t1')" ] \
   || [ "$scheduler_toml_diff" != "$(printf '0\t0')" ] \
   || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
   echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff):" >&2
-  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml Cargo.lock >&2
+  git diff HEAD -- "${surfaces[@]}" >&2
   exit 1
 fi
 
@@ -378,12 +381,7 @@ done
 # The generated set must keep the flat regular-file shape the entry
 # check required: a subdirectory or symlink from the generator is
 # invisible to the prune and the tracked-only stale check.
-non_regular=$(find man completions -mindepth 1 -maxdepth 1 ! -type f -print)
-if [ -n "$non_regular" ]; then
-  echo "refusing to bump: man/ and completions/ must hold only regular files:" >&2
-  printf '%s\n' "$non_regular" >&2
-  exit 1
-fi
+refuse_non_regular_assets
 
 # Verify the workspace line, the floors and the lock entries carry
 # the new version, every manifest still inherits it, and the
@@ -405,8 +403,7 @@ if [ "$manifest" != "$new" ] || [ "$floor" != "$new" ] \
   echo "version mismatch after bump: Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked/$scheduler_locked (expected $new)" >&2
   exit 1
 fi
-for manifest_file in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml \
-  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml; do
+for manifest_file in "${member_manifests[@]}"; do
   if ! inherits_workspace_version "$manifest_file"; then
     echo "$manifest_file does not inherit the workspace version after the bump" >&2
     exit 1

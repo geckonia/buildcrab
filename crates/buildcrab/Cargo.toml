@@ -21,6 +21,18 @@ path = "src/bin/buildcrab-gen.rs"
 required-features = ["gen"]
 
 [[bin]]
+# Feature-gated fake identity-drop helper for the
+# executor tests; a bin target so targeted integration
+# runs (`cargo test --test executor_helper`,
+# `--test live_e2e --no-run` on a clean target) build it
+# beside the test binary like the other feature-gated
+# bins, never linked into the shipped binary. Logic
+# lives in buildcrab-core::test_helper.
+name = "buildcrab-fake-exec-helper"
+path = "src/bin/buildcrab-fake-exec-helper.rs"
+required-features = ["test-helper"]
+
+[[bin]]
 # Feature-gated host-side gates: the bounded fixture dev loop,
 # the embedded-shell allowlist gate, and the corpus table check.
 # Never linked into the shipped binary.
@@ -45,6 +57,12 @@ e2e-live = []
 # legs. Never a default: the shipped binary carries
 # no env-controlled root mutation and judges no harness data.
 obs-harness = []
+test-helper = ["buildcrab-core/test-helper"]
+
+[dev-dependencies]
+# Self dev-dependency so `cargo test` enables the
+# feature-gated fake helper beside the test binary.
+buildcrab = { path = ".", features = ["test-helper"] }
 
 [dependencies]
 buildcrab-backends = { version = "0.1.1", path = "../buildcrab-backends" }

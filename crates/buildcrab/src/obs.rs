@@ -585,6 +585,22 @@ pub(crate) fn read_bytes_capped(path: &Path, cap: u64, what: &str) -> Result<Vec
             path.display()
         ));
     }
+    // Non-blocking open: a FIFO swapped in after the
+    // path judgement above refuses on the descriptor
+    // judgement below instead of blocking the open
+    // until a writer appears.
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
     let mut file = fs::File::open(path)
         .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
     let metadata = file
@@ -4621,6 +4637,17 @@ fn verify_plain_file_relative(
         use std::os::unix::fs::PermissionsExt;
         let mode = metadata.permissions().mode();
         if mode & 0o7000 != 0 {
+            // Stripping special bits through a hard link
+            // would rewrite an inode another name outside
+            // the collection may own; refuse instead.
+            use std::os::unix::fs::MetadataExt as _;
+            if metadata.nlink() > 1 {
+                return Err(format!(
+                    "artifact {} is hard-linked and carries special mode bits; \
+                     refusing to strip them through the link",
+                    rel.display()
+                ));
+            }
             file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
                 .map_err(|error| format!("cannot stage artifact {}: {error}", rel.display()))?;
         }
@@ -4761,6 +4788,23 @@ fn atomic_write_no_symlink_mode(
         bytes,
         mode,
         crate::fsutil::AtomicTarget::RefuseNonRegular,
+        crate::fsutil::AtomicParent::RefuseSymlink,
+    )
+}
+
+/// Write a caller-owned file atomically: a symlinked
+/// parent directory resolves (the caller's own layout,
+/// accepted by the caller directory creation), while a
+/// symlinked or other non-regular target name still
+/// refuses instead of being replaced or written
+/// through.
+fn atomic_write_caller_owned(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::fsutil::atomic_write(
+        path,
+        bytes,
+        None,
+        crate::fsutil::AtomicTarget::RefuseNonRegular,
+        crate::fsutil::AtomicParent::Resolve,
     )
 }
 
@@ -4873,6 +4917,15 @@ fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
             } else {
                 eprintln!("{}", exit.message);
             }
+            // A refusal still replaces any previous job's
+            // verdict at the worker-named path; help
+            // (exit 0) is not a build outcome and leaves
+            // the record alone.
+            if exit.code != 0
+                && let Some(records) = refusal_records(env)
+            {
+                write_typed_refusal(&records, exit.message.trim());
+            }
             return exit.code;
         }
     };
@@ -4880,6 +4933,9 @@ fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
     // touched, for wipe as well as build.
     if let Err(message) = env.validate() {
         eprintln!("{message}");
+        if let Some(records) = refusal_records(env) {
+            write_typed_refusal(&records, &message);
+        }
         return 1;
     }
     if parsed.wipe {
@@ -4980,40 +5036,8 @@ fn wipe(args: &ObsArgs, env: &Env) -> i32 {
             scan.unverifiable
         ));
     }
-    // Deleting through a mount inside the root would delete
-    // the mounted tree, which is not the root's own content.
-    // An unreadable or malformed mountinfo proves nothing
-    // about mounts inside the root, so it refuses like an
-    // incomplete process enumeration.
-    #[cfg(target_os = "linux")]
-    {
-        let mountinfo = match fs::read_to_string("/proc/self/mountinfo") {
-            Ok(mountinfo) => mountinfo,
-            Err(error) => {
-                return lifecycle_refusal(format!(
-                    "refusing to wipe {}: cannot read /proc/self/mountinfo \
-                     to verify no mount sits inside it: {error}",
-                    root.display()
-                ));
-            }
-        };
-        match mount_under_root(&mountinfo, &root) {
-            Ok(Some(mount)) => {
-                return lifecycle_refusal(format!(
-                    "refusing to wipe {}: {} is a mount point inside it; \
-                     unmount it first",
-                    root.display(),
-                    mount.display()
-                ));
-            }
-            Ok(None) => {}
-            Err(message) => {
-                return lifecycle_refusal(format!(
-                    "refusing to wipe {}: {message}",
-                    root.display()
-                ));
-            }
-        }
+    if let Err(message) = refuse_mount_inside(&root, false) {
+        return lifecycle_refusal(format!("refusing to wipe {}: {message}", root.display()));
     }
     // Revalidate the marker immediately before deleting: the
     // scan-to-delete window is narrowed, not closed (no lock
@@ -5443,19 +5467,20 @@ fn classify_processes(
         .filter(|proc| proc.tie == ProcessTie::Tied && !caller.contains(&proc.id.pid))
         .map(|proc| proc.id.pid)
         .collect();
-    loop {
-        let mut grew = false;
-        for proc in &processes {
-            if !caller.contains(&proc.id.pid)
-                && !tied_pids.contains(&proc.id.pid)
-                && tied_pids.contains(&proc.ppid)
-            {
-                tied_pids.insert(proc.id.pid);
-                grew = true;
+    // Parent-to-children index, then a linear breadth
+    // walk: rescanning the whole table per generation
+    // is quadratic in a deep chain and delays the
+    // kill/wipe bound it feeds.
+    let mut children: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for proc in &processes {
+        children.entry(proc.ppid).or_default().push(proc.id.pid);
+    }
+    let mut queue: std::collections::VecDeque<u32> = tied_pids.iter().copied().collect();
+    while let Some(pid) = queue.pop_front() {
+        for child in children.get(&pid).into_iter().flatten() {
+            if !caller.contains(child) && tied_pids.insert(*child) {
+                queue.push_back(*child);
             }
-        }
-        if !grew {
-            break;
         }
     }
     // Descendants of an unverifiable process are unverifiable
@@ -5469,21 +5494,21 @@ fn classify_processes(
         })
         .map(|proc| proc.id.pid)
         .collect();
-    loop {
-        let mut grew = false;
-        for proc in &processes {
-            if !caller.contains(&proc.id.pid)
-                && !tied_pids.contains(&proc.id.pid)
-                && !unverifiable_pids.contains(&proc.id.pid)
-                && proc.tie == ProcessTie::Unreadable
-                && unverifiable_pids.contains(&proc.ppid)
+    let unreadable: std::collections::BTreeSet<u32> = processes
+        .iter()
+        .filter(|proc| proc.tie == ProcessTie::Unreadable)
+        .map(|proc| proc.id.pid)
+        .collect();
+    let mut queue: std::collections::VecDeque<u32> = unverifiable_pids.iter().copied().collect();
+    while let Some(pid) = queue.pop_front() {
+        for child in children.get(&pid).into_iter().flatten() {
+            if !caller.contains(child)
+                && !tied_pids.contains(child)
+                && unreadable.contains(child)
+                && unverifiable_pids.insert(*child)
             {
-                unverifiable_pids.insert(proc.id.pid);
-                grew = true;
+                queue.push_back(*child);
             }
-        }
-        if !grew {
-            break;
         }
     }
     let mut scan = ProcessScan {
@@ -5778,6 +5803,69 @@ fn proc_hidepid(mountinfo: &str) -> Result<(u32, Option<u32>), String> {
         }
     }
     Ok((hidepid, gid))
+}
+
+/// Refuse a recursive delete of `path` when a mount sits
+/// inside it (or, with `at_path`, on it): deleting
+/// through a mount deletes the mounted tree, which is
+/// not the path's own content. An unreadable or
+/// malformed mountinfo proves nothing about mounts, so
+/// it refuses. Off Linux there is no mountinfo to judge
+/// and the delete proceeds as before. Judged on the
+/// physical path: mountinfo mountpoints are
+/// canonical, so a root
+/// reached through a symlinked ancestor must compare
+/// by its real spelling or the mount is missed.
+/// Wipe/adoption pass `at_path=false`: a mount on the
+/// root itself is the caller's chosen root and
+/// deleting its contents is the requested clean. The
+/// oldpackages target is an engine-owned subdirectory,
+/// so a mount there is planted and refuses at-path.
+fn refuse_mount_inside(path: &Path, at_path: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let physical = physical_path_fallback(path);
+        let path = physical.as_path();
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
+            format!(
+                "cannot read /proc/self/mountinfo to verify no mount sits inside {}: {error}",
+                path.display()
+            )
+        })?;
+        let mount = if at_path {
+            mountinfo_entries(&mountinfo)?
+                .into_iter()
+                .map(|(mountpoint, _)| mountpoint)
+                .find(|mountpoint| mountpoint.starts_with(path))
+        } else {
+            mount_under_root(&mountinfo, path)?
+        };
+        if let Some(mount) = mount {
+            return Err(mount_refusal_message(&mount, path));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (path, at_path);
+    Ok(())
+}
+
+/// The mount refusal wording: a mount at the path
+/// itself is not inside itself.
+#[cfg(target_os = "linux")]
+fn mount_refusal_message(mount: &Path, path: &Path) -> String {
+    if mount == path {
+        format!(
+            "{} is a mount point at {}; unmount it first",
+            mount.display(),
+            path.display()
+        )
+    } else {
+        format!(
+            "{} is a mount point inside {}; unmount it first",
+            mount.display(),
+            path.display()
+        )
+    }
 }
 
 /// A mount point strictly inside `root`, if any: deleting
@@ -6377,13 +6465,21 @@ fn typed_records(env: &Env) -> Result<TypedRecords, String> {
                 None => *slot = Some(parent.join(file_name)),
             }
         }
-        if verdict.as_deref() == Some(manifest_path.as_path())
-            || rpmcrab.as_deref() == Some(manifest_path.as_path())
+        let manifest_physical = physical_path_fallback(&manifest_path);
+        if verdict
+            .as_deref()
+            .is_some_and(|path| physical_path_fallback(path) == manifest_physical)
+            || rpmcrab
+                .as_deref()
+                .is_some_and(|path| physical_path_fallback(path) == manifest_physical)
         {
             return Err("typed record path names the manifest itself; refusing".to_owned());
         }
     }
-    if verdict.is_some() && verdict == rpmcrab {
+    if verdict.is_some()
+        && verdict.as_deref().map(physical_path_fallback)
+            == rpmcrab.as_deref().map(physical_path_fallback)
+    {
         return Err(
             "BUILDCRAB_VERDICT and BUILDCRAB_RPMCRAB_JSON name the same path; refusing".to_owned(),
         );
@@ -6392,7 +6488,8 @@ fn typed_records(env: &Env) -> Result<TypedRecords, String> {
 }
 
 /// Write the verdict document to the worker-named path,
-/// atomically and never through a planted symlink.
+/// atomically; a symlinked parent resolves, a
+/// symlinked target name refuses.
 fn write_typed_verdict(records: &TypedRecords, verdict: &Verdict) -> Result<(), String> {
     let Some(path) = &records.verdict else {
         return Ok(());
@@ -6400,19 +6497,66 @@ fn write_typed_verdict(records: &TypedRecords, verdict: &Verdict) -> Result<(), 
     let mut text = serde_json::to_string_pretty(verdict)
         .map_err(|error| format!("cannot serialize verdict for {}: {error}", path.display()))?;
     text.push('\n');
-    atomic_write_no_symlink(path, text.as_bytes())
-        .map_err(|message| format!("cannot write typed verdict: {message}"))
+    // The verdict must land even under a symlinked
+    // worker directory (the parent resolves), or a
+    // stale verdict survives; the target name itself
+    // still refuses a symlink.
+    crate::fsutil::atomic_write(
+        path,
+        text.as_bytes(),
+        None,
+        crate::fsutil::AtomicTarget::RefuseNonRegular,
+        crate::fsutil::AtomicParent::Resolve,
+    )
+    .map_err(|message| format!("cannot write typed verdict: {message}"))
+}
+
+/// The records a refusal may write when the typed
+/// contract itself cannot be judged (argv parse,
+/// environment validation, a broken manifest): the
+/// worker-named verdict path, unless it names the
+/// manifest or the rpmcrab record, which would
+/// overwrite a record the refusal is about.
+fn refusal_records(env: &Env) -> Option<TypedRecords> {
+    let named = |name: &str| env.get(name).map(|value| absolutize(env, Path::new(value)));
+    let verdict = named("BUILDCRAB_VERDICT")?;
+    // Physical comparison: a `./` spelling of the
+    // manifest is still the manifest.
+    let physical = physical_path_fallback(&verdict);
+    if named("BUILDCRAB_MANIFEST").is_some_and(|path| physical_path_fallback(&path) == physical)
+        || named("BUILDCRAB_RPMCRAB_JSON")
+            .is_some_and(|path| physical_path_fallback(&path) == physical)
+    {
+        return None;
+    }
+    Some(TypedRecords {
+        verdict: Some(verdict),
+        rpmcrab: None,
+    })
+}
+
+/// Best-effort refusal verdict at the worker-named
+/// verdict path from the process environment, for
+/// refusals outside the OBS surface proper (non-UTF-8
+/// argv, a caught panic, registry construction). Same
+/// manifest/rpmcrab guard and symlinked-target refusal
+/// as the OBS typed writer; the caller names the error
+/// kind the surface promises.
+pub(crate) fn write_env_refusal(message: &str, kind: ErrorKind) {
+    if let Some(records) = refusal_records(&Env::from_process()) {
+        write_typed_refusal_kind(&records, message, kind);
+    }
 }
 
 /// Best-effort refusal verdict for failures before the
 /// build context exists; the caller reports the failure
 /// either way.
 fn write_typed_refusal(records: &TypedRecords, message: &str) {
-    let verdict = Verdict::stable_refusal(
-        engine::ENGINE_VERSION,
-        ErrorKind::InvalidRequest,
-        message.to_owned(),
-    );
+    write_typed_refusal_kind(records, message, ErrorKind::InvalidRequest);
+}
+
+fn write_typed_refusal_kind(records: &TypedRecords, message: &str, kind: ErrorKind) {
+    let verdict = Verdict::stable_refusal(engine::ENGINE_VERSION, kind, message.to_owned());
     if let Err(error) = write_typed_verdict(records, &verdict) {
         eprintln!("{}", sanitize_log_field(&error));
     }
@@ -6494,14 +6638,16 @@ fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String>
             ));
         }
     }
-    let refusal = format!(
-        "refusing to write typed rpmcrab document through symlinked path {}",
-        target.display()
-    );
+    // Shared atomic-write discipline, streamed: a
+    // symlinked parent or target, a directory, or a
+    // FIFO target refuses instead of being written
+    // through or replaced; the parent syncs after
+    // the rename.
     crate::fsutil::atomic_write_with(
         target,
         None,
-        crate::fsutil::AtomicTarget::RefuseSymlink(&refusal),
+        crate::fsutil::AtomicTarget::RefuseNonRegular,
+        crate::fsutil::AtomicParent::RefuseSymlink,
         &format!("cannot write typed rpmcrab document {}", target.display()),
         |temp| {
             let mut input = fs::File::open(&source).map_err(|error| {
@@ -6515,6 +6661,30 @@ fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String>
                 .map_err(crate::fsutil::AtomicWriteError::from)
         },
     )
+}
+
+/// Resolve a caller-named `--logfile` for the build
+/// context: the parent directory resolves physically
+/// (a caller-owned symlinked parent is the caller's
+/// layout), while the final name is preserved
+/// unresolved so the atomic write's non-regular
+/// target check judges the name the caller gave -- a
+/// symlinked log name refuses instead of silently
+/// writing through to its target, and a FIFO name
+/// refuses instead of blocking. Ownership downstream
+/// follows the resolved physical location: a parent
+/// resolving outside the root is a caller-owned
+/// external log even when spelled through a link
+/// inside the root. A path with no final
+/// name (a root or `..`) resolves whole and refuses
+/// at the write as a directory.
+fn resolve_logfile_path(path: &Path) -> std::io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            Ok(physical_path(parent)?.join(name))
+        }
+        _ => physical_path(path),
+    }
 }
 
 fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
@@ -6534,18 +6704,8 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             // unless it names the manifest itself or the
             // rpmcrab path, which would overwrite a record
             // the refusal is about.
-            let named = |name: &str| env.get(name).map(|value| absolutize(env, Path::new(value)));
-            if let Some(verdict) = named("BUILDCRAB_VERDICT")
-                && named("BUILDCRAB_MANIFEST").as_deref() != Some(verdict.as_path())
-                && named("BUILDCRAB_RPMCRAB_JSON").as_deref() != Some(verdict.as_path())
-            {
-                write_typed_refusal(
-                    &TypedRecords {
-                        verdict: Some(verdict),
-                        rpmcrab: None,
-                    },
-                    &message,
-                );
+            if let Some(records) = refusal_records(env) {
+                write_typed_refusal(&records, &message);
             }
             return 1;
         }
@@ -6559,7 +6719,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         }
     };
     let logfile = match &args.logfile {
-        Some(logfile) => match physical_path(&absolutize(env, Path::new(logfile))) {
+        Some(logfile) => match resolve_logfile_path(&absolutize(env, Path::new(logfile))) {
             Ok(logfile) => logfile,
             Err(error) => {
                 eprintln!(
@@ -7070,6 +7230,11 @@ fn adopt_unmarked_root(root: &Path, raw: &Path) -> Result<(), String> {
             }
         }
     }
+    // A bind mount inside the unmarked stock root is
+    // not the root's own content; adoption must not
+    // delete through it any more than wipe may.
+    refuse_mount_inside(root, false)
+        .map_err(|message| format!("refusing to clean {}: {message}", root.display()))?;
     fs::remove_dir_all(root)
         .map_err(|error| format!("cannot clean build root {}: {error}", root.display()))
 }
@@ -7890,11 +8055,10 @@ fn build_request(
                         .to_owned(),
                 );
             }
-            let physical_store = store
-                .parent()
-                .and_then(|parent| parent.canonicalize().ok())
-                .map(|parent| parent.join(store.file_name().unwrap_or_default()))
-                .unwrap_or_else(|| store.clone());
+            // Whole-path resolution: a final-component
+            // symlink to a file inside the root is inside
+            // the root, however the store was spelled.
+            let physical_store = physical_path_fallback(&store);
             let physical_root = request
                 .root_layout()
                 .root()
@@ -7902,11 +8066,7 @@ fn build_request(
                 .unwrap_or_else(|_| request.root_layout().root().to_owned());
             {
                 let logfile = &context.logfile;
-                let physical_log = logfile
-                    .parent()
-                    .and_then(|parent| parent.canonicalize().ok())
-                    .map(|parent| parent.join(logfile.file_name().unwrap_or_default()))
-                    .unwrap_or_else(|| logfile.clone());
+                let physical_log = physical_path_fallback(logfile);
                 if physical_store == physical_log
                     || store_physical_paths(args, context).contains(&physical_log)
                 {
@@ -7952,7 +8112,11 @@ fn build_request(
             // collide instead of merging. It is never an
             // artifact.
             let exclude_archive = buildcrab_core::sccache::enabled(&request);
-            let (dir, guard) = merge_oldpackages(&oldpackages_dirs, exclude_archive)?;
+            let (dir, guard) = merge_oldpackages(
+                &oldpackages_dirs,
+                exclude_archive,
+                request.root_layout().root(),
+            )?;
             merged_oldpackages = Some(guard);
             dir
         };
@@ -8045,9 +8209,18 @@ fn oldpackages_sccache_archive_dirs(oldpackages: &[PathBuf]) -> Result<Option<Pa
 fn merge_oldpackages(
     dirs: &[PathBuf],
     exclude_archive: bool,
+    root: &Path,
 ) -> Result<(PathBuf, tempfile::TempDir), String> {
     let temp = private_tempdir("buildcrab-oldpackages-")
         .map_err(|error| format!("cannot create merged oldpackages directory: {error}"))?;
+    // A temporary directory inside the build root would
+    // be cleaned, collected, or chowned as root content;
+    // refuse like staged inputs and the engine log do.
+    let physical_temp = physical_path_fallback(temp.path());
+    let physical_root = physical_path_fallback(root);
+    if physical_temp.starts_with(&physical_root) {
+        return Err("temporary directory is inside the build root; refusing".to_owned());
+    }
     for dir in dirs {
         copy_tree(dir, temp.path(), exclude_archive)?;
     }
@@ -8394,7 +8567,10 @@ fn write_layout(
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                 // The root is engine-owned and the source was
                 // validated outside it, so replacing the previous
-                // copy cannot destroy the source.
+                // copy cannot destroy the source. A mount on or
+                // inside the previous copy is not root content
+                // and refuses, like wipe and adoption.
+                refuse_mount_inside(&target, true)?;
                 fs::remove_dir_all(&target)
                     .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
             }
@@ -8494,17 +8670,46 @@ const ARTIFACT_STAGES: &[ArtifactStage] = &[
     },
 ];
 
+/// Collision key for a staging destination: exact on
+/// case-sensitive filesystems, case-folded where the
+/// filesystem folds (macOS/Windows defaults), so two
+/// destinations differing only by case collide there
+/// instead of overwriting.
+fn dest_key(dest_rel: &Path) -> String {
+    // Component-wise, so a destination joined from a
+    // multi-component suffix keys the same as one joined
+    // segment by segment on every platform separator.
+    let joined = dest_rel
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        joined.to_lowercase()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        joined
+    }
+}
+
 /// Stage every verdict artifact its row claims into the
 /// collection TOPDIR. An artifact no row claims stays
 /// where the backend collected it.
 fn stage_artifacts(root: &Path, verdict: &Verdict, chown: &mut Vec<PathBuf>) -> Result<(), String> {
+    // One collision set across every row: a suffix-row
+    // destination and a flat-row destination are the same
+    // collection file, and staging both would silently
+    // overwrite the first.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for stage in ARTIFACT_STAGES {
         match stage {
             ArtifactStage::Suffix { from } => {
-                stage_suffix_artifacts(root, verdict, chown, from)?;
+                stage_suffix_artifacts(root, verdict, chown, from, &mut seen)?;
             }
             ArtifactStage::Flat { label, kinds, dest } => {
-                stage_flat_artifacts(root, verdict, chown, label, kinds, dest)?;
+                stage_flat_artifacts(root, verdict, chown, label, kinds, dest, &mut seen)?;
             }
         }
     }
@@ -8516,12 +8721,25 @@ fn stage_suffix_artifacts(
     verdict: &Verdict,
     chown: &mut Vec<PathBuf>,
     from: &str,
+    seen: &mut std::collections::HashSet<String>,
 ) -> Result<(), String> {
     for artifact in verdict.manifest().artifacts() {
         let Ok(suffix) = artifact.path().strip_prefix(from) else {
             continue;
         };
+        if suffix.file_name().is_none() {
+            return Err(format!(
+                "artifact {} names no file; refusing to stage an incomplete collection",
+                artifact.path().display()
+            ));
+        }
         let dest_rel = Path::new(TOPDIR).join(suffix);
+        if !seen.insert(dest_key(&dest_rel)) {
+            return Err(format!(
+                "artifacts collide staging into {}",
+                dest_rel.display()
+            ));
+        }
         stage_artifact_copy(root, artifact, &dest_rel, chown)?;
     }
     Ok(())
@@ -8534,14 +8752,19 @@ fn stage_flat_artifacts(
     label: &str,
     kinds: &[&str],
     dest: &str,
+    seen: &mut std::collections::HashSet<String>,
 ) -> Result<(), String> {
-    let mut seen: Vec<PathBuf> = Vec::new();
     for artifact in verdict.manifest().artifacts() {
         if !kinds.contains(&artifact.kind()) {
             continue;
         }
+        // A claimed artifact naming no file is an
+        // incomplete collection, never a silent skip.
         let Some(name) = artifact.path().file_name() else {
-            continue;
+            return Err(format!(
+                "{label} artifact {} names no file; refusing to stage an incomplete collection",
+                artifact.path().display()
+            ));
         };
         let dest_rel = Path::new(TOPDIR).join(dest).join(name);
         // The manifest forbids a repeated artifact path,
@@ -8551,13 +8774,12 @@ fn stage_flat_artifacts(
         // already at its destination is verified in place
         // by `stage_artifact_copy` under the same
         // discipline as a copied row.
-        if seen.contains(&dest_rel) {
+        if !seen.insert(dest_key(&dest_rel)) {
             return Err(format!(
                 "{label} artifacts collide staging into {}",
                 dest_rel.display()
             ));
         }
-        seen.push(dest_rel.clone());
         stage_artifact_copy(root, artifact, &dest_rel, chown)?;
     }
     Ok(())
@@ -8609,7 +8831,13 @@ fn stage_rpm_artifacts(
     verdict: &Verdict,
     chown: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    stage_suffix_artifacts(root, verdict, chown, RPM_TOPDIR)
+    stage_suffix_artifacts(
+        root,
+        verdict,
+        chown,
+        RPM_TOPDIR,
+        &mut std::collections::HashSet::new(),
+    )
 }
 
 fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
@@ -9026,7 +9254,17 @@ fn write_log(
             })?;
         }
     }
-    atomic_write_no_symlink(&context.logfile, text.as_bytes())?;
+    // Parent policy follows physical ownership (the
+    // root is physical and the CLI resolved the log
+    // parent): a log physically inside the root takes
+    // the layout write, a caller-owned external log
+    // the resolving write; the non-regular target
+    // refusal holds for both.
+    if context.logfile.starts_with(&context.root) {
+        atomic_write_no_symlink(&context.logfile, text.as_bytes())?;
+    } else {
+        atomic_write_caller_owned(&context.logfile, text.as_bytes())?;
+    }
     // Only a logfile inside the engine-owned root layout is
     // chowned to the build user. An external --logfile and a log
     // in an unmarked root keep their caller's ownership.
@@ -9264,6 +9502,151 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
         assert_eq!(verdict["outcome"], "failure", "{verdict}");
         assert_eq!(fs::read_to_string(&manifest).unwrap(), "not json\n");
+    }
+
+    #[test]
+    fn parse_and_env_refusals_replace_stale_typed_verdict() {
+        // A previous job's success at the worker-named
+        // verdict path must not survive an argv parse
+        // refusal or an environment validation refusal;
+        // help is not a build outcome and leaves it.
+        let dir = tempfile::tempdir().unwrap();
+        let verdict_path = dir.path().join("verdict.json");
+        let stale = "{\"outcome\":\"success\"}\n";
+        let mut test_env = env(dir.path());
+        test_env.vars.insert(
+            "BUILDCRAB_VERDICT".to_owned(),
+            verdict_path.to_str().unwrap().to_owned(),
+        );
+        fs::write(&verdict_path, stale).unwrap();
+        let code = run_with_env(
+            &["--no-such-flag".to_owned()],
+            &registry().unwrap(),
+            &test_env,
+        );
+        assert_eq!(code, 1);
+        let verdict: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+        assert_eq!(verdict["outcome"], "failure", "{verdict}");
+        fs::write(&verdict_path, stale).unwrap();
+        test_env
+            .vars
+            .insert("BUILD_RPMS".to_owned(), "1".to_owned());
+        let code = run_with_env(&["demo.spec".to_owned()], &registry().unwrap(), &test_env);
+        assert_eq!(code, 1);
+        let verdict: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+        assert_eq!(verdict["outcome"], "failure", "{verdict}");
+        fs::write(&verdict_path, stale).unwrap();
+        test_env.vars.remove("BUILD_RPMS");
+        let code = run_with_env(&["--help".to_owned()], &registry().unwrap(), &test_env);
+        assert_eq!(code, 0);
+        assert_eq!(fs::read_to_string(&verdict_path).unwrap(), stale);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_refuses_symlinked_parent_and_hardlink_special_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = atomic_write_no_symlink(&link.join("file"), b"x").unwrap_err();
+        assert!(error.contains("symlinked"), "{error}");
+        assert!(!real.join("file").exists());
+        // The typed verdict resolves a symlinked worker
+        // directory instead: a stale verdict must not
+        // survive under it. The rpmcrab copy refuses
+        // the same shape at either end.
+        let records = TypedRecords {
+            verdict: Some(link.join("verdict.json")),
+            rpmcrab: Some(link.join("rpmcrab.json")),
+        };
+        write_typed_refusal(&records, "refusing");
+        let verdict: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(real.join("verdict.json")).unwrap()).unwrap();
+        assert_eq!(verdict["outcome"], "failure", "{verdict}");
+        let root = dir.path().join("copy-root");
+        let other = root.join(TOPDIR).join("OTHER");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("rpmcrab.json"), "{\"program\":\"rpmcrab\"}\n").unwrap();
+        assert!(copy_typed_rpmcrab(&records, &root).is_err());
+        assert!(!real.join("rpmcrab.json").exists());
+        // A hard-linked artifact carrying setuid refuses
+        // instead of stripping the shared inode.
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = root.join("demo.rpm");
+        fs::write(&artifact, b"artifact").unwrap();
+        fs::hard_link(&artifact, dir.path().join("outside.rpm")).unwrap();
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o4755)).unwrap();
+        let error =
+            verify_plain_file_relative(&root, Path::new("demo.rpm"), Some(8), None).unwrap_err();
+        assert!(error.contains("hard-linked"), "{error}");
+        assert_eq!(
+            fs::metadata(&artifact).unwrap().permissions().mode() & 0o7000,
+            0o4000
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn physical_store_resolves_final_symlink_and_merge_refuses_temp_in_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let inside = root.join("cache.tar");
+        fs::write(&inside, "cache").unwrap();
+        let link = dir.path().join("link.tar");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert_eq!(
+            physical_path_fallback(&link),
+            fs::canonicalize(&inside).unwrap()
+        );
+        // A merge whose temporary directory lands inside
+        // the judged root refuses (root "/" contains
+        // every temporary directory).
+        let a = dir.path().join("a");
+        fs::create_dir_all(&a).unwrap();
+        fs::write(a.join("demo.rpm"), "a").unwrap();
+        let error = merge_oldpackages(&[a], false, Path::new("/")).unwrap_err();
+        assert!(error.contains("inside the build root"), "{error}");
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn stage_flat_case_folded_destinations_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        write_artifact(&root, "usr/src/packages/BUILD/demo.deb");
+        write_artifact(&root, "usr/src/packages/BUILD/other/demo.DEB");
+        let verdict = verdict_with_artifacts(&[
+            ("deb", "usr/src/packages/BUILD/demo.deb"),
+            ("deb", "usr/src/packages/BUILD/other/demo.DEB"),
+        ]);
+        let mut chown = Vec::new();
+        let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains("collide"), "{error}");
+    }
+
+    #[test]
+    fn stage_rows_collide_across_suffix_and_flat() {
+        // A suffix-row destination and a flat-row
+        // destination are one collection file; staging
+        // both refuses instead of overwriting.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        write_artifact(&root, "home/abuild/rpmbuild/DEBS/demo.deb");
+        write_artifact(&root, "usr/src/packages/BUILD/demo.deb");
+        let verdict = verdict_with_artifacts(&[
+            ("rpm", "home/abuild/rpmbuild/DEBS/demo.deb"),
+            ("deb", "usr/src/packages/BUILD/demo.deb"),
+        ]);
+        let mut chown = Vec::new();
+        let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains("collide"), "{error}");
     }
 
     fn env(cwd: &Path) -> Env {
@@ -10402,6 +10785,88 @@ mod tests {
         let log = fs::read_to_string(&logfile).unwrap();
         assert!(!log.contains("PREVIOUS_JOB_MARKER"), "{log}");
         assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_logfile_symlinked_parent_resolves_target_symlink_refuses() {
+        // Through the CLI path: a caller-owned external
+        // log whose immediate parent is a directory
+        // symlink writes through the resolved parent,
+        // like the caller directory creation that
+        // accepted it; a symlinked log name itself
+        // refuses (its target keeps the previous
+        // content), because the CLI preserves the final
+        // name for the non-regular target check instead
+        // of resolving it away. Ownership follows the
+        // physical path: a log named through a
+        // symlinked parent inside the root that
+        // resolves outside it is caller-owned external
+        // and writes at the resolved location.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let real = dir.path().join("real-logs");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("logs");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let run = |logfile: &Path| {
+            run_args(
+                &[
+                    "--root",
+                    root.to_str().unwrap(),
+                    "--logfile",
+                    logfile.to_str().unwrap(),
+                    "missing.spec",
+                ],
+                dir.path(),
+            )
+        };
+        fs::write(real.join("build.log"), "PREVIOUS_JOB_MARKER\n").unwrap();
+        assert_eq!(run(&link.join("build.log")), 1);
+        let log = fs::read_to_string(real.join("build.log")).unwrap();
+        assert!(!log.contains("PREVIOUS_JOB_MARKER"), "{log}");
+        assert!(log.contains("missing.spec"), "{log}");
+        assert!(!root.exists(), "init refusal creates no root");
+        // The log name as a symlink refuses: its target
+        // keeps the previous content and the link
+        // stands, also through a symlinked parent.
+        let target = dir.path().join("target.log");
+        fs::write(&target, "PREVIOUS_JOB_MARKER\n").unwrap();
+        let linked_log = real.join("linked.log");
+        std::os::unix::fs::symlink(&target, &linked_log).unwrap();
+        assert_eq!(run(&link.join("linked.log")), 1);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "PREVIOUS_JOB_MARKER\n"
+        );
+        assert!(
+            fs::symlink_metadata(&linked_log)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A log named through a symlinked parent inside
+        // the root that resolves outside it is, by the
+        // physical-path ownership rule, a caller-owned
+        // external log: through the CLI it writes at
+        // the resolved location, and the lexical
+        // spelling inside the root does not make it a
+        // managed layout log. The caller's link stands
+        // and the marked root is otherwise untouched.
+        marked_root(dir.path());
+        let managed_link = root.join("logs");
+        std::os::unix::fs::symlink(&real, &managed_link).unwrap();
+        assert_eq!(run(&managed_link.join("managed.log")), 1);
+        let log = fs::read_to_string(real.join("managed.log")).unwrap();
+        assert!(log.contains("missing.spec"), "{log}");
+        assert!(
+            fs::symlink_metadata(&managed_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(root.join(ENGINE_MARKER).is_file());
+        assert!(!root.join(".build.log").exists());
     }
 
     #[cfg(unix)]
@@ -12743,6 +13208,16 @@ mod tests {
             Ok(Some(PathBuf::from("/build/root/proc")))
         );
         assert_eq!(mount_under_root(hidden, root), Ok(None));
+        // A mount at the path itself is named at it,
+        // never inside itself.
+        assert_eq!(
+            mount_refusal_message(root, root),
+            "/build/root is a mount point at /build/root; unmount it first"
+        );
+        assert_eq!(
+            mount_refusal_message(Path::new("/build/root/proc"), root),
+            "/build/root/proc is a mount point inside /build/root; unmount it first"
+        );
     }
 
     #[test]
@@ -13667,8 +14142,12 @@ mod tests {
         assert_eq!(mode_of(&merged.join("sub")), 0o700);
         assert_eq!(mode_of(&merged.join("tool.sh")), 0o755);
         assert_eq!(mode_of(&merged.join("data.txt")), 0o600);
-        let (merged_temp, _guard) =
-            merge_oldpackages(std::slice::from_ref(&sources), false).unwrap();
+        let (merged_temp, _guard) = merge_oldpackages(
+            std::slice::from_ref(&sources),
+            false,
+            &dir.path().join("root"),
+        )
+        .unwrap();
         assert_eq!(mode_of(&merged_temp), 0o700);
         assert_eq!(mode_of(&merged_temp.join("data.txt")), 0o600);
         // Ensured layout dirs pin 0o755 under a setgid root.
@@ -13737,7 +14216,7 @@ mod tests {
         fs::write(a.join("_ccache.tar"), "cache").unwrap();
         fs::write(a.join("demo.rpm"), "a").unwrap();
         fs::write(b.join("other.rpm"), "b").unwrap();
-        let (merged, _guard) = merge_oldpackages(&[a, b], true).unwrap();
+        let (merged, _guard) = merge_oldpackages(&[a, b], true, &dir.path().join("root")).unwrap();
         assert!(!merged.join("_ccache.tar").exists());
         assert!(merged.join("demo.rpm").is_file());
         assert!(merged.join("other.rpm").is_file());
@@ -13901,8 +14380,12 @@ mod tests {
             "--oldpackages",
             b.to_str().unwrap(),
         ]);
-        let error = merge_oldpackages(&deduped_oldpackages_paths(&[a.clone(), b.clone()]), false)
-            .unwrap_err();
+        let error = merge_oldpackages(
+            &deduped_oldpackages_paths(&[a.clone(), b.clone()]),
+            false,
+            &dir.path().join("root"),
+        )
+        .unwrap_err();
         assert!(error.contains("demo.rpm"), "{error}");
     }
 

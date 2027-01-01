@@ -20,9 +20,14 @@
 //! stream's fd-referencing options, so `--file`,
 //! `--bind-data`, `--ro-bind-data`, and `--ro-bind-fd`
 //! payloads materialise to files in an exclusive private
-//! directory and bind by path instead; `--bind-fd`
-//! passes through as found (write-through/directory
-//! semantics cannot be copied) and bwrap decides. An
+//! directory and bind by path instead. Stream options
+//! whose descriptor semantics cannot be copied
+//! (`--bind-fd`, `--seccomp`, `--add-seccomp-fd`,
+//! `--block-fd`, `--sync-fd`, `--info-fd`,
+//! `--json-status-fd`, `--pidns`) hoist into argv ahead
+//! of `--args`, where bwrap recognises and keeps their
+//! descriptors; left in the stream they would reach
+//! bwrap already closed. An
 //! option outside the arity table is recorded on stderr
 //! as a JSON record and its remainder still filters:
 //! every user-namespace option anywhere before `--` is
@@ -127,9 +132,162 @@ mod unix {
         b"--ro-bind-data",
         b"--bind-data",
         b"--ro-bind-fd",
-        b"--bind-fd",
         b"--file",
     ];
+    /// Stream options carrying a live descriptor whose
+    /// semantics a copied file cannot reproduce. They
+    /// hoist to argv (see module docs); `--bind-fd`
+    /// carries a destination, the rest one descriptor.
+    const HOIST_FD_OPTIONS: &[&[u8]] = &[
+        b"--seccomp",
+        b"--add-seccomp-fd",
+        b"--block-fd",
+        b"--sync-fd",
+        b"--info-fd",
+        b"--json-status-fd",
+        b"--pidns",
+    ];
+    /// Next-operation modifiers: each applies to the
+    /// operation that follows it (`--perms` and
+    /// `--size` to a file-creating mount, `--overlay-src`
+    /// to an overlay), so a rewrite that moves the
+    /// following operation ahead of the modifier, or
+    /// replaces it with a bind, detaches the modifier
+    /// from what it modifies.
+    const MODIFIER_OPTIONS: &[&[u8]] = &[b"--perms", b"--size", b"--overlay-src"];
+
+    fn is_hoisted(arg: &[u8]) -> bool {
+        arg == b"--bind-fd" || HOIST_FD_OPTIONS.contains(&arg)
+    }
+
+    /// Bounded preview of a caller-supplied token for
+    /// diagnostics: the first 32 chars, never the
+    /// whole token, however long it arrived. Chars,
+    /// not bytes, so a multibyte char at the cut is
+    /// kept whole instead of slicing inside it.
+    fn bounded_preview(value: &[u8]) -> String {
+        String::from_utf8_lossy(value).chars().take(32).collect()
+    }
+
+    /// Mount/file operations: an intervening one
+    /// ends the pending state for this guard, so a
+    /// hoisted or materialised option after it no
+    /// longer detaches the modifier (the operation
+    /// itself stays in position, and bwrap judges a
+    /// modifier before an operation that does not
+    /// take it). Settings and
+    /// flags (`--die-with-parent`, `--setenv`,
+    /// `--chdir`, the unshare family, ...) are not
+    /// operations: bwrap keeps the modifier pending
+    /// across them for the next operation, however
+    /// many intervene. An unmodelled option is not
+    /// known to consume it either, so pending sticks
+    /// across it and the guard refuses rather than
+    /// guessing.
+    const OPERATION_OPTIONS: &[&[u8]] = &[
+        b"--ro-bind",
+        b"--bind",
+        b"--dev-bind",
+        b"--ro-bind-try",
+        b"--bind-try",
+        b"--dev-bind-try",
+        b"--symlink",
+        b"--remount-ro",
+        b"--proc",
+        b"--dev",
+        b"--tmpfs",
+        b"--mqueue",
+        b"--dir",
+        b"--overlay",
+        b"--tmp-overlay",
+        b"--ro-overlay",
+        b"--chmod",
+        b"--lock-file",
+    ];
+
+    /// Next-operation modifiers still pending their
+    /// operation, tracked across the argv before
+    /// `--args` and the stream as one sequence: the
+    /// stream follows that argv in bwrap's parse, so
+    /// a modifier there modifies the stream's next
+    /// operation, not only its first token.
+    #[derive(Default)]
+    struct PendingModifiers {
+        pending: Vec<Vec<u8>>,
+        /// The previous option was an in-stream
+        /// `--perms` with nothing since: the one shape
+        /// materialisation carries the mode for, by
+        /// applying it to the copied file.
+        stream_perms_adjacent: bool,
+    }
+
+    impl PendingModifiers {
+        /// Judge one option in option position. Only
+        /// stream options rewrite: a hoisted or
+        /// materialised shape in the argv before
+        /// `--args` stays in position and simply
+        /// consumes the modifier, while in the stream
+        /// hoisting emits it ahead of the modifier
+        /// and materialisation replaces it with a
+        /// bind that cannot carry a `--perms` mode.
+        fn note(&mut self, arg: &[u8], in_stream: bool) -> Result<(), String> {
+            if MODIFIER_OPTIONS.contains(&arg) {
+                self.pending.push(arg.to_vec());
+                self.stream_perms_adjacent = in_stream && arg == b"--perms";
+                return Ok(());
+            }
+            if in_stream && is_hoisted(arg) {
+                if let Some(modifier) = self.pending.last() {
+                    return Err(format!(
+                        "{} before a hoisted descriptor option is unsupported, refusing",
+                        String::from_utf8_lossy(modifier)
+                    ));
+                }
+            } else if in_stream && FD_OPTIONS.contains(&arg) {
+                // Adjacency carries only the adjacent
+                // --perms pair, which materialisation
+                // truncates; an earlier modifier still
+                // pending beside it would be left
+                // before the bind, so it refuses too.
+                if self.pending.iter().any(|modifier| modifier == b"--perms")
+                    && (!self.stream_perms_adjacent || self.pending.len() > 1)
+                {
+                    return Err(
+                        "--perms before a materialised descriptor option is unsupported, refusing"
+                            .to_owned(),
+                    );
+                }
+                self.pending.clear();
+            } else if is_hoisted(arg)
+                || FD_OPTIONS.contains(&arg)
+                || OPERATION_OPTIONS.contains(&arg)
+            {
+                self.pending.clear();
+            }
+            self.stream_perms_adjacent = false;
+            Ok(())
+        }
+
+        /// Scan the argv before `--args`, leaving any
+        /// modifier still pending for the stream. A
+        /// value spelling an option is consumed by
+        /// its option's arity, never mistaken for an
+        /// option; scanning stops at `--`, keeping
+        /// whatever is pending (the stream still
+        /// rewrites, so the guard stays closed).
+        fn scan_before(&mut self, tokens: &[Vec<u8>]) {
+            let mut index = 0;
+            while index < tokens.len() {
+                let arg = &tokens[index];
+                if arg == b"--" {
+                    break;
+                }
+                // Before-side options never refuse.
+                let _ = self.note(arg, false);
+                index += 1 + arity(arg).unwrap_or(0);
+            }
+        }
+    }
 
     fn arity(arg: &[u8]) -> Option<usize> {
         if DROP.contains(&arg) {
@@ -177,6 +335,7 @@ mod unix {
             (b"--cap-add", 1),
             (b"--cap-drop", 1),
             (b"--perms", 1),
+            (b"--size", 1),
             (b"--seccomp", 1),
             (b"--block-fd", 1),
             (b"--sync-fd", 1),
@@ -261,7 +420,7 @@ mod unix {
             let Some(arity) = arity(arg) else {
                 note(format!(
                     "unmodelled bwrap option {:?} passed through as found; remainder still filtered",
-                    String::from_utf8_lossy(&arg[..arg.len().min(32)])
+                    bounded_preview(arg)
                 ));
                 unknown = true;
                 kept.push(arg.clone());
@@ -305,11 +464,7 @@ mod unix {
     fn parse_int(value: &[u8], what: &str, radix: u32, maximum: u32) -> Result<u32, String> {
         let text = std::str::from_utf8(value).map_err(|_| format!("{what} is not an integer"))?;
         if text.is_empty() || text.len() > 16 {
-            // Preview by chars, never a byte slice: byte
-            // 32 can fall inside a multibyte char in a
-            // caller-supplied token, and slicing there
-            // panics instead of returning this error.
-            let preview: String = text.chars().take(32).collect();
+            let preview = bounded_preview(value);
             return Err(format!(
                 "{what} is out of range: {} bytes, starting {preview:?}",
                 text.len()
@@ -431,13 +586,252 @@ mod unix {
         })
     }
 
+    /// Lexical destination normalisation for the
+    /// mount-collision check: trailing slashes and
+    /// `.` components do not make a different mount
+    /// point. `..` stays: resolving it lexically
+    /// would guess at symlinks.
+    fn normalise_dest(dest: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(dest);
+        let parts: Vec<&str> = text
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        let mut out = if text.starts_with('/') {
+            "/".to_owned()
+        } else {
+            String::new()
+        };
+        out.push_str(&parts.join("/"));
+        if out.is_empty() {
+            out.push('.');
+        }
+        out.into_bytes()
+    }
+
+    /// Hoisted descriptor options, the descriptors they
+    /// name parsed once here, and the remaining stream,
+    /// all in stream order. Validation consumes the
+    /// parsed descriptors instead of reconstructing the
+    /// option boundaries from the hoisted tokens.
+    #[derive(Debug)]
+    struct StreamSplit {
+        hoisted: Vec<Vec<u8>>,
+        descriptors: Vec<(Vec<u8>, i32)>,
+        rest: Vec<Vec<u8>>,
+    }
+
+    /// Mount destinations named in `tokens`, normalised:
+    /// the bind shapes carry the destination second, the
+    /// arity-1 mounts only, `--overlay` third. Scanning
+    /// stops at `--`; unknown options copy one by one.
+    fn mount_dests(tokens: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        const BIND_DEST_SECOND: &[&[u8]] = &[
+            b"--bind",
+            b"--bind-try",
+            b"--ro-bind",
+            b"--ro-bind-try",
+            b"--dev-bind",
+            b"--dev-bind-try",
+            b"--bind-data",
+            b"--ro-bind-data",
+            b"--ro-bind-fd",
+            b"--bind-fd",
+            b"--file",
+            b"--symlink",
+        ];
+        const BIND_DEST_ONLY: &[&[u8]] = &[
+            b"--dir",
+            b"--tmpfs",
+            b"--mqueue",
+            b"--proc",
+            b"--dev",
+            b"--tmp-overlay",
+            b"--ro-overlay",
+            b"--remount-ro",
+        ];
+        let mut dests = Vec::new();
+        let mut index = 0;
+        while index < tokens.len() {
+            let arg = &tokens[index];
+            if arg == b"--" {
+                break;
+            }
+            let dest_at = if BIND_DEST_SECOND.contains(&arg.as_slice()) {
+                Some(2)
+            } else if BIND_DEST_ONLY.contains(&arg.as_slice()) {
+                Some(1)
+            } else if arg == b"--overlay" {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(offset) = dest_at
+                && index + offset < tokens.len()
+            {
+                dests.push(normalise_dest(&tokens[index + offset]));
+            }
+            index += 1 + arity(arg).unwrap_or(0);
+        }
+        dests
+    }
+
+    /// Split live-descriptor options out of the args
+    /// stream for hoisting into argv: `--bind-fd` with
+    /// its destination and each [`HOIST_FD_OPTIONS`]
+    /// entry with its descriptor, in stream order.
+    /// Everything else stays in order; scanning stops
+    /// at `--`, and an unknown option's tokens copy
+    /// through one by one so a later descriptor option
+    /// still hoists. A malformed descriptor number
+    /// refuses instead of reaching bwrap as a closed
+    /// or unrelated descriptor. A bind over a hoisted
+    /// `--bind-fd` destination anywhere else in the
+    /// stream or either argv side is a destination collision
+    /// and refuses in every ordering: hoisting moves
+    /// the descriptor bind ahead of the stream, so the
+    /// shim does not model stacking over it, whether
+    /// or not that ordering would have changed.
+    /// Ancestor/descendant destinations overlap the same
+    /// way, and a next-operation modifier
+    /// ([`MODIFIER_OPTIONS`]) still pending when a
+    /// hoisted option arrives refuses instead of
+    /// detaching from the operation it modifies,
+    /// whether the modifier sits in the stream or in
+    /// the argv before `--args`, and however many
+    /// non-operation options intervene: hoisting emits
+    /// the descriptor option ahead of both. A pending
+    /// `--perms` before a materialised stream option
+    /// refuses the same way, because the materialised
+    /// bind cannot carry the mode; only an in-stream
+    /// `--perms` immediately before it is carried, by
+    /// applying the mode to the copied file.
+    fn hoist_stream_fd_options(
+        stream: &[Vec<u8>],
+        argv_before: &[Vec<u8>],
+        argv_after: &[Vec<u8>],
+    ) -> Result<StreamSplit, String> {
+        let mut modifiers = PendingModifiers::default();
+        modifiers.scan_before(argv_before);
+        let mut hoisted = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut hoisted_bind_dests: Vec<Vec<u8>> = Vec::new();
+        let mut rest = Vec::new();
+        let mut index = 0;
+        while index < stream.len() {
+            let arg = &stream[index];
+            if arg == b"--" {
+                rest.extend_from_slice(&stream[index..]);
+                break;
+            }
+            let width = if arg == b"--bind-fd" && index + 2 < stream.len() {
+                Some(3)
+            } else if HOIST_FD_OPTIONS.contains(&arg.as_slice()) && index + 1 < stream.len() {
+                Some(2)
+            } else {
+                None
+            };
+            modifiers.note(arg, true)?;
+            if let Some(width) = width {
+                let fd = parse_int(
+                    &stream[index + 1],
+                    &format!("{} descriptor", String::from_utf8_lossy(arg)),
+                    10,
+                    i32::MAX as u32,
+                )? as i32;
+                descriptors.push((arg.clone(), fd));
+                if arg == b"--bind-fd" {
+                    hoisted_bind_dests.push(normalise_dest(&stream[index + 2]));
+                }
+                hoisted.extend_from_slice(&stream[index..index + width]);
+                index += width;
+                continue;
+            }
+            match arity(arg) {
+                Some(arity) => {
+                    let end = (index + 1 + arity).min(stream.len());
+                    rest.extend_from_slice(&stream[index..end]);
+                    index += 1 + arity;
+                }
+                None => {
+                    rest.push(arg.clone());
+                    index += 1;
+                }
+            }
+        }
+        // Every destination collision with a hoisted
+        // --bind-fd refuses, in the rewritten stream
+        // and either argv side alike and in either
+        // ordering (see the function doc).
+        let bound_dests: Vec<Vec<u8>> = mount_dests(&rest)
+            .into_iter()
+            .chain(mount_dests(argv_before))
+            .chain(mount_dests(argv_after))
+            .collect();
+        // Overlap is component-wise: an ancestor or
+        // descendant destination stacks over the hoisted
+        // bind in one ordering and under it in the
+        // other, so exact equality is not the only
+        // collision hoisting would invert.
+        fn overlaps(left: &[u8], right: &[u8]) -> bool {
+            fn is_prefix(prefix: &[u8], path: &[u8]) -> bool {
+                path == prefix
+                    || (path.len() > prefix.len()
+                        && path.starts_with(prefix)
+                        && (prefix.ends_with(b"/") || path[prefix.len()] == b'/'))
+            }
+            is_prefix(left, right) || is_prefix(right, left)
+        }
+        for dest in &hoisted_bind_dests {
+            if bound_dests.iter().any(|bound| overlaps(dest, bound)) {
+                return Err(format!(
+                    "--bind-fd destination {:?} ({} bytes) collides with another bind in the argument stream or argv; destination collisions with a hoisted --bind-fd are unsupported, refusing",
+                    bounded_preview(dest),
+                    dest.len()
+                ));
+            }
+        }
+        Ok(StreamSplit {
+            hoisted,
+            descriptors,
+            rest,
+        })
+    }
+
+    /// The final bwrap argv: hoisted descriptor
+    /// options first (bwrap must recognise their
+    /// descriptors in argv), then the argv before
+    /// `--args` in its original position ahead of the
+    /// rewritten stream, then the argv after it.
+    fn assemble_argv(
+        hoisted: Vec<Vec<u8>>,
+        before: Vec<Vec<u8>>,
+        args_handle: i32,
+        after: Vec<Vec<u8>>,
+    ) -> Vec<Vec<u8>> {
+        let mut argv = hoisted;
+        argv.extend(before);
+        argv.push(b"--args".to_vec());
+        argv.push(args_handle.to_string().into_bytes());
+        argv.extend(after);
+        argv
+    }
+
     pub(super) fn main(argv: Vec<Vec<u8>>) -> Result<i32, String> {
         // Snapshot before opening anything: only these
         // caller descriptors are the supervisor's to
         // release after spawn.
         let inherited = inherited_fds();
         let mut args_fd: Option<i32> = None;
-        let mut rest: Vec<Vec<u8>> = Vec::new();
+        // Argv either side of `--args`, kept apart so
+        // the stream keeps its position between them:
+        // options before `--args` precede the stream
+        // (modifier adjacency, mount stacking and
+        // share/unshare order all read that way), and
+        // only the hoisted descriptor options jump
+        // ahead of both.
+        let mut before: Vec<Vec<u8>> = Vec::new();
+        let mut after: Vec<Vec<u8>> = Vec::new();
         let mut index = 0;
         while index < argv.len() {
             let arg = &argv[index];
@@ -452,6 +846,11 @@ mod unix {
                 index += 2;
                 continue;
             }
+            let rest = if args_fd.is_some() {
+                &mut after
+            } else {
+                &mut before
+            };
             if arg == b"--" {
                 rest.extend_from_slice(&argv[index..]);
                 break;
@@ -474,12 +873,12 @@ mod unix {
                     return Err(format!(
                         "unmodelled bwrap option {:?} before --args; \
                          refusing an ambiguous invocation",
-                        String::from_utf8_lossy(&arg[..arg.len().min(32)])
+                        bounded_preview(arg)
                     ));
                 }
                 note(format!(
                     "unmodelled bwrap option {:?} passed through as found",
-                    String::from_utf8_lossy(&arg[..arg.len().min(32)])
+                    bounded_preview(arg)
                 ));
                 rest.extend_from_slice(&argv[index..]);
                 break;
@@ -491,9 +890,10 @@ mod unix {
             rest.extend_from_slice(&argv[index..index + 1 + arity]);
             index += 1 + arity;
         }
-        let rest = filtered(&rest);
+        let before = filtered(&before);
+        let after = filtered(&after);
         let Some(args_fd) = args_fd else {
-            return exec_real(&rest, &[], None, &inherited);
+            return exec_real(&before, &[], None, &inherited);
         };
         // Read the NUL-separated args stream.
         let mut data = Vec::new();
@@ -514,8 +914,26 @@ mod unix {
             data.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect()
         };
         let stream = filtered(&stream_args);
-        let _die_with_parent =
-            has_option(&rest, b"--die-with-parent") || has_option(&stream, b"--die-with-parent");
+        let StreamSplit {
+            hoisted,
+            descriptors,
+            rest: stream,
+        } = hoist_stream_fd_options(&stream, &before, &after)?;
+        // A hoisted descriptor must be open now: a closed
+        // number could be reused by the rewritten --args
+        // duplicate below, binding the args stream itself
+        // instead of refusing.
+        for (option, fd) in &descriptors {
+            if std::fs::metadata(format!("/proc/self/fd/{fd}")).is_err() {
+                return Err(format!(
+                    "{} descriptor {fd} is not open; refusing",
+                    String::from_utf8_lossy(option)
+                ));
+            }
+        }
+        let _die_with_parent = has_option(&before, b"--die-with-parent")
+            || has_option(&after, b"--die-with-parent")
+            || has_option(&stream, b"--die-with-parent");
 
         // Materialise fd payloads in a private directory.
         let mut private_dir: Option<PathBuf> = None;
@@ -531,13 +949,6 @@ mod unix {
                     break;
                 }
                 if FD_OPTIONS.contains(&arg.as_slice()) && index + 2 < stream.len() {
-                    if arg == b"--bind-fd" {
-                        note("--bind-fd passed through as found; bwrap decides".to_owned());
-                        materialised.extend_from_slice(&stream[index..index + 3]);
-                        previous_option = Some(arg.clone());
-                        index += 3;
-                        continue;
-                    }
                     let fd = parse_int(
                         &stream[index + 1],
                         &format!("{} descriptor", String::from_utf8_lossy(arg)),
@@ -715,8 +1126,7 @@ mod unix {
         // raw release; only the duplicate above needs
         // to survive into bwrap.
         drop(args_file);
-        let mut argv: Vec<Vec<u8>> = vec![b"--args".to_vec(), handle.to_string().into_bytes()];
-        argv.extend(rest);
+        let argv = assemble_argv(hoisted, before, handle, after);
         exec_real(
             &argv,
             &guard.created,
@@ -909,6 +1319,560 @@ mod unix {
                 parse_int(token.as_bytes(), "--args descriptor", 10, i32::MAX as u32).unwrap_err();
             assert!(error.contains("34 bytes"), "{error}");
             assert!(error.len() < 128, "diagnostic unbounded: {}", error.len());
+        }
+
+        #[test]
+        fn hoist_moves_live_descriptor_options_out_of_stream() {
+            let StreamSplit {
+                hoisted,
+                descriptors,
+                rest,
+            } = hoist_stream_fd_options(
+                &args(&[
+                    "--ro-bind",
+                    "/a",
+                    "/b",
+                    "--sync-fd",
+                    "7",
+                    "--bind-fd",
+                    "8",
+                    "/dest",
+                    "--seccomp",
+                    "9",
+                    "--info-fd",
+                    "10",
+                    "--json-status-fd",
+                    "11",
+                    "--block-fd",
+                    "12",
+                    "--pidns",
+                    "13",
+                    "--add-seccomp-fd",
+                    "14",
+                    "--",
+                    "cmd",
+                    "--sync-fd",
+                    "99",
+                ]),
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                hoisted,
+                args(&[
+                    "--sync-fd",
+                    "7",
+                    "--bind-fd",
+                    "8",
+                    "/dest",
+                    "--seccomp",
+                    "9",
+                    "--info-fd",
+                    "10",
+                    "--json-status-fd",
+                    "11",
+                    "--block-fd",
+                    "12",
+                    "--pidns",
+                    "13",
+                    "--add-seccomp-fd",
+                    "14",
+                ])
+            );
+            assert_eq!(
+                rest,
+                args(&["--ro-bind", "/a", "/b", "--", "cmd", "--sync-fd", "99"])
+            );
+            // The parsed descriptors ride along, in order,
+            // so validation never re-parses the tokens.
+            assert_eq!(
+                descriptors,
+                vec![
+                    (b"--sync-fd".to_vec(), 7),
+                    (b"--bind-fd".to_vec(), 8),
+                    (b"--seccomp".to_vec(), 9),
+                    (b"--info-fd".to_vec(), 10),
+                    (b"--json-status-fd".to_vec(), 11),
+                    (b"--block-fd".to_vec(), 12),
+                    (b"--pidns".to_vec(), 13),
+                    (b"--add-seccomp-fd".to_vec(), 14),
+                ]
+            );
+            // A malformed descriptor refuses.
+            assert!(hoist_stream_fd_options(&args(&["--sync-fd", "x"]), &[], &[]).is_err());
+            // A stream bind over a hoisted --bind-fd
+            // destination refuses as a collision.
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--ro-bind", "/a", "/dest", "--bind-fd", "8", "/dest",]),
+                    &[],
+                    &[]
+                )
+                .is_err()
+            );
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--bind-fd", "8", "/dest", "--ro-bind", "/a", "/other",]),
+                    &[],
+                    &[]
+                )
+                .is_ok()
+            );
+            // A stream bind after the --bind-fd over the
+            // same destination keeps its relative order
+            // after hoisting, yet still refuses: every
+            // destination collision is unsupported, and
+            // the refusal reports the collision, never a
+            // claimed order inversion.
+            let error = hoist_stream_fd_options(
+                &args(&["--bind-fd", "8", "/dest", "--ro-bind", "/a", "/dest"]),
+                &[],
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.contains("collid"), "{error}");
+            assert!(!error.contains("invert"), "{error}");
+            // Arity-1 mounts and --overlay carry the
+            // destination elsewhere; spelling variants
+            // of one destination still collide.
+            for stream in [
+                vec!["--tmpfs", "/dest", "--bind-fd", "8", "/dest"],
+                vec!["--dir", "/dest/", "--bind-fd", "8", "/dest"],
+                vec!["--proc", "/./dest", "--bind-fd", "8", "/dest"],
+                vec![
+                    "--overlay",
+                    "upper",
+                    "work",
+                    "/dest",
+                    "--bind-fd",
+                    "8",
+                    "/dest",
+                ],
+            ] {
+                assert!(
+                    hoist_stream_fd_options(&args(&stream), &[], &[]).is_err(),
+                    "{stream:?}"
+                );
+            }
+            // A bind in the argv after --args over a
+            // hoisted --bind-fd destination refuses too:
+            // it emits after the hoisted options.
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--bind-fd", "8", "/dest"]),
+                    &[],
+                    &args(&["--ro-bind", "/a", "/dest"]),
+                )
+                .is_err()
+            );
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--bind-fd", "8", "/dest"]),
+                    &[],
+                    &args(&["--ro-bind", "/a", "/other"]),
+                )
+                .is_ok()
+            );
+            // An argv --bind-fd over the same
+            // destination collides the same way.
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--bind-fd", "8", "/dest"]),
+                    &[],
+                    &args(&["--bind-fd", "9", "/dest"]),
+                )
+                .is_err()
+            );
+            // An option argument that spells a descriptor
+            // option is an argument, not an option.
+            let StreamSplit { hoisted, rest, .. } =
+                hoist_stream_fd_options(&args(&["--setenv", "NAME", "--sync-fd"]), &[], &[])
+                    .unwrap();
+            assert!(hoisted.is_empty());
+            assert_eq!(rest, args(&["--setenv", "NAME", "--sync-fd"]));
+        }
+
+        #[test]
+        fn hoisted_bind_fd_overlapping_destinations_refuse() {
+            // Ancestor and descendant destinations stack
+            // over the hoisted bind in stream order;
+            // hoisting would invert that, so both refuse,
+            // as does a modifier detached from its
+            // hoisted bind.
+            for stream in [
+                args(&["--ro-bind", "/host", "/dest", "--bind-fd", "8", "/dest/sub"]),
+                args(&["--ro-bind", "/host", "/dest/sub", "--bind-fd", "8", "/dest"]),
+                args(&["--perms", "0700", "--bind-fd", "8", "/dest"]),
+            ] {
+                assert!(
+                    hoist_stream_fd_options(&stream, &[], &[]).is_err(),
+                    "{stream:?}"
+                );
+            }
+            // A sibling destination does not overlap.
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--ro-bind", "/host", "/dest2", "--bind-fd", "8", "/dest"]),
+                    &[],
+                    &[],
+                )
+                .is_ok()
+            );
+        }
+
+        #[test]
+        fn modifier_before_args_refuses_hoisted_stream_head() {
+            // The split form of the in-stream guard:
+            // `--perms 0700 --args N` with a stream
+            // starting `--bind-fd 8 /dest` detaches the
+            // modifier exactly as the in-stream sequence
+            // does, because the bind hoists ahead of the
+            // argv the modifier sits in. The other
+            // next-operation modifiers (`--size`,
+            // `--overlay-src`) detach the same way, in
+            // the stream and across the boundary alike.
+            for (before, stream) in [
+                (
+                    args(&["--perms", "0700"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                (args(&["--perms", "0700"]), args(&["--sync-fd", "8"])),
+                (
+                    args(&["--size", "1048576"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&["--overlay-src", "/lower"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                // A modifier chain split across the
+                // boundary still ends in a modifier.
+                (
+                    args(&["--perms", "0700", "--size", "1048576"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&["--size", "1048576"]),
+                    args(&["--perms", "0700", "--bind-fd", "8", "/dest"]),
+                ),
+            ] {
+                let error = hoist_stream_fd_options(&stream, &before, &[]).unwrap_err();
+                assert!(error.contains("hoisted"), "{error}");
+            }
+            // In-stream, the same modifiers before a
+            // hoisted option refuse, not only --perms.
+            for stream in [
+                args(&["--size", "1048576", "--bind-fd", "8", "/dest"]),
+                args(&["--overlay-src", "/lower", "--sync-fd", "8"]),
+                args(&[
+                    "--perms",
+                    "0700",
+                    "--size",
+                    "1048576",
+                    "--bind-fd",
+                    "8",
+                    "/dest",
+                ]),
+            ] {
+                assert!(
+                    hoist_stream_fd_options(&stream, &[], &[]).is_err(),
+                    "{stream:?}"
+                );
+            }
+            // A modifier whose operation stays in place
+            // is untouched: --perms before --args with a
+            // plain stream mount keeps its position
+            // ahead of the stream, and a value spelling
+            // a modifier is not the modifier.
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--dir", "/dest"]),
+                    &args(&["--perms", "0700"]),
+                    &[],
+                )
+                .is_ok()
+            );
+            assert!(
+                hoist_stream_fd_options(
+                    &args(&["--bind-fd", "8", "/dest"]),
+                    &args(&["--setenv", "NAME", "--perms"]),
+                    &[],
+                )
+                .is_ok()
+            );
+            // --perms split from a materialised stream
+            // option refuses instead of losing the mode:
+            // the materialised bind cannot carry it.
+            for stream in [
+                args(&["--file", "8", "/dest"]),
+                args(&["--bind-data", "8", "/dest"]),
+                args(&["--ro-bind-data", "8", "/dest"]),
+                args(&["--ro-bind-fd", "8", "/dest"]),
+            ] {
+                let error =
+                    hoist_stream_fd_options(&stream, &args(&["--perms", "0700"]), &[]).unwrap_err();
+                assert!(error.contains("materialised"), "{error}");
+            }
+        }
+
+        #[test]
+        fn pending_modifier_sticks_across_non_operation_options() {
+            // bwrap keeps a next-operation modifier
+            // pending across flags and settings until
+            // the next operation, so a non-operation
+            // option between the modifier and a hoisted
+            // or materialised stream option detaches
+            // it exactly as adjacency does: in the argv
+            // before --args, across the boundary, and
+            // in the stream alike. --unshare-all counts
+            // as the flags it expands to.
+            for (before, stream) in [
+                (
+                    args(&["--perms", "0700", "--die-with-parent"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    filtered(&args(&["--perms", "0700", "--unshare-all"])),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&["--perms", "0700"]),
+                    args(&["--die-with-parent", "--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&[]),
+                    args(&[
+                        "--perms",
+                        "0700",
+                        "--die-with-parent",
+                        "--bind-fd",
+                        "8",
+                        "/dest",
+                    ]),
+                ),
+                (
+                    args(&["--size", "1048576", "--new-session"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&[]),
+                    args(&["--overlay-src", "/lower", "--clearenv", "--sync-fd", "8"]),
+                ),
+                (
+                    args(&[]),
+                    args(&[
+                        "--perms",
+                        "0700",
+                        "--setenv",
+                        "NAME",
+                        "VALUE",
+                        "--bind-fd",
+                        "8",
+                        "/dest",
+                    ]),
+                ),
+                // A modifier chain with a flag after it
+                // is still pending at the hoisted option.
+                (
+                    args(&["--perms", "0700", "--size", "1048576", "--die-with-parent"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                // An unmodelled option is not known to
+                // consume the modifier: pending sticks
+                // across it rather than guessing.
+                (
+                    args(&[]),
+                    args(&["--perms", "0700", "--frobnicate", "--bind-fd", "8", "/dest"]),
+                ),
+            ] {
+                let error = hoist_stream_fd_options(&stream, &before, &[]).unwrap_err();
+                assert!(error.contains("hoisted"), "{error}");
+            }
+            // The same shapes split --perms from a
+            // materialised option, whose bind cannot
+            // carry the mode.
+            for (before, stream) in [
+                (
+                    args(&["--perms", "0700", "--die-with-parent"]),
+                    args(&["--file", "8", "/dest"]),
+                ),
+                (
+                    filtered(&args(&["--perms", "0700", "--unshare-all"])),
+                    args(&["--bind-data", "8", "/dest"]),
+                ),
+                (
+                    args(&["--perms", "0700"]),
+                    args(&["--die-with-parent", "--file", "8", "/dest"]),
+                ),
+                (
+                    args(&[]),
+                    args(&[
+                        "--perms",
+                        "0700",
+                        "--die-with-parent",
+                        "--file",
+                        "8",
+                        "/dest",
+                    ]),
+                ),
+                // An earlier modifier still pending
+                // beside an adjacent in-stream --perms
+                // would be left before the bind when
+                // materialisation truncates only the
+                // adjacent pair.
+                (
+                    args(&["--perms", "0700"]),
+                    args(&["--perms", "0600", "--file", "8", "/dest"]),
+                ),
+                (
+                    args(&[]),
+                    args(&[
+                        "--size", "1048576", "--perms", "0600", "--file", "8", "/dest",
+                    ]),
+                ),
+                (
+                    args(&[]),
+                    args(&["--perms", "0700", "--perms", "0600", "--file", "8", "/dest"]),
+                ),
+            ] {
+                let error = hoist_stream_fd_options(&stream, &before, &[]).unwrap_err();
+                assert!(error.contains("materialised"), "{error}");
+            }
+            // An intervening operation consumes the
+            // modifier and stays allowed, on either
+            // side of the boundary and in the stream;
+            // a flag before that operation changes
+            // nothing. An in-stream --perms immediately
+            // before a materialised option is carried
+            // on the copied file, as before.
+            for (before, stream) in [
+                (
+                    args(&["--perms", "0700"]),
+                    args(&["--ro-bind", "/a", "/b", "--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&["--perms", "0700", "--dir", "/x"]),
+                    args(&["--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&[]),
+                    args(&["--perms", "0700", "--dir", "/x", "--bind-fd", "8", "/dest"]),
+                ),
+                (
+                    args(&["--perms", "0700"]),
+                    args(&["--die-with-parent", "--dir", "/dest"]),
+                ),
+                (
+                    args(&[]),
+                    args(&["--perms", "0700", "--file", "8", "/dest"]),
+                ),
+                (
+                    args(&["--perms", "0700"]),
+                    args(&["--ro-bind", "/a", "/b", "--file", "8", "/dest"]),
+                ),
+            ] {
+                assert!(
+                    hoist_stream_fd_options(&stream, &before, &[]).is_ok(),
+                    "before={before:?} stream={stream:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn final_argv_keeps_before_args_position() {
+            // An accepted --perms before --args with a
+            // non-hoisted stream reaches bwrap ahead of
+            // --args, modifying the stream's first
+            // operation; only hoisted options jump
+            // ahead of it.
+            let split = hoist_stream_fd_options(
+                &args(&["--dir", "/dest"]),
+                &args(&["--perms", "0700"]),
+                &args(&["--", "cmd"]),
+            )
+            .unwrap();
+            assert_eq!(split.rest, args(&["--dir", "/dest"]));
+            assert_eq!(
+                assemble_argv(
+                    split.hoisted,
+                    args(&["--perms", "0700"]),
+                    9,
+                    args(&["--", "cmd"]),
+                ),
+                args(&["--perms", "0700", "--args", "9", "--", "cmd"])
+            );
+            let split = hoist_stream_fd_options(
+                &args(&["--bind-fd", "8", "/dest"]),
+                &args(&["--perms", "0700", "--dir", "/x"]),
+                &args(&["--", "cmd"]),
+            )
+            .unwrap();
+            assert_eq!(
+                assemble_argv(
+                    split.hoisted,
+                    args(&["--perms", "0700", "--dir", "/x"]),
+                    9,
+                    args(&["--", "cmd"]),
+                ),
+                args(&[
+                    "--bind-fd",
+                    "8",
+                    "/dest",
+                    "--perms",
+                    "0700",
+                    "--dir",
+                    "/x",
+                    "--args",
+                    "9",
+                    "--",
+                    "cmd",
+                ])
+            );
+        }
+
+        #[test]
+        fn collision_diagnostic_bounds_the_destination() {
+            // A long colliding destination produces a
+            // bounded refusal naming its start and size,
+            // never the whole path on stderr.
+            let dest = format!("/{}", "a".repeat(4096));
+            let error = hoist_stream_fd_options(
+                &args(&["--bind-fd", "8", &dest, "--ro-bind", "/host", &dest]),
+                &[],
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.contains("collid"), "{error}");
+            assert!(error.contains("4097 bytes"), "{error}");
+            assert!(!error.contains(&"a".repeat(64)), "{error}");
+            assert!(error.len() < 256, "diagnostic unbounded: {}", error.len());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn closed_hoisted_descriptor_refuses_before_exec() {
+            // A well-formed but closed descriptor number
+            // refuses at validation, before the rewritten
+            // --args duplicate could reuse the number.
+            use std::io::{Seek, Write};
+            use std::os::unix::io::AsRawFd;
+            let mut stream_file = tempfile::tempfile().unwrap();
+            stream_file
+                .write_all(b"--sync-fd\09999\0--\0cmd\0")
+                .unwrap();
+            stream_file.seek(std::io::SeekFrom::Start(0)).unwrap();
+            let error = main(args(&[
+                "--args",
+                &stream_file.as_raw_fd().to_string(),
+                "--",
+                "cmd",
+            ]))
+            .unwrap_err();
+            assert!(
+                error.contains("--sync-fd descriptor 9999 is not open"),
+                "{error}"
+            );
         }
 
         #[test]

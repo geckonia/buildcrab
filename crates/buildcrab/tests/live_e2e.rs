@@ -1173,14 +1173,14 @@ fn run_case_host(case: &Case) {
     let test_binary = std::env::var("BUILDCRAB_E2E_TEST_BINARY").unwrap_or_else(|_| {
         panic!(
             "BUILDCRAB_E2E_TEST_BINARY is unset: run the corpus through \
-             scripts/e2e-live.sh, which builds the static test and \
+             the e2e-live runner, which builds the static test and \
              buildcrab binaries the backend containers execute"
         )
     });
     let helper_binary = std::env::var("BUILDCRAB_E2E_HELPER_BINARY").unwrap_or_else(|_| {
         panic!(
             "BUILDCRAB_E2E_HELPER_BINARY is unset: run the corpus through \
-             scripts/e2e-live.sh"
+             the e2e-live runner"
         )
     });
     let image = ensure_image(case);
@@ -1606,139 +1606,139 @@ fn corpus_cases_are_claimed_with_staged_deps() {
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn rpm_hello_builds() {
     run_case(&RPM_HELLO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn rpm_broken_fails_closed() {
     run_case(&RPM_BROKEN);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_hello_builds() {
     run_case(&DEB_HELLO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_dsc_hello_builds() {
     run_case(&DEB_DSC_HELLO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_dsc_stamped_builds() {
     run_case(&DEB_DSC_STAMPED);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_baselibs_builds() {
     run_case(&DEB_BASELIBS);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_dsc_baselibs_builds() {
     run_case(&DEB_DSC_BASELIBS);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_origtar_builds() {
     run_case(&DEB_ORIGTAR);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_overlay_builds() {
     run_case(&DEB_OVERLAY);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_obscpio_builds() {
     run_case(&DEB_OBSCPIO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_dsc_obscpio_builds() {
     run_case(&DEB_DSC_OBSCPIO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_dsc_stampinc_builds() {
     run_case(&DEB_DSC_STAMPINC);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_dsc_git_builds() {
     run_case(&DEB_DSC_GIT);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn deb_broken_fails_closed() {
     run_case(&DEB_BROKEN);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn arch_hello_builds() {
     run_case(&ARCH_HELLO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn arch_broken_fails_closed() {
     run_case(&ARCH_BROKEN);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn arch_hello_stamped_builds() {
     run_case(&ARCH_HELLO_STAMPED);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn apk_hello_builds() {
     run_case(&APK_HELLO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn apk_broken_fails_closed() {
     run_case(&APK_BROKEN);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn flatpak_hello_builds() {
     run_case(&FLATPAK_HELLO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn flatpak_broken_fails_closed() {
     run_case(&FLATPAK_BROKEN);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn kiwi_hello_builds() {
     run_case(&KIWI_HELLO);
 }
 
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn kiwi_broken_fails_closed() {
     run_case(&KIWI_BROKEN);
 }
@@ -1752,7 +1752,7 @@ fn kiwi_broken_fails_closed() {
 /// Linux-only, like the identity drop it proves.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn engine_setgroups_drop_and_denial() {
     let binary = env!("CARGO_BIN_EXE_buildcrab");
     let temp = tempfile::Builder::new()
@@ -1839,7 +1839,7 @@ fn engine_setgroups_drop_and_denial() {
 /// with no harness `chcon`.
 /// podman absence is a failure, not a skip.
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn container_isolation_proof() {
     require_podman();
     let image = ensure_image(&RPM_HELLO);
@@ -1962,7 +1962,7 @@ exit $fail
 /// without the declaration, an SELinux-enforcing host refuses
 /// it.
 #[test]
-#[ignore = "live e2e: run scripts/e2e-live.sh"]
+#[ignore = "live e2e: run the e2e-live runner"]
 fn container_nested_userns_proof() {
     require_podman();
     let image = ensure_image(&FLATPAK_HELLO);

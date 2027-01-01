@@ -51,11 +51,12 @@ The full local gate (the same commands CI runs):
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets --features gen,dev-validate -- -D warnings
+cargo clippy --all-targets --features gen,dev-validate,e2e-live -- -D warnings
 cargo clippy -p buildcrab-scheduler --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
 cargo test --locked
 cargo test --locked --features gen --bin buildcrab-gen
 cargo test --locked --features dev-validate --bin dev-validate
+cargo test --locked --features e2e-live --bin e2e-live
 cargo bench --locked --workspace --no-run
 ```
 

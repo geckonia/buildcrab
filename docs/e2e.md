@@ -14,7 +14,8 @@ gate: generated payloads per backend, detect/declare/plan,
 no containers or network.
 
 Corpus runs weekly in CI and on demand (`e2e-full`), locally
-with `scripts/e2e-live.sh`.
+with the `e2e-live` runner:
+`cargo run --locked -p buildcrab --features e2e-live --bin e2e-live`.
 
 Tests are `#[ignore]`d only so the unit gate does not build
 containers; the CI jobs run them explicitly with `--ignored`.
@@ -22,8 +23,11 @@ containers; the CI jobs run them explicitly with `--ignored`.
 ## Run
 
 ```sh
-scripts/e2e-live.sh                   # whole corpus, serial
-scripts/e2e-live.sh rpm_hello_builds  # one case by exact name
+# whole corpus, serial
+cargo run --locked -p buildcrab --features e2e-live --bin e2e-live
+# one case by exact name
+cargo run --locked -p buildcrab --features e2e-live \
+  --bin e2e-live -- rpm_hello_builds
 ```
 
 Named cases are validated against the ignored test list
@@ -33,7 +37,7 @@ backend from the corpus.
 
 Requirements: an x86_64 Linux host with podman, `sudo`, and
 `unshare` on `PATH`; network access the first time each
-backend image is prepared. The script builds the test binary
+backend image is prepared. The runner builds the test binary
 and the buildcrab helper binary as static-pie release
 binaries, because both execute inside backend containers
 whose libc differs from the host's, and hands them to the

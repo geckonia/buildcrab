@@ -9,7 +9,7 @@
 # form: its debian/ entries merge over the staged tree;
 # .dsc form: over the extracted tree), then builds
 # source-inclusive. This script runs that stock arm and
-# the engine arm (scripts/e2e-live.sh deb_obscpio_builds
+# the engine arm (the e2e-live runner: deb_obscpio_builds
 # and deb_dsc_obscpio_builds, claimed Debian 13 tuple)
 # over the same fixture trees in the same Debian 13 e2e
 # image and compares, per form, the artifact name set,
@@ -139,8 +139,8 @@ compare() {
 # engine_arm <case> <deb-name> <out-dir>
 engine_arm() {
     case_name=$1; deb_name=$2; out=$3
-    BUILDCRAB_E2E_KEEP=1 scripts/e2e-live.sh "$case_name" \
-        >"$work/$case_name.log" 2>&1 || {
+    BUILDCRAB_E2E_KEEP=1 cargo run --locked -p buildcrab --features e2e-live \
+        --bin e2e-live -- "$case_name" >"$work/$case_name.log" 2>&1 || {
         cat "$work/$case_name.log" >&2
         exit 1
     }

@@ -147,9 +147,9 @@ use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 pub use manifest::{BuildOptions, Manifest, ManifestFormat, Module, Source, parse_manifest};
 
 use super::{
-    provider_declaration_check, provider_dirs_step, provider_local_packages,
-    provider_mode_requested, provider_plan, provider_root_arg, validate_declared_source_url,
-    validate_distro_settings,
+    ZeroEpoch, provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, reproducible_step_env,
+    validate_declared_source_url, validate_distro_settings,
 };
 
 /// Build directory name under the root layout build directory:
@@ -292,7 +292,12 @@ impl FlatpakBackend {
         // directories inside the root (below); the
         // no-dependency shape leaves the prepared root
         // as the caller staged it.
-        let profile_env = reproducible_step_env(request)?;
+        let profile_env = reproducible_step_env(
+            request.source_date_epoch(),
+            buildcrab_core::reproducible::flatpak_profile_environment,
+            std::collections::BTreeMap::new,
+            ZeroEpoch::Profile,
+        )?;
         let closure = install.as_ref().is_some_and(|install| !install.bundle_pair);
         let builder_step = if install.as_ref().is_some_and(|install| install.bundle_pair) {
             directories.extend([SYSTEM_DIR, USER_DIR, CONFIG_DIR].map(PathBuf::from));
@@ -620,7 +625,12 @@ fn provider_flatpak_plan(
     // root runs. The sandbox env carrier is the manifest
     // itself, judged above: provider mode stages no
     // rewritten manifest to inject it through.
-    let profile_env = reproducible_step_env(request)?;
+    let profile_env = reproducible_step_env(
+        request.source_date_epoch(),
+        buildcrab_core::reproducible::flatpak_profile_environment,
+        std::collections::BTreeMap::new,
+        ZeroEpoch::Profile,
+    )?;
     let builder_step = if profile_env.is_empty() {
         builder_step
     } else {
@@ -1482,25 +1492,6 @@ fn installation_env() -> BTreeMap<String, StepText> {
         )
     })
     .collect()
-}
-
-/// The flatpak reproducible profile environment for the
-/// builder and bundle steps, when an epoch is declared.
-/// Without a declared epoch the map is empty and no
-/// profile is invented.
-fn reproducible_step_env(
-    request: &BuildRequest,
-) -> Result<BTreeMap<String, StepText>, BackendError> {
-    match request.source_date_epoch() {
-        Some(epoch) => Ok(
-            buildcrab_core::reproducible::flatpak_profile_environment(epoch)
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?
-                .into_iter()
-                .map(|(key, value)| (key, value.into()))
-                .collect(),
-        ),
-        None => Ok(BTreeMap::new()),
-    }
 }
 
 /// Judge the manifest `build-options` env carriers

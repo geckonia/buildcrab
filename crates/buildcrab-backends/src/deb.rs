@@ -133,11 +133,11 @@ use opensuse_spec_model::baselibs::{
 };
 
 use super::{
-    OpenRegularError, check_unique, open_regular, provider_declaration_check, provider_dirs_step,
-    provider_local_packages, provider_mode_requested, provider_plan, provider_root_arg,
-    provider_root_option, provider_spec, read_bounded_text, read_recipe, staged_recipe_dir,
-    validate_bare_filename, validate_distro_settings, validate_recipe_name, validate_request,
-    validate_scheduler_release, workdir,
+    OpenRegularError, ZeroEpoch, check_unique, open_regular, provider_declaration_check,
+    provider_dirs_step, provider_local_packages, provider_mode_requested, provider_plan,
+    provider_root_arg, provider_root_option, provider_spec, read_bounded_text, read_recipe,
+    reproducible_step_env, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
+    validate_recipe_name, validate_request, validate_scheduler_release, workdir,
 };
 
 /// The Debian backend.
@@ -3656,7 +3656,12 @@ fn transform_step(
             build_dir: workdir(build_dir)?,
         },
     )
-    .with_env(reproducible_step_env(request)?))
+    .with_env(reproducible_step_env(
+        request.source_date_epoch(),
+        buildcrab_core::reproducible::deb_profile_environment,
+        buildcrab_core::reproducible::deb_changelog_profile_environment,
+        ZeroEpoch::Profile,
+    )?))
 }
 
 fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
@@ -4373,37 +4378,6 @@ fn obscpio_step(archive_dir: &Path, extracted: &Path) -> Result<Step, BackendErr
     ))
 }
 
-/// The deb reproducible profile environment for the build
-/// steps: canonical build environment, dpkg-buildflags
-/// reproducible area asserted on, dpkg-deb threads pinned.
-/// A declared epoch travels as `SOURCE_DATE_EPOCH`; without
-/// one the map carries every profile value but the epoch,
-/// which the step derives from the final `debian/changelog`
-/// latest entry in the root (the epoch op) before
-/// building. A deb source always carries that changelog --
-/// control tree, `debian.changelog` overlay, generated
-/// `.changes`, or inside the `.dsc` tarballs, diff, bundle,
-/// obscpio overlay, or transform archive -- and only in
-/// the root is the final form readable by dpkg's own
-/// parser across every form, so no deb build runs
-/// epoch-less and none invents an epoch host-side.
-/// Provider-owns-root mode refuses a declared epoch
-/// outright, since sbuild derives its own and would drop
-/// this one; the profile map never reaches that plan.
-fn reproducible_step_env(
-    request: &BuildRequest,
-) -> Result<BTreeMap<String, StepText>, BackendError> {
-    let env = match request.source_date_epoch() {
-        Some(epoch) => buildcrab_core::reproducible::deb_profile_environment(epoch)
-            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
-        None => buildcrab_core::reproducible::deb_changelog_profile_environment(),
-    };
-    Ok(env
-        .into_iter()
-        .map(|(key, value)| (key, value.into()))
-        .collect())
-}
-
 /// The Build-Date pin step after the build step: derive
 /// the epoch from the same final changelog and pin the
 /// bookkeeping artifacts beside the source root to it
@@ -4424,7 +4398,12 @@ fn build_date_pin_step(
             required,
         },
     )
-    .with_env(reproducible_step_env(request)?))
+    .with_env(reproducible_step_env(
+        request.source_date_epoch(),
+        buildcrab_core::reproducible::deb_profile_environment,
+        buildcrab_core::reproducible::deb_changelog_profile_environment,
+        ZeroEpoch::Profile,
+    )?))
 }
 
 /// The epoch derivation step before a build step: the
@@ -4437,7 +4416,12 @@ fn epoch_step(request: &BuildRequest, source_dir: &Path) -> Result<Step, Backend
             changelog: workdir(&source_dir.join("debian/changelog"))?,
         },
     )
-    .with_env(reproducible_step_env(request)?))
+    .with_env(reproducible_step_env(
+        request.source_date_epoch(),
+        buildcrab_core::reproducible::deb_profile_environment,
+        buildcrab_core::reproducible::deb_changelog_profile_environment,
+        ZeroEpoch::Profile,
+    )?))
 }
 
 /// The build-script step for the `.dsc` form: source the
@@ -4458,7 +4442,12 @@ fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Vec<Ste
     if request.checks() == Some(false) {
         options.push("nocheck".into());
     }
-    let mut env = reproducible_step_env(request)?;
+    let mut env = reproducible_step_env(
+        request.source_date_epoch(),
+        buildcrab_core::reproducible::deb_profile_environment,
+        buildcrab_core::reproducible::deb_changelog_profile_environment,
+        ZeroEpoch::Profile,
+    )?;
     if !options.is_empty() {
         env.insert("DEB_BUILD_OPTIONS".into(), options.join(" ").into());
     }
@@ -4554,7 +4543,12 @@ fn baselibs_step(
                 .collect(),
         },
     )
-    .with_env(reproducible_step_env(request)?))
+    .with_env(reproducible_step_env(
+        request.source_date_epoch(),
+        buildcrab_core::reproducible::deb_profile_environment,
+        buildcrab_core::reproducible::deb_changelog_profile_environment,
+        ZeroEpoch::Profile,
+    )?))
 }
 
 /// The post-build lintian step: typed argv `lintian -i`
@@ -5208,7 +5202,12 @@ impl RecipeBackend for DebBackend {
             // from the final changelog; dpkg-buildpackage
             // then runs as typed argv. The Build-Date pin
             // follows as its own op.
-            let mut env = reproducible_step_env(request)?;
+            let mut env = reproducible_step_env(
+                request.source_date_epoch(),
+                buildcrab_core::reproducible::deb_profile_environment,
+                buildcrab_core::reproducible::deb_changelog_profile_environment,
+                ZeroEpoch::Profile,
+            )?;
             if request.checks() == Some(false) {
                 env.insert("DEB_BUILD_OPTIONS".into(), "nocheck".into());
             }

@@ -250,10 +250,11 @@ use super::docker_containerinfo::{
 };
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
-    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, docker_build_args, operation_step,
+    IMAGE_DEPENDENCY_FLAGS, ZeroEpoch, container_timestamp_flag, docker_build_args, operation_step,
     operation_step_as, other_artifact_spec, package_identity, package_summaries_enabled,
-    parse_dockerarg, read_recipe, scm_timestamp, staged_recipe_dir, validate_buildflags,
-    validate_distro_settings, validate_image_init, validate_image_plan, workdir,
+    parse_dockerarg, read_recipe, reproducible_step_env, scm_timestamp, staged_recipe_dir,
+    validate_buildflags, validate_distro_settings, validate_image_init, validate_image_plan,
+    workdir,
 };
 
 /// The docker backend.
@@ -1847,25 +1848,6 @@ fn docker_timestamp(request: &BuildRequest) -> Result<Option<u64>, BackendError>
     }
 }
 
-/// The docker reproducible profile environment for
-/// every plan step, when an epoch is declared. Without
-/// a declared epoch the map is empty and no profile is
-/// invented.
-fn reproducible_step_env(
-    request: &BuildRequest,
-) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
-    match request.source_date_epoch() {
-        Some(epoch) => Ok(
-            buildcrab_core::reproducible::docker_profile_environment(epoch)
-                .map_err(|error| unsupported(error.to_string()))?
-                .into_iter()
-                .map(|(key, value)| (key, value.into()))
-                .collect(),
-        ),
-        None => Ok(std::collections::BTreeMap::new()),
-    }
-}
-
 /// Judge a `dockerarg:` naming `SOURCE_DATE_EPOCH`
 /// beside a stamped `--timestamp`: podman refuses the
 /// pair as ambiguous (probed, at any value), so the
@@ -2374,7 +2356,12 @@ impl RecipeBackend for DockerBackend {
         // environment epoch as ambiguous (probed), so
         // the timestamp carries the epoch there and the
         // `--env` stamps carry it into RUN.
-        let profile_env = reproducible_step_env(request)?;
+        let profile_env = reproducible_step_env(
+            request.source_date_epoch(),
+            buildcrab_core::reproducible::docker_profile_environment,
+            std::collections::BTreeMap::new,
+            ZeroEpoch::Profile,
+        )?;
         let steps = steps
             .into_iter()
             .map(|step| {

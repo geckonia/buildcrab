@@ -57,9 +57,9 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step, StepOp};
 use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
-    provider_dirs_step, provider_local_packages, provider_mode_requested, provider_plan,
-    staged_recipe_dir, validate_distro_settings, validate_recipe_name, validate_request,
-    validate_scheduler_release, workdir,
+    ZeroEpoch, provider_dirs_step, provider_local_packages, provider_mode_requested, provider_plan,
+    reproducible_step_env, staged_recipe_dir, validate_distro_settings, validate_recipe_name,
+    validate_request, validate_scheduler_release, workdir,
 };
 
 /// The apk backend.
@@ -388,7 +388,12 @@ impl RecipeBackend for ApkBackend {
         // never wins. Without a declared epoch no profile
         // or record step is invented and the plan is the
         // stock shape exactly.
-        let profile_env = reproducible_step_env(request)?;
+        let profile_env = reproducible_step_env(
+            request.source_date_epoch(),
+            buildcrab_core::reproducible::apk_profile_environment,
+            std::collections::BTreeMap::new,
+            ZeroEpoch::Profile,
+        )?;
         for (key, value) in &profile_env {
             env.insert(key.clone(), value.clone());
         }
@@ -458,22 +463,6 @@ fn placeholder_declaration() -> Declaration {
             })
             .collect(),
         ..Default::default()
-    }
-}
-
-/// The apk reproducible profile environment for the abuild
-/// step, when an epoch is declared. Without a declared epoch
-/// the map is empty and no profile is invented.
-fn reproducible_step_env(
-    request: &BuildRequest,
-) -> Result<BTreeMap<String, StepText>, BackendError> {
-    match request.source_date_epoch() {
-        Some(epoch) => Ok(buildcrab_core::reproducible::apk_profile_environment(epoch)
-            .map_err(|error| BackendError::Unsupported(error.to_string()))?
-            .into_iter()
-            .map(|(key, value)| (key, value.into()))
-            .collect()),
-        None => Ok(BTreeMap::new()),
     }
 }
 

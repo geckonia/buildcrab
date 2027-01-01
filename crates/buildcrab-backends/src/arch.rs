@@ -267,11 +267,11 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
 use super::{
-    check_unique, provider_declaration_check, provider_dirs_step, provider_local_packages,
-    provider_mode_requested, provider_plan, provider_root_arg, provider_spec, read_recipe,
-    recipe_path, release_template_matches, staged_recipe_dir, validate_bare_filename,
-    validate_declared_source_url, validate_distro_settings, validate_recipe_name, validate_request,
-    workdir,
+    ZeroEpoch, check_unique, provider_declaration_check, provider_dirs_step,
+    provider_local_packages, provider_mode_requested, provider_plan, provider_root_arg,
+    provider_spec, read_recipe, recipe_path, release_template_matches, reproducible_step_env,
+    staged_recipe_dir, validate_bare_filename, validate_declared_source_url,
+    validate_distro_settings, validate_recipe_name, validate_request, workdir,
 };
 
 /// Staged name of the release-stamped recipe copy beside the
@@ -9824,26 +9824,6 @@ fn provider_arch_target(request: &BuildRequest) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// Provider-owns-root plan: devtools owns the root.
-/// The arch reproducible profile environment for the
-/// makepkg steps, when an epoch is declared. Without a
-/// declared epoch the map is empty and no profile is
-/// invented.
-fn reproducible_step_env(
-    request: &BuildRequest,
-) -> Result<BTreeMap<String, StepText>, BackendError> {
-    match request.source_date_epoch() {
-        Some(epoch) => Ok(
-            buildcrab_core::reproducible::arch_profile_environment(epoch)
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?
-                .into_iter()
-                .map(|(key, value)| (key, value.into()))
-                .collect(),
-        ),
-        None => Ok(BTreeMap::new()),
-    }
-}
-
 /// Provider-owns-root refuses a declared epoch:
 /// `makechrootpkg` passes `SOURCE_DATE_EPOCH` itself through
 /// to makepkg, but the rest of the profile -- the canonical
@@ -10357,7 +10337,12 @@ impl RecipeBackend for ArchBackend {
             // allsource alike): canonical environment, so
             // builddate and file times unify on the declared
             // epoch instead of makepkg's start date.
-            for (key, value) in reproducible_step_env(request)? {
+            for (key, value) in reproducible_step_env(
+                request.source_date_epoch(),
+                buildcrab_core::reproducible::arch_profile_environment,
+                std::collections::BTreeMap::new,
+                ZeroEpoch::Profile,
+            )? {
                 env.insert(key, value);
             }
             Ok::<_, BackendError>(

@@ -204,9 +204,10 @@ use serde::Deserialize;
 
 use super::{
     BuildflagContext, BuildflagPolicy, IMAGE_DEPENDENCY_FLAGS, IMAGE_EPOCH_REQUEST_FIELDS,
-    operation_step, other_artifact_spec, package_identity, read_recipe, rpm_install_plan,
-    staged_recipe_dir, validate_bare_name, validate_buildflags, validate_distro_settings,
-    validate_image_init, validate_image_plan, workdir,
+    ZeroEpoch, operation_step, other_artifact_spec, package_identity, read_recipe,
+    reproducible_step_env, rpm_install_plan, staged_recipe_dir, validate_bare_name,
+    validate_buildflags, validate_distro_settings, validate_image_init, validate_image_plan,
+    workdir,
 };
 
 /// The productcompose build options judged whole from
@@ -2119,25 +2120,6 @@ fn parse_productcompose(
     })
 }
 
-/// The productcompose reproducible profile environment
-/// for the composer and milestone writer steps, when an
-/// epoch is declared. Without a declared epoch the map
-/// is empty and no profile is invented.
-fn reproducible_step_env(
-    request: &BuildRequest,
-) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
-    match request.source_date_epoch() {
-        Some(epoch) => Ok(
-            buildcrab_core::reproducible::productcompose_profile_environment(epoch)
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?
-                .into_iter()
-                .map(|(key, value)| (key, value.into()))
-                .collect(),
-        ),
-        None => Ok(std::collections::BTreeMap::new()),
-    }
-}
-
 /// The output pin as a typed operation under a
 /// declared epoch, run after the composer and before
 /// the milestone writer: every file, directory, and
@@ -2296,7 +2278,12 @@ impl RecipeBackend for ProductComposeBackend {
         } else {
             RunAs::BuildUser
         };
-        let profile_env = reproducible_step_env(request)?;
+        let profile_env = reproducible_step_env(
+            request.source_date_epoch(),
+            buildcrab_core::reproducible::productcompose_profile_environment,
+            std::collections::BTreeMap::new,
+            ZeroEpoch::Profile,
+        )?;
         // Under the profile the composer runs under the
         // canonical umask, so tree, iso, and report modes
         // follow the profile instead of the ambient

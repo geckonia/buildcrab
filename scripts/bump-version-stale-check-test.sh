@@ -1,28 +1,11 @@
 #!/usr/bin/env bash
-# Regression tests for scripts/bump-version.sh.
-#
-# [workspace.package] is the single source of the release
-# version; a bump moves that line, the internal dependency
-# floors, the lock entries and the generated man pages and
-# completions. A stale copy of any surface's old version on
-# a release surface (root markdown, docs/, completions/,
-# man/, scripts/) or in a binary or filename fails the bump;
-# an unrelated equal version in source, tests or .github/,
-# and a longer version containing the old one, pass. A fail
-# case must show its branch's diagnostic, a passing bump
-# must move every surface, and a failed bump leaves the
-# tree clean. Each case runs the real script in a scratch
-# git repo with a stub `cargo` that applies the written
-# workspace version to the lock entries and emits the
-# generated assets. Lagging floors/lock entries synchronize;
-# ones ahead of the target refuse. Literal member versions,
-# a missing workspace version, unowned floor forms, and
-# ignored, missing, symlinked or non-regular surfaces fail
-# closed before any edit, the pre-existing file surviving.
-#
-# Fixtures use synthetic 9.9.9, not the repo's version, so
-# this file cannot trip the real stale check; the last
-# cases bump a copy of the real tree at its derived version.
+# Regression tests for scripts/bump-version.sh: a bump moves
+# every version surface; stale old-version copies fail,
+# unrelated/longer versions pass. Fail cases show their
+# diagnostic, tree clean. Each case runs the real script in a
+# scratch repo, stub `cargo`. Lagging surfaces synchronize,
+# ahead/unowned/ignored/missing/symlinked ones fail closed.
+# Fixtures use 9.9.9; the last cases bump the real tree.
 # Run: bash scripts/bump-version-stale-check-test.sh
 set -euo pipefail
 
@@ -34,13 +17,11 @@ trap 'rm -rf "${TMP}"' EXIT
 
 failures=0
 
-# Test double for cargo, used only inside the scratch repos below.
 mkdir -p "${TMP}/bin"
 cat > "${TMP}/bin/cargo" <<'STUB_EOF'
 #!/usr/bin/env bash
-# Applies the [workspace.package] version already written to Cargo.toml to
-# the lock entries (`update`), or emits regenerated man pages and
-# completions (`run`). Anything else is a harness bug, not a bump.
+# Applies the written workspace version to lock entries
+# (`update`), or emits man pages/completions (`run`).
 set -euo pipefail
 new="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 case "$1" in
@@ -87,13 +68,17 @@ esac
 STUB_EOF
 chmod +x "${TMP}/bin/cargo"
 
-# make_fixture DIR — a scratch repo at workspace version 9.9.9 with
-# the same surface shapes as the real tree.
+# write_service FILE VENDOR AUDIT — real _service shape.
+write_service() {
+  printf '<services>\n    <service name="cargo_vendor" mode="manual">\n        <param name="srcdir">buildcrab-%s.crate</param>\n    </service>\n    <service name="cargo_audit" mode="manual">\n        <param name="srcdir">buildcrab-%s.crate</param>\n    </service>\n</services>\n' "$2" "$3" > "$1"
+}
+
+# make_fixture DIR — scratch repo at 9.9.9, real surface shapes.
 make_fixture() {
   local dir="$1"
   mkdir -p "$dir/scripts" "$dir/man" "$dir/completions" "$dir/docs" \
     "$dir/crates/buildcrab" "$dir/crates/buildcrab-core" \
-    "$dir/crates/buildcrab-backends" "$dir/crates/buildcrab-scheduler"
+    "$dir/crates/buildcrab-backends" "$dir/crates/buildcrab-scheduler" "$dir/packaging/obs"
   cp "${BUMP}" "$dir/scripts/bump-version.sh"
   cat > "$dir/Cargo.toml" <<'EOF'
 [workspace]
@@ -127,23 +112,21 @@ EOF
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.bash"
   printf '# buildcrab completions\n' > "$dir/completions/_buildcrab"
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.fish"
+  write_service "$dir/packaging/obs/_service" 9.9.9 9.9.9
   printf '# buildcrab\n' > "$dir/README.md"
   printf '# design\n' > "$dir/docs/design.md"
   (cd "$dir" && git init -q -b main && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -qm fixture)
 }
 
-# plant DIR MSG — commit whatever the case changed in the fixture, so
-# the script's clean-tree precondition holds and git grep sees it.
+# plant DIR MSG — commit the case change (clean-tree precondition).
 plant() {
   local dir="$1" msg="$2"
   (cd "$dir" && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -qm "$msg")
 }
 
-# make_real_tree DIR — a scratch repo holding a copy of this repo's
-# tracked files as they stand, committed so the bump's clean-tree
-# precondition holds and git grep sees exactly the real surfaces.
+# make_real_tree DIR — committed copy of this repo's tracked files.
 make_real_tree() {
   local dir="$1" file
   mkdir -p "$dir"
@@ -151,17 +134,14 @@ make_real_tree() {
     mkdir -p "$dir/$(dirname "$file")"
     cp "$REPO_ROOT/$file" "$dir/$file"
   done
-  # The bump script under test, tracked or not: the real-tree cases
-  # prove this script against the real surfaces.
+  # The script under test, tracked or not, against real surfaces.
   mkdir -p "$dir/scripts"
   cp "${BUMP}" "$dir/scripts/bump-version.sh"
   (cd "$dir" && git init -q -b main && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -qm real-tree)
 }
 
-# Read a floor/lock entry back from a fixture: sed succeeds
-# even when it replaces nothing, so a lagging case whose
-# edit no-ops must fail here, not pass as an ordinary bump.
+# Read a floor/lock entry back: a no-op fixture edit must fail.
 fixture_floor_version() { # DIR MANIFEST DEP
   sed -n 's/^[[:space:]]*'"$3"'[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$1/$2" | head -1
 }
@@ -179,9 +159,8 @@ require_fixture_contains() { # NAME FILE FIXED WHAT
   failures=1; return 1
 }
 
-# run_case NAME EXPECT DIR [DIAG] [TARGET] — run the bump
-# to TARGET (default 9.9.10); a fail case must show DIAG
-# (default: the stale diagnostic) and leave the tree clean.
+# run_case NAME EXPECT DIR [DIAG] [TARGET] — bump to TARGET
+# (default 9.9.10); fail cases show DIAG, tree stays clean.
 run_case() {
   local name="$1" expect="$2" dir="$3" diag="${4:-old version 9.9.9 still appears in}" target="${5:-9.9.10}"
   local rc=0 out
@@ -212,8 +191,7 @@ run_case() {
   failures=1
 }
 
-# assert_bumped DIR [VERSION] — every version surface moved
-# and the member manifests still inherit.
+# assert_bumped DIR [VERSION] — every surface moved, members inherit.
 assert_bumped() {
   local dir="$1" version="${2:-9.9.10}"
   local manifest floor backends_floor core_floor locked core_locked backends_locked scheduler_locked
@@ -240,12 +218,13 @@ assert_bumped() {
   for page in buildcrab buildcrab-info buildcrab-run; do
     grep -F -q "\"$page $version\"" "$dir/man/$page.1" || { echo "FAIL: man/$page.1 does not stamp $version" >&2; failures=1; return; }
   done
+  [ "$(grep -o -F "buildcrab-$version.crate" "$dir/packaging/obs/_service" | grep -c .)" -eq 2 ] \
+    || { echo "FAIL: _service srcdirs do not both name buildcrab-$version.crate" >&2; failures=1; return; }
   echo "ok: bumped surfaces carry $version"
 }
 
-# floor_case NAME MANIFEST VERSION EXPECT [DIAG] — the
-# buildcrab-core floor in MANIFEST at VERSION: lagging
-# synchronizes, ahead of the target refuses.
+# floor_case NAME MANIFEST VERSION EXPECT [DIAG] — core floor
+# at VERSION: lagging synchronizes, ahead refuses.
 floor_case() {
   local dir="${TMP}/$1"
   make_fixture "$dir"
@@ -257,9 +236,8 @@ floor_case() {
   if [ "$4" = pass ]; then assert_bumped "$dir"; fi
 }
 
-# literal_case NAME MANIFEST / missing_case NAME
-# MANIFEST — a member manifest carrying a literal
-# version, or absent, fails closed before any edit.
+# literal_case/missing_case NAME MANIFEST — literal version
+# or absent manifest fails closed before any edit.
 literal_case() {
   local dir="${TMP}/$1"
   make_fixture "$dir"
@@ -277,9 +255,8 @@ missing_case() {
   run_case "$1" fail "$dir" "refusing to bump: $2 is missing or not a regular file"
 }
 
-# lock_case NAME PACKAGE VERSION EXPECT [DIAG] — the
-# lock entry for PACKAGE at VERSION: lagging
-# synchronizes, ahead of the target refuses.
+# lock_case NAME PACKAGE VERSION EXPECT [DIAG] — lock entry
+# at VERSION: lagging synchronizes, ahead refuses.
 lock_case() {
   local dir="${TMP}/$1"
   make_fixture "$dir"
@@ -291,9 +268,8 @@ lock_case() {
   if [ "$4" = pass ]; then assert_bumped "$dir"; fi
 }
 
-# Clean bump: every surface moves, the trailing comment on the
-# workspace line survives, and assets the generator no longer
-# produces are pruned.
+# Clean bump: surfaces move, trailing comment survives,
+# assets the generator no longer produces are pruned.
 dir="${TMP}/clean"
 make_fixture "$dir"
 printf '.TH buildcrab-old 1 "" "buildcrab-old 9.9.9"\n' > "$dir/man/buildcrab-old.1"
@@ -914,9 +890,8 @@ for marker in new-stale-page new-stale-completion new-stale-filename; do
   run_case "generated ${marker} fails" fail "$dir" "old version 9.9.9 still appears in:"
 done
 
-# Rollback removes an ignored asset the generator created: the
-# entry preflight refused pre-existing ignored files, so anything
-# ignored under man/ at rollback was created by this run.
+# Rollback removes an ignored asset the generator created:
+# preflight refused pre-existing ones, so it is this run's.
 dir="${TMP}/rollback-ignored-asset"
 make_fixture "$dir"
 printf 'man/generated.local\n' > "$dir/.gitignore"
@@ -931,12 +906,36 @@ else
   echo "ok: rollback removes ignored generated asset"
 fi
 
-# The real tree bumps clean: every surface moves to the next patch
-# version and the generated asset set is unchanged. The current
-# version is derived from the tree, never written here, so this
-# case keeps proving the real surfaces at every version. The stub
-# emits the current asset set; a new subcommand page or completion
-# file changes the set and fails here until the stub learns it.
+# The OBS `_service`: lagging synchronizes, rest fail closed.
+service_case() { # NAME V1 V2 EXPECT DIAG
+  local dir="${TMP}/$1"; make_fixture "$dir"
+  write_service "$dir/packaging/obs/_service" "$2" "$3"
+  plant "$dir" "$1"; run_case "$1" "$4" "$dir" "$5"
+  if [ "$4" = pass ]; then assert_bumped "$dir"; fi
+}
+service_case service-lagging 9.9.8 9.9.8 pass ""
+service_case service-ahead 9.9.10 9.9.10 fail "packaging/obs/_service srcdir 9.9.10 is ahead of the manifest version 9.9.9"
+service_case service-mismatched 9.9.8 9.9.9 fail "no two matching X.Y.Z srcdir crate names in packaging/obs/_service"
+# Per-service, not file-wide: two vendor, no audit srcdir.
+dir="${TMP}/service-two-vendor"; make_fixture "$dir"
+printf '<services>\n    <service name="cargo_vendor" mode="manual">\n        <param name="srcdir">buildcrab-9.9.9.crate</param>\n        <param name="srcdir">buildcrab-9.9.9.crate</param>\n    </service>\n    <service name="cargo_audit" mode="manual">\n    </service>\n</services>\n' > "$dir/packaging/obs/_service"
+plant "$dir" two-vendor; run_case service-two-vendor fail "$dir" "packaging/obs/_service srcdirs are not one per service: cargo_vendor=2 cargo_audit=0"
+# A third srcdir param is unowned, whatever it names/quoting.
+dir="${TMP}/service-extra-srcdir"; make_fixture "$dir"
+printf '<services>\n    <service name="cargo_vendor" mode="manual">\n        <param name="srcdir">buildcrab-9.9.9.crate</param>\n    </service>\n    <service name="cargo_audit" mode="manual">\n        <param name="srcdir">buildcrab-9.9.9.crate</param>\n        <param name='\''srcdir'\''>other.tar.zst</param>\n    </service>\n</services>\n' > "$dir/packaging/obs/_service"
+plant "$dir" extra-srcdir; run_case service-extra-srcdir fail "$dir" "no two matching X.Y.Z srcdir crate names in packaging/obs/_service"
+# Minified single-line layout bumps like the pretty one.
+dir="${TMP}/service-minified"; make_fixture "$dir"
+printf '<services><service name="cargo_vendor" mode="manual"><param name="srcdir">buildcrab-9.9.9.crate</param></service><service name="cargo_audit" mode="manual"><param name="srcdir">buildcrab-9.9.9.crate</param></service></services>\n' > "$dir/packaging/obs/_service"
+plant "$dir" minified; run_case service-minified pass "$dir" ""; assert_bumped "$dir"
+dir="${TMP}/service-missing"; make_fixture "$dir"
+(cd "$dir" && git rm -q packaging/obs/_service && git -c user.name=test -c user.email=test@example.com commit -qm missing)
+run_case "missing _service fails" fail "$dir" "refusing to bump: packaging/obs/_service is missing or not a regular file"
+
+# The real tree bumps clean to the next patch, asset set
+# unchanged. Version derived from the tree, never written here.
+# A new page/completion changes the stub's set and fails here
+# until the stub learns it.
 real_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/Cargo.toml" | head -1)
 IFS=. read -r real_major real_minor real_patch <<<"$real_version"
 real_next="${real_major}.${real_minor}.$((10#$real_patch + 1))"

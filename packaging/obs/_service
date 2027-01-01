@@ -1,0 +1,13 @@
+<!-- Source of truth for the home:scarabeus_iv/buildcrab OBS package _service file: upload this file with geectl remote upload-file (live; from packaging/obs/_service) to home:scarabeus_iv buildcrab _service. The cargo_vendor/cargo_audit srcdir names the release crate the spec fetches from crates.io. scripts/bump-version.sh keeps the versioned names in sync. The pinned crate tracks the manifest's release line: the bump script moves it with the manifest to the next bump target, so the tag always carries a _service naming its own crate. -->
+<services>
+    <service name="cargo_vendor" mode="manual">
+        <param name="srcdir">buildcrab-0.1.1.crate</param>
+        <param name="compression">zst</param>
+        <param name="update">false</param>
+        <param name="filter">true</param>
+        <param name="versioned-dirs">false</param>
+    </service>
+    <service name="cargo_audit" mode="manual">
+        <param name="srcdir">buildcrab-0.1.1.crate</param>
+    </service>
+</services>

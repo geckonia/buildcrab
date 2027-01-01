@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Move every release-version surface to a new version in one step.
 # Usage: scripts/bump-version.sh X.Y.Z
-# [workspace.package] is the single source; every member
-# inherits it. Surfaces: that line,
-# internal dep floors, member Cargo.lock entries, generated man
-# pages/completions. Stale check greps release surfaces only.
-# Fails closed before editing on any shape it does not own;
-# surfaces must be tracked regular files in flat asset dirs.
+# [workspace.package] is the single source; every member inherits
+# it. Surfaces: that line, internal dep floors, member Cargo.lock
+# entries, generated man pages/completions, OBS `_service` srcdirs.
+# Stale check: release surfaces. Fails closed before editing on
+# any unowned shape; surfaces are tracked regular files, flat dirs.
 set -euo pipefail
 
 # No leading zeros: Cargo rejects them, and only after the tree is edited.
@@ -20,32 +19,27 @@ new="$1"
 
 cd "$(git rev-parse --show-toplevel)"
 
-# The tree must be clean before the bump, so the restore on failure
-# below cannot discard unrelated work. Untracked files are forced
-# visible: status.showUntrackedFiles=no must not hide pre-existing
-# work from this check (or from the rollback's git clean).
+# The tree must be clean, so restore-on-failure cannot discard
+# unrelated work. Untracked files are forced visible:
+# status.showUntrackedFiles=no must not hide pre-existing work.
 if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
   echo "refusing to bump: the tree has uncommitted changes" >&2
   exit 1
 fi
-# Assume-unchanged and skip-worktree entries hide tracked edits from
-# the status check the same way; refuse them rather than let the
-# bump or its rollback overwrite the hidden work. `git ls-files -v`
-# marks assume-unchanged with a lowercase letter and skip-worktree
-# with S.
+# Assume-unchanged/skip-worktree entries hide tracked edits the
+# same way; refuse them. `git ls-files -v` marks assume-unchanged
+# lowercase, skip-worktree S.
 if grep -q '^[a-zS] ' <<<"$(git ls-files -v)"; then
   echo "refusing to bump: the tree has assume-unchanged or skip-worktree entries" >&2
   exit 1
 fi
-# Every surface the script reads, edits or prunes must have the
-# shape it owns, checked before anything is edited: a missing
-# surface gets a clear refusal instead of a raw tool error, and a
-# symlinked or non-regular surface is never written through or
-# pruned. The asset directories are flat; the generator produces
-# only regular files directly under man/ and completions/.
-for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
+# Every surface must have the shape owned here, checked before
+# editing: missing/symlinked/non-regular refuses, never written
+# through. Asset dirs are flat regular files only.
+surfaces=(Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml
+  crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml
+  Cargo.lock packaging/obs/_service)
+for surface in "${surfaces[@]}"; do
   if [ -L "$surface" ] || [ ! -f "$surface" ]; then
     echo "refusing to bump: $surface is missing or not a regular file" >&2
     exit 1
@@ -58,16 +52,15 @@ for asset_dir in man completions; do
   fi
 done
 for component in crates crates/buildcrab crates/buildcrab-core \
-  crates/buildcrab-backends crates/buildcrab-scheduler; do
+  crates/buildcrab-backends crates/buildcrab-scheduler packaging packaging/obs; do
   if [ -L "$component" ]; then
     echo "refusing to bump: $component is a symlink" >&2
     exit 1
   fi
 done
-# A symlinked release surface evades the stale check (git grep does
-# not follow it) and a symlinked asset directory component writes
-# through; refuse every tracked symlink on the release surfaces.
-symlinked_surfaces=$(git ls-files -s -- ':(glob)*.md' docs completions man scripts \
+# A symlinked release surface evades the stale check (git grep
+# does not follow it); refuse every tracked surface symlink.
+symlinked_surfaces=$(git ls-files -s -- ':(glob)*.md' docs completions man packaging scripts \
   | awk '$1 == "120000" { print $4 }')
 if [ -n "$symlinked_surfaces" ]; then
   echo "refusing to bump: symlinked release surfaces:" >&2
@@ -80,29 +73,21 @@ if [ -n "$non_regular" ]; then
   printf '%s\n' "$non_regular" >&2
   exit 1
 fi
-# Ignored untracked files are invisible to the clean check above,
-# but the bump overwrites and prunes under man/ and completions/
-# and edits the manifests and the lockfile, and the rollback
-# cannot restore a file git does not track. Refuse them on every
-# surface the script touches, rather than delete or strand them.
+# Ignored untracked files evade the clean check and rollback
+# cannot restore them: refuse them on every touched surface.
 ignored_surfaces=$(git ls-files --others --ignored --exclude-standard -- \
   Cargo.toml Cargo.lock crates/buildcrab/Cargo.toml \
   crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml man completions)
+  crates/buildcrab-scheduler/Cargo.toml man completions packaging)
 if [ -n "$ignored_surfaces" ]; then
   echo "refusing to bump: ignored untracked files on version surfaces:" >&2
   printf '%s\n' "$ignored_surfaces" >&2
   exit 1
 fi
 
-# One EXIT cleanup for the whole script: it removes every tempfile
-# the script creates and, on any nonzero exit, restores the version
-# surfaces. EXIT (not ERR) is what makes explicit `exit 1`
-# validation failures restore too — ERR never fires for an explicit
-# exit, so a post-edit drift/mismatch/stale failure would leave a
-# dirty tree behind. Installed after the clean-tree precondition: a
-# failure before this point has edited nothing, so there is nothing
-# to restore.
+# One EXIT cleanup: removes tempfiles and, on nonzero exit,
+# restores surfaces. EXIT (not ERR) covers explicit `exit 1`
+# failures too. Installed after the clean-tree precondition.
 subst_tmp=""
 stale_tmp=""
 gen_tmp=""
@@ -119,9 +104,7 @@ cleanup() {
   if [ "$rc" -ne 0 ] && [ "$edited" -eq 1 ]; then
     # One file at a time: a single checkout naming a surface that is
     # not in the index (no Cargo.lock yet, say) restores neither.
-    for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-      crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-      crates/buildcrab-scheduler/Cargo.toml Cargo.lock; do
+    for surface in "${surfaces[@]}"; do
       git checkout -- "$surface" 2>/dev/null || true
     done
     if [ "$assets_touched" -eq 1 ]; then
@@ -138,10 +121,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Tolerant [workspace.package] version read: spaces around `=` and a
-# trailing comment are allowed. Every match is printed, not just the
-# first: a duplicated version line is a second copy, and the caller
-# refuses anything but exactly one.
+# Tolerant [workspace.package] read (spaces, trailing comment).
+# Every match prints: a duplicated line is a second copy, and
+# the caller refuses anything but exactly one.
 workspace_version() {
   sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml
 }
@@ -156,18 +138,10 @@ inherits_workspace_version() {
   [ "$inherit" -eq 1 ] && [ "$literal" -eq 0 ]
 }
 
-# Internal dependency floors: exactly three entries across the
-# manifests checked below (the workspace root and every member,
-# scheduler included) may name a buildcrab crate as a dependency —
-# the buildcrab-backends and buildcrab-core floors in
-# crates/buildcrab/Cargo.toml and the buildcrab-core floor in
-# crates/buildcrab-backends/Cargo.toml.
-# (a version floor, not path-only: cargo-deny bans wildcards).
-# The count is
-# taken from the parsed TOML, so every form counts: table, dotted,
-# quoted, simple-string, nested inline table, target-specific and
-# renamed (package =) entries alike. Any second entry is a version
-# copy this script does not own and fails closed below.
+# Internal floors: exactly three entries across the manifests may
+# name a buildcrab crate (two in crates/buildcrab, one in
+# backends). Parsed TOML, so every entry form counts; any extra
+# entry is an unowned version copy and fails closed.
 internal_dep_count() {
   python3 - Cargo.toml crates/buildcrab/Cargo.toml \
     crates/buildcrab-core/Cargo.toml \
@@ -209,9 +183,8 @@ floor_version() { # dependency manifest
     "$2"
 }
 
-# Lock-entry version read, scoped to the exact package name so the
-# buildcrab entry can never satisfy the buildcrab-core read or the
-# reverse.
+# Lock-entry read, scoped to the exact package name so buildcrab
+# and buildcrab-core can never satisfy each other's read.
 lock_version() {
   sed -n "/^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$1\"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" Cargo.lock | head -1
 }
@@ -253,6 +226,43 @@ if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$core_locked_old" =~ $semver ]] \
   exit 1
 fi
 
+# Per-service srcdir count (geectl shape): split at service
+# boundaries, count occurrences in the named block, not lines;
+# two vendor srcdirs, zero audit, cannot pass file-wide.
+service_srcdir_count() { # service-name version
+  sed -e 's|<service |\n<service |g' -e 's|</service>|</service>\n|g' packaging/obs/_service \
+    | awk -v name="$1" -v needle="<param name=\"srcdir\">buildcrab-$2.crate</param>" '
+      function occ(str, n,   c, i) { c = 0; while ((i = index(str, n)) > 0) { c++; str = substr(str, i + length(n)) } return c }
+      index($0, "<service name=\"" name "\"") > 0 { in_service = 1 }
+      in_service { total += occ($0, needle) }
+      in_service && index($0, "</service>") > 0 { in_service = 0 }
+      END { print total + 0 }'
+}
+require_service_srcdirs() { # version diagnostic-prefix
+  local vendor audit
+  vendor=$(service_srcdir_count cargo_vendor "$1")
+  audit=$(service_srcdir_count cargo_audit "$1")
+  [ "$vendor" = 1 ] && [ "$audit" = 1 ] && return 0
+  echo "$2: cargo_vendor=$vendor cargo_audit=$audit (expected 1 each naming buildcrab-$1.crate)" >&2; exit 1
+}
+
+# OBS `_service`: exactly two srcdir params, one per service,
+# same X.Y.Z, or refuse. Extraction splits at each param first,
+# as one line can carry both; the param count catches extras
+# in any quoting, beside the two owned ones.
+service_srcdirs=$(sed 's|<param name="srcdir">|\n<param name="srcdir">|g' packaging/obs/_service \
+  | sed -n 's/.*<param name="srcdir">buildcrab-\([0-9][0-9.]*\)\.crate<\/param>.*/\1/p')
+srcdir_params=$(grep -o -E 'name[[:space:]]*=[[:space:]]*.srcdir.' packaging/obs/_service | grep -c . || true)
+service_old=$(printf '%s\n' "$service_srcdirs" | head -1)
+if [ "$srcdir_params" -ne 2 ] \
+  || [ "$(printf '%s' "$service_srcdirs" | grep -c . || true)" -ne 2 ] \
+  || [ "$(printf '%s\n' "$service_srcdirs" | sort -u | grep -c . || true)" -ne 1 ] \
+  || ! [[ "$service_old" =~ $semver ]]; then
+  echo "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (got '$(printf '%s' "$service_srcdirs" | tr '\n' ' ')')" >&2
+  exit 1
+fi
+require_service_srcdirs "$service_old" "packaging/obs/_service srcdirs are not one per service"
+
 # Numeric X.Y.Z comparison (10# keeps leading zeros decimal); portable,
 # unlike sort -V. version_gt A B succeeds exactly when A > B.
 version_gt() {
@@ -271,30 +281,34 @@ if ! version_gt "$new" "$old"; then
   echo "refusing to move $old to $new: the version only moves forward" >&2
   exit 1
 fi
-# The floor and the lock entries move with the workspace version,
-# but they can lag it when a workspace bump lands beside a floor or
-# lockfile that has not moved yet. Synchronize each surface from its
-# own current version; a surface already past the target would be a
-# downgrade, so refuse before editing anything.
+# Floors/lock entries can lag the workspace version: synchronize
+# each surface from its own current version; one already past
+# the target would downgrade, so refuse before editing.
 for surface in "crates/buildcrab/Cargo.toml buildcrab-core floor:$floor_old" \
   "crates/buildcrab/Cargo.toml buildcrab-backends floor:$backends_floor_old" \
   "crates/buildcrab-backends/Cargo.toml buildcrab-core floor:$core_floor_old" \
   "Cargo.lock buildcrab:$locked_old" "Cargo.lock buildcrab-core:$core_locked_old" \
   "Cargo.lock buildcrab-backends:$backends_locked_old" \
-  "Cargo.lock buildcrab-scheduler:$scheduler_locked_old"; do
+  "Cargo.lock buildcrab-scheduler:$scheduler_locked_old" \
+  "packaging/obs/_service srcdir:$service_old"; do
   if version_gt "${surface##*:}" "$new"; then
     echo "refusing to downgrade ${surface%:*} from ${surface##*:} to $new" >&2
     exit 1
   fi
 done
 
+# Ahead of the manifest, the `_service` names an unpublished crate.
+if version_gt "$service_old" "$old"; then
+  echo "refusing to bump: packaging/obs/_service srcdir $service_old is ahead of the manifest version $old" >&2
+  exit 1
+fi
+
 # In-place edit without GNU sed -i; `cat >` keeps the file's mode.
 subst() { # sed-script file
   local tmp
   tmp=$(mktemp)
-  # Registered with the script-wide EXIT cleanup, not a trap of its
-  # own (which would replace it): a failure mid-call still removes
-  # the tempfile, and so does any later failure.
+  # Registered with the script-wide EXIT cleanup, not a trap of
+  # its own (which would replace it).
   subst_tmp="$tmp"
   sed "$1" "$2" >"$tmp"
   cat "$tmp" >"$2"
@@ -306,43 +320,48 @@ old_re=${old//./\\.}
 floor_old_re=${floor_old//./\\.}
 backends_floor_old_re=${backends_floor_old//./\\.}
 core_floor_old_re=${core_floor_old//./\\.}
+service_old_re=${service_old//./\\.}
 
 edited=1
 subst "/^\[workspace\.package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-backends[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$backends_floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$core_floor_old_re\"/\1\"$new\"/" crates/buildcrab-backends/Cargo.toml
+# Anchored to the full srcdir param, never a bare crate name.
+subst "s|<param name=\"srcdir\">buildcrab-$service_old_re\\.crate</param>|<param name=\"srcdir\">buildcrab-$new.crate</param>|g" packaging/obs/_service
 
-# Updating only the workspace crates by name moves only their lock
-# entries; dependencies stay put. Anything more (a newer cargo
-# rewriting the lock format, say) is out of scope for a version bump.
+# Updating only the workspace crates moves only their lock
+# entries; anything more is out of scope for a bump.
 cargo update -p buildcrab -p buildcrab-backends -p buildcrab-core \
   -p buildcrab-scheduler --quiet
-# Compare against HEAD, not the worktree: a staged pre-existing edit
-# would otherwise evade the check. Each surface must move exactly its
-# version line when it was not already at the target, and not at all
-# when it was; anything more is out of scope for a bump.
+# Compare against HEAD, not the worktree (a staged edit would
+# evade it): each surface moves exactly its version lines, or
+# not at all when already at target. _service counts changed
+# lines, as minified srcdirs share one.
 diff_lines() {
   local lines
   lines=$(git diff HEAD --numstat -- "$1" | cut -f1-2)
   printf '%s' "${lines:-$(printf '0\t0')}"
 }
 expected_buildcrab_floors=0
-[ "$floor_old" != "$new" ] && expected_buildcrab_floors=$((expected_buildcrab_floors + 1))
-[ "$backends_floor_old" != "$new" ] && expected_buildcrab_floors=$((expected_buildcrab_floors + 1))
+for v in "$floor_old" "$backends_floor_old"; do
+  [ "$v" != "$new" ] && expected_buildcrab_floors=$((expected_buildcrab_floors + 1))
+done
 expected_core_floor=0
 [ "$core_floor_old" != "$new" ] && expected_core_floor=1
 expected_lock=0
-[ "$locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
-[ "$core_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
-[ "$backends_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
-[ "$scheduler_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
+for v in "$locked_old" "$core_locked_old" "$backends_locked_old" "$scheduler_locked_old"; do
+  [ "$v" != "$new" ] && expected_lock=$((expected_lock + 1))
+done
 toml_diff=$(diff_lines Cargo.toml)
 buildcrab_toml_diff=$(diff_lines crates/buildcrab/Cargo.toml)
 core_toml_diff=$(diff_lines crates/buildcrab-core/Cargo.toml)
 backends_toml_diff=$(diff_lines crates/buildcrab-backends/Cargo.toml)
 scheduler_toml_diff=$(diff_lines crates/buildcrab-scheduler/Cargo.toml)
 lock_diff=$(diff_lines Cargo.lock)
+expected_service=0
+[ "$service_old" != "$new" ] && expected_service=$(grep -c -F "<param name=\"srcdir\">buildcrab-$new.crate</param>" packaging/obs/_service || true)
+service_diff=$(diff_lines packaging/obs/_service)
 # The core manifest carries no version copy, so it must not move at
 # all; anything more is out of scope for a bump.
 if [ "$toml_diff" != "$(printf '1\t1')" ] \
@@ -350,19 +369,15 @@ if [ "$toml_diff" != "$(printf '1\t1')" ] \
   || [ "$core_toml_diff" != "$(printf '0\t0')" ] \
   || [ "$backends_toml_diff" != "$(printf '%s\t%s' "$expected_core_floor" "$expected_core_floor")" ] \
   || [ "$scheduler_toml_diff" != "$(printf '0\t0')" ] \
-  || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
-  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff):" >&2
-  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml Cargo.lock >&2
+  || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ] \
+  || [ "$service_diff" != "$(printf '%s\t%s' "$expected_service" "$expected_service")" ]; then
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff packaging/obs/_service=$service_diff):" >&2
+  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service >&2
   exit 1
 fi
 
-# The man pages stamp the version in their `.TH` header, so they are
-# a version surface too — regenerated, never edited: the generator is
-# the single source of truth for their content (the assets-drift
-# step in the test job fails if the committed assets differ from a fresh generation).
-# Generate into a fresh temp dir and copy the pages and completions
-# over. This runs after the manifest edits, so the generator builds
-# against the new version.
+# Man pages stamp the version: regenerated, never edited, after
+# the manifest edits so the generator builds the new version.
 gen_tmp=$(mktemp -d)
 cargo run --locked --quiet --features gen --bin buildcrab-gen -- "$gen_tmp"
 assets_touched=1
@@ -375,9 +390,8 @@ for asset_dir in man completions; do
     [ -f "$gen_tmp/$asset_dir/$(basename "$asset")" ] || rm -f "$asset"
   done < <(find "$asset_dir" -mindepth 1 -maxdepth 1 -type f -print0)
 done
-# The generated set must keep the flat regular-file shape the entry
-# check required: a subdirectory or symlink from the generator is
-# invisible to the prune and the tracked-only stale check.
+# The generated set must stay flat regular files: a subdir or
+# symlink is invisible to prune and the tracked stale check.
 non_regular=$(find man completions -mindepth 1 -maxdepth 1 ! -type f -print)
 if [ -n "$non_regular" ]; then
   echo "refusing to bump: man/ and completions/ must hold only regular files:" >&2
@@ -385,10 +399,8 @@ if [ -n "$non_regular" ]; then
   exit 1
 fi
 
-# Verify the workspace line, the floors and the lock entries carry
-# the new version, every manifest still inherits it, and the
-# regenerated man page stamps it. The stale check below covers the
-# remaining release surfaces.
+# Verify every surface carries the new version and manifests
+# still inherit it; the stale check covers the rest.
 manifest=$(workspace_version)
 floor=$(floor_version buildcrab-core crates/buildcrab/Cargo.toml)
 backends_floor=$(floor_version buildcrab-backends crates/buildcrab/Cargo.toml)
@@ -416,24 +428,14 @@ if ! grep -F -q "\"buildcrab $new\"" man/buildcrab.1; then
   echo "man/buildcrab.1 does not stamp the new version $new" >&2
   exit 1
 fi
+require_service_srcdirs "$new" "packaging/obs/_service srcdirs do not both name buildcrab-$new.crate"
 
-# Surfaces can start diverged from the workspace version, so there
-# is no single old version: run the stale check for each distinct
-# surface old, skipping a surface already at the target (its version
-# is the new one, which the surfaces legitimately carry after the
-# bump).
-#
-# The grep is scoped to the release surfaces (root markdown, docs/,
-# completions/, man/, scripts/): the places this repo publishes its
-# own version. It is deliberately not repo-wide. Source, tests and
-# .github/ carry unrelated version strings — a dependency pin, a
-# fixture, an action version — that can equal this repo's version by
-# coincidence, and grepping them would fail a bump on a string that
-# is not a copy of this version at all. The manifests and Cargo.lock
-# are verified directly above, and their other version strings are
-# dependency versions, so they are not grepped either. The man pages
-# and completions are in scope: regenerated above, they must not
-# retain the old stamp.
+# Surfaces can start diverged: stale-check each distinct old.
+# Scope is the release surfaces (root markdown, docs/,
+# completions/, man/, packaging/, scripts/) — where this repo
+# publishes its own version. Source, tests, .github/, manifests
+# and Cargo.lock carry unrelated or directly-verified versions,
+# so grepping them would fail on strings that are not copies.
 check_stale_version() {
   local check_old="$1"
   local check_old_re=${check_old//./\\.}
@@ -442,15 +444,9 @@ check_stale_version() {
   # is tolerated, anything else fails loudly.
   stale_tmp=$(mktemp)
   stale_rc=0
-  # The old version must match as a whole token, not a substring: a
-  # plain -F search also matches longer versions that merely contain
-  # it (a 10.x release contains the 0.x string). The ERE requires a
-  # non-digit, non-dot (or a line edge) before it, so a v-prefixed or
-  # quoted occurrence still matches while the longer one does not.
-  # After it, a dot counts as a boundary only when no digit follows
-  # the dot: a sentence-ending `vX.Y.Z.` is a stale copy, while
-  # `X.Y.Z.1` is a longer version that merely contains the old one.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)" -- ':(glob)*.md' docs completions man scripts >"$stale_tmp" || stale_rc=$?
+  # Whole-token match: a longer version containing the old one
+  # is not a copy; a sentence-ending `vX.Y.Z.` is.
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)" -- ':(glob)*.md' docs completions man packaging scripts >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -473,12 +469,10 @@ check_stale_version() {
     cut -d: -f1 "$stale_tmp" | uniq >&2
     exit 1
   fi
-  # A release-surface filename can carry the old version with no
-  # copy in the content (`docs/buildcrab-X.Y.Z.md`); git grep sees
-  # content only, so the tracked filenames get the same whole-token
-  # check. A filename the prune above already removed from the
-  # worktree is gone, not stale, and is skipped.
-  git ls-files -z -- ':(glob)*.md' docs completions man scripts >"$stale_tmp"
+  # A filename can carry the old version with no content copy;
+  # tracked filenames get the same whole-token check. A pruned
+  # filename is gone, not stale, and is skipped.
+  git ls-files -z -- ':(glob)*.md' docs completions man packaging scripts >"$stale_tmp"
   local filename filename_re stale_name=0
   filename_re="(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)"
   while IFS= read -r -d '' filename; do
@@ -496,9 +490,8 @@ check_stale_version() {
   if [ "$stale_name" -ne 0 ]; then
     exit 1
   fi
-  # Newly generated assets are untracked, so neither git check above
-  # sees them; the flat regular files under man/ and completions/
-  # get the same whole-token check on content and filename directly.
+  # Newly generated assets are untracked, so neither git check
+  # sees them; check their content and filename directly.
   local asset stale_asset=0
   while IFS= read -r -d '' asset; do
     if [[ "$asset" =~ $filename_re ]] \
@@ -518,7 +511,7 @@ check_stale_version() {
 }
 seen_olds=" "
 for check_old in "$old" "$floor_old" "$backends_floor_old" "$core_floor_old" "$locked_old" \
-  "$core_locked_old" "$backends_locked_old" "$scheduler_locked_old"; do
+  "$core_locked_old" "$backends_locked_old" "$scheduler_locked_old" "$service_old"; do
   [ "$check_old" = "$new" ] && continue
   case "$seen_olds" in
     *" $check_old "*) continue ;;

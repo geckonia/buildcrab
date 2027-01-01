@@ -36,9 +36,10 @@ fi
 # Every surface must have the shape owned here, checked before
 # editing: missing/symlinked/non-regular refuses, never written
 # through. Asset dirs are flat regular files only.
+service_file=packaging/obs/_service
 surfaces=(Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml
   crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml
-  Cargo.lock packaging/obs/_service)
+  Cargo.lock "$service_file")
 for surface in "${surfaces[@]}"; do
   if [ -L "$surface" ] || [ ! -f "$surface" ]; then
     echo "refusing to bump: $surface is missing or not a regular file" >&2
@@ -76,9 +77,7 @@ fi
 # Ignored untracked files evade the clean check and rollback
 # cannot restore them: refuse them on every touched surface.
 ignored_surfaces=$(git ls-files --others --ignored --exclude-standard -- \
-  Cargo.toml Cargo.lock crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml man completions packaging)
+  "${surfaces[@]}" man completions packaging)
 if [ -n "$ignored_surfaces" ]; then
   echo "refusing to bump: ignored untracked files on version surfaces:" >&2
   printf '%s\n' "$ignored_surfaces" >&2
@@ -227,7 +226,7 @@ if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$core_locked_old" =~ $semver ]] \
 fi
 
 # One portable tag splitter for both srcdir reads (awk gsub, no GNU sed).
-service_lines() { awk '{ gsub(/<service /, "\n<service "); gsub(/<\/service>/, "\n</service>\n"); gsub(/<param name="srcdir">/, "\n<param name=\"srcdir\">"); print }' packaging/obs/_service; }
+service_lines() { awk '{ gsub(/<service /, "\n<service "); gsub(/<\/service>/, "\n</service>\n"); gsub(/<param name="srcdir">/, "\n<param name=\"srcdir\">"); print }' "$service_file"; }
 # Per-service srcdir count: occurrences in the named block, not lines.
 service_srcdir_count() { # service-name version
   service_lines \
@@ -252,16 +251,16 @@ service_srcdirs=$(service_lines \
   | sed -n 's/.*<param name="srcdir">buildcrab-\([0-9][0-9.]*\)\.crate<\/param>.*/\1/p')
 # Exact srcdir param element only (either quote style, XML
 # whitespace tolerated): lookalikes do not count, variants do.
-srcdir_params=$(grep -o -E "<param[[:space:]]+name[[:space:]]*=[[:space:]]*(\"srcdir\"|'srcdir')([[:space:]]|/|>)" packaging/obs/_service | grep -c . || true)
+srcdir_params=$(grep -o -E "<param[[:space:]]+name[[:space:]]*=[[:space:]]*(\"srcdir\"|'srcdir')([[:space:]]|/|>)" "$service_file" | grep -c . || true)
 service_old=$(printf '%s\n' "$service_srcdirs" | head -1)
 if [ "$srcdir_params" -ne 2 ] \
   || [ "$(printf '%s' "$service_srcdirs" | grep -c . || true)" -ne 2 ] \
   || [ "$(printf '%s\n' "$service_srcdirs" | sort -u | grep -c . || true)" -ne 1 ] \
   || ! [[ "$service_old" =~ $semver ]]; then
-  echo "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (got '$(printf '%s' "$service_srcdirs" | tr '\n' ' ')')" >&2
+  echo "no two matching X.Y.Z srcdir crate names in $service_file (srcdir params=$srcdir_params, got '$(printf '%s' "$service_srcdirs" | tr '\n' ' ')')" >&2
   exit 1
 fi
-require_service_srcdirs "$service_old" "packaging/obs/_service srcdirs are not one per service"
+require_service_srcdirs "$service_old" "$service_file srcdirs are not one per service"
 
 # Numeric X.Y.Z comparison (10# keeps leading zeros decimal); portable,
 # unlike sort -V. version_gt A B succeeds exactly when A > B.
@@ -290,7 +289,7 @@ for surface in "crates/buildcrab/Cargo.toml buildcrab-core floor:$floor_old" \
   "Cargo.lock buildcrab:$locked_old" "Cargo.lock buildcrab-core:$core_locked_old" \
   "Cargo.lock buildcrab-backends:$backends_locked_old" \
   "Cargo.lock buildcrab-scheduler:$scheduler_locked_old" \
-  "packaging/obs/_service srcdir:$service_old"; do
+  "$service_file srcdir:$service_old"; do
   if version_gt "${surface##*:}" "$new"; then
     echo "refusing to downgrade ${surface%:*} from ${surface##*:} to $new" >&2
     exit 1
@@ -299,7 +298,7 @@ done
 
 # Ahead of the manifest, the `_service` names an unpublished crate.
 if version_gt "$service_old" "$old"; then
-  echo "refusing to bump: packaging/obs/_service srcdir $service_old is ahead of the manifest version $old" >&2
+  echo "refusing to bump: $service_file srcdir $service_old is ahead of the manifest version $old" >&2
   exit 1
 fi
 
@@ -328,7 +327,7 @@ subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:s
 subst "s/^\([[:space:]]*buildcrab-backends[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$backends_floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$core_floor_old_re\"/\1\"$new\"/" crates/buildcrab-backends/Cargo.toml
 # Anchored to the full srcdir param, never a bare crate name.
-subst "s|<param name=\"srcdir\">buildcrab-$service_old_re\\.crate</param>|<param name=\"srcdir\">buildcrab-$new.crate</param>|g" packaging/obs/_service
+subst "s|<param name=\"srcdir\">buildcrab-$service_old_re\\.crate</param>|<param name=\"srcdir\">buildcrab-$new.crate</param>|g" "$service_file"
 
 # Updating only the workspace crates moves only their lock
 # entries; anything more is out of scope for a bump.
@@ -360,8 +359,8 @@ backends_toml_diff=$(diff_lines crates/buildcrab-backends/Cargo.toml)
 scheduler_toml_diff=$(diff_lines crates/buildcrab-scheduler/Cargo.toml)
 lock_diff=$(diff_lines Cargo.lock)
 expected_service=0
-[ "$service_old" != "$new" ] && expected_service=$(grep -c -F "<param name=\"srcdir\">buildcrab-$new.crate</param>" packaging/obs/_service || true)
-service_diff=$(diff_lines packaging/obs/_service)
+[ "$service_old" != "$new" ] && expected_service=$(grep -c -F "<param name=\"srcdir\">buildcrab-$new.crate</param>" "$service_file" || true)
+service_diff=$(diff_lines "$service_file")
 # The core manifest carries no version copy, so it must not move at
 # all; anything more is out of scope for a bump.
 if [ "$toml_diff" != "$(printf '1\t1')" ] \
@@ -371,8 +370,8 @@ if [ "$toml_diff" != "$(printf '1\t1')" ] \
   || [ "$scheduler_toml_diff" != "$(printf '0\t0')" ] \
   || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ] \
   || [ "$service_diff" != "$(printf '%s\t%s' "$expected_service" "$expected_service")" ]; then
-  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff packaging/obs/_service=$service_diff):" >&2
-  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service >&2
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff $service_file=$service_diff):" >&2
+  git diff HEAD -- "${surfaces[@]}" >&2
   exit 1
 fi
 
@@ -428,7 +427,7 @@ if ! grep -F -q "\"buildcrab $new\"" man/buildcrab.1; then
   echo "man/buildcrab.1 does not stamp the new version $new" >&2
   exit 1
 fi
-require_service_srcdirs "$new" "packaging/obs/_service srcdirs do not both name buildcrab-$new.crate"
+require_service_srcdirs "$new" "$service_file srcdirs do not both name buildcrab-$new.crate"
 
 # Surfaces can start diverged: stale-check each distinct old.
 # Scope is the release surfaces (root markdown, docs/,

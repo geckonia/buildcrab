@@ -184,6 +184,39 @@ require_fixture_contains() { # NAME FILE FIXED WHAT
   echo "FAIL: $1 (fixture edit did not take: $4 missing from $2)" >&2
   failures=1; return 1
 }
+require_fixture_occurrences() { # NAME FILE FIXED EXPECTED WHAT
+  local actual
+  actual=$(grep -o -F -- "$3" "$2" | grep -c . || true)
+  [ "$actual" -eq "$4" ] && return 0
+  echo "FAIL: $1 (fixture edit did not take: $5 occurs $actual times in $2, expected $4)" >&2
+  failures=1; return 1
+}
+
+# require_service_fixture NAME FILE VENDOR AUDIT [VENDOR_EXTRA]
+# [AUDIT_EXTRA] — every intended srcdir/extra line landed, with
+# multiplicity (identical vendor/audit lines must both be there),
+# so a pass case cannot go vacuous if write_service changes.
+require_service_fixture() {
+  local name="$1" file="$2" intended line other expected
+  intended=()
+  if [ -n "$3" ]; then
+    intended+=("<param name=\"srcdir\">buildcrab-$3.crate</param>")
+  fi
+  if [ -n "$4" ]; then
+    intended+=("<param name=\"srcdir\">buildcrab-$4.crate</param>")
+  fi
+  if [ -n "${5:-}" ]; then intended+=("$5"); fi
+  if [ -n "${6:-}" ]; then intended+=("$6"); fi
+  if [ "${#intended[@]}" -eq 0 ]; then return 0; fi
+  for line in "${intended[@]}"; do
+    expected=0
+    for other in "${intended[@]}"; do
+      if [ "$other" = "$line" ]; then expected=$((expected + 1)); fi
+    done
+    require_fixture_occurrences "$name" "$file" "$line" "$expected" \
+      "_service fixture line" || return 1
+  done
+}
 
 # run_case NAME EXPECT DIR [DIAG] [TARGET] — bump to TARGET
 # (default 9.9.10); fail cases show DIAG, tree stays clean.
@@ -244,7 +277,7 @@ assert_bumped() {
   for page in buildcrab buildcrab-info buildcrab-run; do
     grep -F -q "\"$page $version\"" "$dir/man/$page.1" || { echo "FAIL: man/$page.1 does not stamp $version" >&2; failures=1; return; }
   done
-  [ "$(grep -o -F "buildcrab-$version.crate" "$dir/packaging/obs/_service" | grep -c .)" -eq 2 ] \
+  [ "$(grep -o -F "<param name=\"srcdir\">buildcrab-$version.crate</param>" "$dir/packaging/obs/_service" | grep -c .)" -eq 2 ] \
     || { echo "FAIL: _service srcdirs do not both name buildcrab-$version.crate" >&2; failures=1; return; }
   echo "ok: bumped surfaces carry $version"
 }
@@ -667,9 +700,11 @@ fi
 
 # Every edited surface, ignored and untracked, refuses and its
 # content survives byte for byte.
-for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service; do
+# The edited surfaces, named once for the loops below.
+edited_surfaces=(Cargo.toml crates/buildcrab/Cargo.toml
+  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml
+  crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service)
+for surface in "${edited_surfaces[@]}"; do
   fixture_case "ignored-surface-$(printf '%s' "$surface" | tr '/' '_')"
   printf '%s\n' "$surface" > "$dir/.gitignore"
   (cd "$dir" && git rm -q --cached "$surface" && git add -A \
@@ -715,9 +750,7 @@ fi
 
 # A symlinked surface is never written through; the link target
 # and the link itself both survive the refusal unchanged.
-for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
-  crates/buildcrab-scheduler/Cargo.toml Cargo.lock packaging/obs/_service; do
+for surface in "${edited_surfaces[@]}"; do
   fixture_case "symlink-surface-$(printf '%s' "$surface" | tr '/' '_')"
   target="${TMP}/symlink-target-$(printf '%s' "$surface" | tr '/' '_')"
   cp "$dir/$surface" "$target"
@@ -851,7 +884,7 @@ fi
 service_case() { # NAME V1 V2 EXPECT DIAG
   fixture_case "$1"
   write_service "$dir/packaging/obs/_service" "$2" "$3"
-  require_fixture_value "$1" "$(grep -o 'buildcrab-[0-9.]*\.crate' "$dir/packaging/obs/_service" | tr '\n' ' ')" "buildcrab-$2.crate buildcrab-$3.crate " "packaging/obs/_service srcdirs" || return 0
+  require_service_fixture "$1" "$dir/packaging/obs/_service" "$2" "$3" || return 0
   plant "$dir" "$1"
   run_case "$1" "$4" "$dir" "$5"
   if [ "$4" = pass ]; then
@@ -863,16 +896,20 @@ service_case service-lagging 9.9.8 9.9.8 pass ""
 # lagging floor/lock copies above.
 fixture_case "service-lagging-stale"
 write_service "$dir/packaging/obs/_service" 9.9.8 9.9.8
+require_service_fixture service-lagging-stale \
+  "$dir/packaging/obs/_service" 9.9.8 9.9.8 || true
 printf 'pinned at 9.9.8\n' >> "$dir/README.md"
 plant_run service-lagging-stale fail "old version 9.9.8 still appears in"
 service_case service-ahead 9.9.10 9.9.10 fail "packaging/obs/_service srcdir 9.9.10 is ahead of the manifest version 9.9.9"
 service_case service-ahead-of-target 9.9.11 9.9.11 fail "refusing to downgrade packaging/obs/_service srcdir from 9.9.11 to 9.9.10"
-service_case service-mismatched 9.9.8 9.9.9 fail "no two matching X.Y.Z srcdir crate names in packaging/obs/_service"
+service_case service-mismatched 9.9.8 9.9.9 fail "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=2, got '9.9.8 9.9.9')"
 # service_extra_case NAME VENDOR AUDIT VENDOR_EXTRA
 # AUDIT_EXTRA EXPECT DIAG — _service with extra lines.
 service_extra_case() {
   fixture_case "$1"
   write_service "$dir/packaging/obs/_service" "$2" "$3" "$4" "$5"
+  require_service_fixture "$1" "$dir/packaging/obs/_service" \
+    "$2" "$3" "$4" "$5" || return 0
   plant "$dir" "$1"
   run_case "$1" "$6" "$dir" "$7"
   if [ "$6" = pass ]; then
@@ -886,7 +923,7 @@ service_extra_case service-two-vendor 9.9.9 "" \
 # A third srcdir param is unowned, whatever it names/quoting.
 service_extra_case service-extra-srcdir 9.9.9 9.9.9 "" \
   "<param name='srcdir'>other.tar.zst</param>" fail \
-  "no two matching X.Y.Z srcdir crate names in packaging/obs/_service"
+  "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=3, got '9.9.9 9.9.9')"
 # Whitespace variants of a third srcdir param are still
 # srcdir params: each shape fails closed on its own.
 variant_no=0
@@ -897,20 +934,36 @@ for variant in '<param  name="srcdir">other.tar.zst</param>' \
   variant_no=$((variant_no + 1))
   service_extra_case "service-extra-srcdir-whitespace-${variant_no}" \
     9.9.9 9.9.9 "" "$variant" fail \
-    "no two matching X.Y.Z srcdir crate names in packaging/obs/_service"
+    "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=3, got '9.9.9 9.9.9')"
 done
 # Lookalikes are not srcdir params: a srcdirs param and
 # name="srcdir" in a comment must not inflate the count.
 service_extra_case service-srcdir-lookalikes 9.9.9 9.9.9 \
   '<param name="srcdirs">other.tar.zst</param>' \
   '<!-- name="srcdir" -->' pass ""
+# Owned srcdirs in a variant shape (single-quoted, whitespace
+# around =) count as srcdir params but are not extracted: fail
+# closed, with the element count in the diagnostic.
+service_extra_case service-single-quoted-srcdirs "" "" \
+  "<param name='srcdir'>buildcrab-9.9.9.crate</param>" \
+  "<param name='srcdir'>buildcrab-9.9.9.crate</param>" fail \
+  "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=2, got '')"
+service_extra_case service-whitespace-srcdirs "" "" \
+  '<param name = "srcdir">buildcrab-9.9.9.crate</param>' \
+  '<param name = "srcdir">buildcrab-9.9.9.crate</param>' fail \
+  "no two matching X.Y.Z srcdir crate names in packaging/obs/_service (srcdir params=2, got '')"
 # Minified single-line layout bumps like the pretty one: the
 # same helper output with its newlines collapsed.
 fixture_case "service-minified"
 write_service "$dir/packaging/obs/_service" 9.9.9 9.9.9
+require_service_fixture service-minified \
+  "$dir/packaging/obs/_service" 9.9.9 9.9.9 || true
 tr -d '\n' < "$dir/packaging/obs/_service" > "$dir/packaging/obs/_service.min"
 printf '\n' >> "$dir/packaging/obs/_service.min"
 mv "$dir/packaging/obs/_service.min" "$dir/packaging/obs/_service"
+require_fixture_value service-minified \
+  "$(grep -c . "$dir/packaging/obs/_service" || true)" "1" \
+  "minified _service line count" || true
 plant "$dir" minified
 run_pass service-minified
 missing_case "missing _service fails" packaging/obs/_service

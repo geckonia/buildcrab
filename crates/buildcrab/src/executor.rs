@@ -289,66 +289,6 @@ pub struct RootExecutor {
 #[cfg(unix)]
 const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
 
-/// Ensure `root/rel` exists as a directory, refusing any
-/// symlinked or non-directory component instead of writing
-/// through it. Install scriptlets run before the first build
-/// step and can plant intermediate symlinks (`usr -> /etc`);
-/// every component is checked, not just the final one.
-#[cfg(unix)]
-fn ensure_dir_no_symlink(root: &std::path::Path, rel: &std::path::Path) -> Result<PathBuf, String> {
-    let mut current = root.to_owned();
-    let mut prefix = PathBuf::new();
-    for component in rel.components() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(format!(
-                "build ownership hand-over refuses non-relative path {}",
-                rel.display()
-            ));
-        };
-        current.push(name);
-        prefix.push(name);
-        let created = match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!(
-                    "build ownership hand-over refuses symlinked path {}",
-                    current.display()
-                ));
-            }
-            Ok(metadata) if metadata.is_dir() => false,
-            Ok(_) => {
-                return Err(format!(
-                    "build ownership hand-over refuses non-directory {}",
-                    current.display()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                buildcrab_core::create_dir_capped(&current).map_err(|error| {
-                    format!(
-                        "build ownership hand-over cannot create {}: {error}",
-                        current.display()
-                    )
-                })?;
-                true
-            }
-            Err(error) => {
-                return Err(format!(
-                    "build ownership hand-over cannot stat {}: {error}",
-                    current.display()
-                ));
-            }
-        };
-        buildcrab_core::ensure_root_component_mode(&prefix, &current, created, None).map_err(
-            |error| {
-                format!(
-                    "build ownership hand-over cannot set mode on {}: {error}",
-                    current.display()
-                )
-            },
-        )?;
-    }
-    Ok(current)
-}
-
 /// Refuse a tree whose path from the root crosses a symlink
 /// or a non-directory, or that sits outside the root: the
 /// chown walk must never be redirected out of the root by an
@@ -404,9 +344,21 @@ fn validate_tree_components(root: &std::path::Path, path: &std::path::Path) -> R
 #[cfg(unix)]
 fn prepare_dev_proc_sys(root: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    let dev = ensure_dir_no_symlink(root, std::path::Path::new("dev"))?;
-    let proc = ensure_dir_no_symlink(root, std::path::Path::new("proc"))?;
-    let sys = ensure_dir_no_symlink(root, std::path::Path::new("sys"))?;
+    let dev = crate::fsutil::ensure_dir_no_symlink(
+        root,
+        std::path::Path::new("dev"),
+        crate::fsutil::EnsureDirWording::Ownership,
+    )?;
+    let proc = crate::fsutil::ensure_dir_no_symlink(
+        root,
+        std::path::Path::new("proc"),
+        crate::fsutil::EnsureDirWording::Ownership,
+    )?;
+    let sys = crate::fsutil::ensure_dir_no_symlink(
+        root,
+        std::path::Path::new("sys"),
+        crate::fsutil::EnsureDirWording::Ownership,
+    )?;
     for dir in [&dev, &proc, &sys] {
         // ensure_dir_no_symlink already applied the mode
         // policy (created pins, existing restrictive mode
@@ -1287,9 +1239,12 @@ impl RootExecutor {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let bin = ensure_dir_no_symlink(&self.root, std::path::Path::new("usr/bin")).map_err(
-                |error| ExecutorError::other(format!("dummy sign stub refuses: {error}")),
-            )?;
+            let bin = crate::fsutil::ensure_dir_no_symlink(
+                &self.root,
+                std::path::Path::new("usr/bin"),
+                crate::fsutil::EnsureDirWording::Ownership,
+            )
+            .map_err(|error| ExecutorError::other(format!("dummy sign stub refuses: {error}")))?;
             let sign = bin.join("sign");
             let installed = bin.join("sign_installed");
             for entry in [&sign, &installed] {
@@ -1543,7 +1498,13 @@ impl RootExecutor {
         // marker write out of the root.
         if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
             #[cfg(unix)]
-            if ensure_dir_no_symlink(&self.root, parent).is_err() {
+            if crate::fsutil::ensure_dir_no_symlink(
+                &self.root,
+                parent,
+                crate::fsutil::EnsureDirWording::Ownership,
+            )
+            .is_err()
+            {
                 return;
             }
             #[cfg(not(unix))]
@@ -1817,43 +1778,19 @@ fn own_cgroup_dirs(proc_self_cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
             continue;
         };
         let writable = options.split(',').any(|option| option == "rw");
-        let root = unescape_mountinfo(root);
+        let root = crate::fsutil::unescape_mountinfo(root);
         let Some(relative) = own
             .strip_prefix(root.trim_end_matches('/'))
             .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         else {
             continue;
         };
-        let dir =
-            PathBuf::from(unescape_mountinfo(mount_point)).join(relative.trim_start_matches('/'));
+        let dir = PathBuf::from(crate::fsutil::unescape_mountinfo(mount_point))
+            .join(relative.trim_start_matches('/'));
         candidates.push((root.len(), writable, dir));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     candidates.into_iter().map(|(_, _, dir)| dir).collect()
-}
-
-/// Mountinfo escapes space, tab, newline and backslash
-/// as octal (`\040` and friends) in root and mount
-/// point fields.
-#[cfg(target_os = "linux")]
-fn unescape_mountinfo(field: &str) -> String {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'\\'
-            && let Some(octal) = field.get(index + 1..index + 4)
-            && octal.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
-            && let Ok(value) = u8::from_str_radix(octal, 8)
-        {
-            out.push(value);
-            index += 4;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(not(target_os = "linux"))]

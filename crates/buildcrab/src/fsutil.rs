@@ -1,0 +1,475 @@
+//! Filesystem helpers shared by the CLI surfaces (the OBS
+//! adapter, the executor, and the JSON surface), so the
+//! symlink, atomic-publish, and temporary-name discipline
+//! exists once instead of per surface.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+/// Which surface's error wording [`ensure_dir_no_symlink`]
+/// reports. The judgement is identical; the surfaces name
+/// the refusal differently and callers match on it.
+#[derive(Clone, Copy)]
+pub(crate) enum EnsureDirWording {
+    /// Executor build-ownership hand-over.
+    Ownership,
+    /// OBS layout creation.
+    Layout,
+}
+
+/// Ensure `root/rel` exists as a directory, refusing any
+/// symlinked or non-directory component instead of writing
+/// through it. Every component is checked, not just the
+/// final one: install scriptlets run before the first build
+/// step and can plant intermediate symlinks (`usr -> /etc`).
+/// The root itself is the caller's: an existing root is not
+/// created or judged here.
+pub(crate) fn ensure_dir_no_symlink(
+    root: &Path,
+    rel: &Path,
+    wording: EnsureDirWording,
+) -> Result<PathBuf, String> {
+    let mut current = root.to_owned();
+    let mut prefix = PathBuf::new();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(match wording {
+                EnsureDirWording::Ownership => format!(
+                    "build ownership hand-over refuses non-relative path {}",
+                    rel.display()
+                ),
+                EnsureDirWording::Layout => {
+                    format!("layout path {} is not a plain relative path", rel.display())
+                }
+            });
+        };
+        current.push(name);
+        prefix.push(name);
+        let created = match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(match wording {
+                    EnsureDirWording::Ownership => format!(
+                        "build ownership hand-over refuses symlinked path {}",
+                        current.display()
+                    ),
+                    EnsureDirWording::Layout => format!(
+                        "refusing to write through symlinked path {}",
+                        current.display()
+                    ),
+                });
+            }
+            Ok(metadata) if metadata.is_dir() => false,
+            Ok(_) => {
+                return Err(match wording {
+                    EnsureDirWording::Ownership => format!(
+                        "build ownership hand-over refuses non-directory {}",
+                        current.display()
+                    ),
+                    EnsureDirWording::Layout => {
+                        format!("{} exists and is not a directory", current.display())
+                    }
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                buildcrab_core::create_dir_capped(&current).map_err(|error| match wording {
+                    EnsureDirWording::Ownership => format!(
+                        "build ownership hand-over cannot create {}: {error}",
+                        current.display()
+                    ),
+                    EnsureDirWording::Layout => {
+                        format!("cannot create {}: {error}", current.display())
+                    }
+                })?;
+                true
+            }
+            Err(error) => {
+                return Err(match wording {
+                    EnsureDirWording::Ownership => format!(
+                        "build ownership hand-over cannot stat {}: {error}",
+                        current.display()
+                    ),
+                    EnsureDirWording::Layout => {
+                        format!("cannot stat {}: {error}", current.display())
+                    }
+                });
+            }
+        };
+        buildcrab_core::ensure_root_component_mode(&prefix, &current, created, None).map_err(
+            |error| match wording {
+                EnsureDirWording::Ownership => format!(
+                    "build ownership hand-over cannot set mode on {}: {error}",
+                    current.display()
+                ),
+                EnsureDirWording::Layout => {
+                    format!("cannot set mode on {}: {error}", current.display())
+                }
+            },
+        )?;
+    }
+    Ok(current)
+}
+
+/// How [`atomic_write_with`] judges a pre-existing target.
+pub(crate) enum AtomicTarget<'a> {
+    /// A symlinked, directory, or other non-regular target
+    /// refuses; the rename publish never destroys it.
+    RefuseNonRegular,
+    /// Only a symlinked target refuses, with the caller's
+    /// message; any other name is replaced by the rename.
+    RefuseSymlink(&'a str),
+    /// No target judgement: the rename replaces the target
+    /// name itself and never writes through a symlink at
+    /// the target.
+    ReplaceName,
+}
+
+/// Failure from the writer closure of [`atomic_write_with`].
+pub(crate) enum AtomicWriteError {
+    /// An I/O failure, reported under the caller's error
+    /// prefix.
+    Io(std::io::Error),
+    /// A complete message, reported verbatim.
+    Message(String),
+}
+
+impl From<std::io::Error> for AtomicWriteError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Write `bytes` to `path` atomically: a temporary file in
+/// the same directory, synced and renamed over the target,
+/// so a reader never sees a truncated file and a failed
+/// write leaves the previous file intact. Errors report as
+/// `cannot write <path>: <error>`.
+pub(crate) fn atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    target: AtomicTarget<'_>,
+) -> Result<(), String> {
+    atomic_write_with(
+        path,
+        mode,
+        target,
+        &format!("cannot write {}", path.display()),
+        |file| file.write_all(bytes).map_err(AtomicWriteError::from),
+    )
+}
+
+/// [`atomic_write`] with a streamed writer and a caller
+/// error prefix: `write` fills the temporary file, which
+/// is then mode-pinned (Unix, when `mode` is given),
+/// synced, and renamed over `path`. I/O failures report
+/// as `<error_prefix>: <error>`.
+pub(crate) fn atomic_write_with(
+    path: &Path,
+    mode: Option<u32>,
+    target: AtomicTarget<'_>,
+    error_prefix: &str,
+    write: impl FnOnce(&mut fs::File) -> Result<(), AtomicWriteError>,
+) -> Result<(), String> {
+    match &target {
+        AtomicTarget::RefuseNonRegular => match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to write through symlinked path {}",
+                    path.display()
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!("{} is a directory", path.display()));
+            }
+            // Rename publish must not destroy a FIFO or
+            // other non-regular destination, and a stat
+            // failure is not absence.
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(format!("{} is not a plain file", path.display()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("cannot stat {}: {error}", path.display()));
+            }
+        },
+        AtomicTarget::RefuseSymlink(message) => {
+            if let Ok(metadata) = fs::symlink_metadata(path)
+                && metadata.file_type().is_symlink()
+            {
+                return Err((*message).to_owned());
+            }
+        }
+        AtomicTarget::ReplaceName => {}
+    }
+    let parent = parent_dir(path);
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("{error_prefix}: {error}"))?;
+    write(temp.as_file_mut()).map_err(|error| match error {
+        AtomicWriteError::Io(error) => format!("{error_prefix}: {error}"),
+        AtomicWriteError::Message(message) => message,
+    })?;
+    // Mode before sync: the sync covers the final
+    // metadata as well as the bytes.
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|error| format!("{error_prefix}: {error}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| format!("{error_prefix}: {error}"))?;
+    temp.persist(path)
+        .map_err(|error| format!("{error_prefix}: {}", error.error))?;
+    Ok(())
+}
+
+/// Directory the temporary file is created in: the
+/// target's parent, so the rename stays on one
+/// filesystem, or `.` for a bare file name with no parent
+/// component.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Attempts at an exclusive temporary name before giving
+/// up: a planted name refuses that attempt, never the
+/// write, until the bound is exhausted.
+const TEMP_CREATE_ATTEMPTS: usize = 64;
+
+/// Process-unique temporary name: pid, a process-wide
+/// counter, and the current time in nanoseconds.
+fn temp_name() -> String {
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        ".buildcrab-tmp-{}-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    )
+}
+
+/// Run `create` until it succeeds, retrying only an
+/// already-exists failure (a planted temporary name) up
+/// to [`TEMP_CREATE_ATTEMPTS`] attempts.
+fn create_with_retry<T, E>(
+    mut create: impl FnMut() -> Result<T, E>,
+    exists: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match create() {
+            Ok(value) => return Ok(value),
+            Err(error) if exists(&error) && attempt < TEMP_CREATE_ATTEMPTS => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Create a new temporary file in the pinned directory
+/// `dir`, exclusively and without following a symlink,
+/// mode 0o600. Returns the name created (for the caller's
+/// rename/unlink in the same directory) and the open file.
+/// A planted name retries with a fresh name.
+#[cfg(unix)]
+pub(crate) fn create_exclusive_temp(
+    dir: &std::os::fd::OwnedFd,
+) -> Result<(String, fs::File), rustix::io::Errno> {
+    create_exclusive_temp_with_name(dir, temp_name)
+}
+
+#[cfg(unix)]
+fn create_exclusive_temp_with_name(
+    dir: &std::os::fd::OwnedFd,
+    mut name: impl FnMut() -> String,
+) -> Result<(String, fs::File), rustix::io::Errno> {
+    use rustix::fs::{Mode, OFlags};
+    create_with_retry(
+        || {
+            let temp_name = name();
+            rustix::fs::openat(
+                dir,
+                temp_name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map(|fd| (temp_name, fs::File::from(fd)))
+        },
+        |error| std::io::Error::from(*error).kind() == std::io::ErrorKind::AlreadyExists,
+    )
+}
+
+/// Create a new temporary file in `parent` by path,
+/// exclusively. Returns the path created and the open
+/// file. A planted name retries with a fresh name. The
+/// pinned-directory form is [`create_exclusive_temp`];
+/// this form serves surfaces without a directory
+/// descriptor.
+#[cfg(any(not(unix), test))]
+pub(crate) fn create_exclusive_temp_path(
+    parent: &Path,
+) -> Result<(PathBuf, fs::File), std::io::Error> {
+    create_exclusive_temp_path_with_name(parent, temp_name)
+}
+
+#[cfg(any(not(unix), test))]
+fn create_exclusive_temp_path_with_name(
+    parent: &Path,
+    mut name: impl FnMut() -> String,
+) -> Result<(PathBuf, fs::File), std::io::Error> {
+    create_with_retry(
+        || {
+            let temp = parent.join(name());
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map(|file| (temp, file))
+        },
+        |error| error.kind() == std::io::ErrorKind::AlreadyExists,
+    )
+}
+
+/// Mountinfo escapes space, tab, newline and backslash
+/// as octal (`\040` and friends) in root and mount
+/// point fields. Decoding is byte-preserving: an escaped
+/// UTF-8 sequence decodes to the character it encodes,
+/// never to one character per byte.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && let Some(octal) = field.get(index + 1..index + 4)
+            && octal.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+            && let Ok(value) = u8::from_str_radix(octal, 8)
+        {
+            out.push(value);
+            index += 4;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescape_mountinfo_decodes_escaped_bytes_not_chars() {
+        assert_eq!(unescape_mountinfo("/mnt/my\\040dir"), "/mnt/my dir");
+        assert_eq!(unescape_mountinfo("/a\\011b\\012c\\134d"), "/a\tb\nc\\d");
+        // An escaped UTF-8 sequence is the character it
+        // encodes; decoding byte-as-char would mojibake it.
+        assert_eq!(unescape_mountinfo("/a\\342\\202\\254b"), "/a€b");
+        // Not an octal escape: the text stands.
+        assert_eq!(unescape_mountinfo("/a\\999b"), "/a\\999b");
+        assert_eq!(unescape_mountinfo("/a\\40xb"), "/a\\40xb");
+        assert_eq!(unescape_mountinfo("/a\\"), "/a\\");
+        assert_eq!(unescape_mountinfo("/plain"), "/plain");
+    }
+
+    #[test]
+    fn parent_dir_is_the_targets_directory() {
+        assert_eq!(parent_dir(Path::new("sub/info.json")), Path::new("sub"));
+        assert_eq!(parent_dir(Path::new("/info.json")), Path::new("/"));
+        assert_eq!(parent_dir(Path::new("info.json")), Path::new("."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_temp_retries_a_planted_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("planted"), "planted").unwrap();
+        let fd = rustix::fs::open(
+            dir.path(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let mut names = ["planted", "planted", "fresh"].into_iter();
+        let (name, _file) =
+            create_exclusive_temp_with_name(&fd, || names.next().unwrap().to_owned()).unwrap();
+        assert_eq!(name, "fresh");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("planted")).unwrap(),
+            "planted"
+        );
+        // Exhausting the bound reports the collision and
+        // still never truncates the planted file.
+        let error = create_exclusive_temp_with_name(&fd, || "planted".to_owned()).unwrap_err();
+        assert_eq!(
+            std::io::Error::from(error).kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("planted")).unwrap(),
+            "planted"
+        );
+    }
+
+    #[test]
+    fn exclusive_temp_path_retries_a_planted_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("planted"), "planted").unwrap();
+        let mut names = ["planted", "fresh"].into_iter();
+        let (path, _file) =
+            create_exclusive_temp_path_with_name(dir.path(), || names.next().unwrap().to_owned())
+                .unwrap();
+        assert_eq!(path, dir.path().join("fresh"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("planted")).unwrap(),
+            "planted"
+        );
+        let error =
+            create_exclusive_temp_path_with_name(dir.path(), || "planted".to_owned()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let (generated, _file) = create_exclusive_temp_path(dir.path()).unwrap();
+        assert!(generated.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_target_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "previous").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // RefuseNonRegular and RefuseSymlink leave the
+        // link and its target standing.
+        assert!(atomic_write(&link, b"new", None, AtomicTarget::RefuseNonRegular).is_err());
+        assert_eq!(
+            atomic_write(&link, b"new", None, AtomicTarget::RefuseSymlink("refused"),).unwrap_err(),
+            "refused"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "previous");
+        // ReplaceName replaces the link itself.
+        atomic_write(&link, b"new", None, AtomicTarget::ReplaceName).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "previous");
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}

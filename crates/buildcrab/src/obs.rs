@@ -68,7 +68,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -4134,7 +4134,7 @@ fn write_plain_file_relative(base: &Path, rel: &Path, bytes: &[u8]) -> Result<()
     let path = base.join(rel);
     #[cfg(unix)]
     {
-        use rustix::fs::{AtFlags, Mode, OFlags};
+        use rustix::fs::{AtFlags, Mode};
         use std::io::Write;
         let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
         let Some(dir) = open_dir_relative(base, parent_rel)? else {
@@ -4161,27 +4161,11 @@ fn write_plain_file_relative(base: &Path, rel: &Path, bytes: &[u8]) -> Result<()
                 return Err(format!("cannot stat {}: {error}", path.display()));
             }
         }
-        // Create the temporary file in the opened directory;
-        // the name is process-unique and create-new, so a
-        // planted name refuses instead of being truncated.
-        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temp_name = format!(
-            ".buildcrab-tmp-{}-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        );
-        let fd = rustix::fs::openat(
-            &dir,
-            temp_name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-        let mut temp = fs::File::from(fd);
+        // Create the temporary file in the opened directory,
+        // exclusively: a planted name retries with a fresh
+        // name instead of being truncated.
+        let (temp_name, mut temp) = crate::fsutil::create_exclusive_temp(&dir)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
         // Private while writing; the published mode is
         // set on the descriptor before the rename.
         let written = temp
@@ -4339,30 +4323,14 @@ fn copy_plain_file_relative(
                 return Err(format!("cannot stat {}: {error}", dest_rel.display()));
             }
         }
-        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temp_name = format!(
-            ".buildcrab-tmp-{}-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        );
-        let fd = rustix::fs::openat(
-            &dest_dir,
-            temp_name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|error| {
-            format!(
-                "cannot stage artifact {} to {}: {error}",
-                src_rel.display(),
-                dest_rel.display()
-            )
-        })?;
-        let mut temp = fs::File::from(fd);
+        let (temp_name, mut temp) =
+            crate::fsutil::create_exclusive_temp(&dest_dir).map_err(|error| {
+                format!(
+                    "cannot stage artifact {} to {}: {error}",
+                    src_rel.display(),
+                    dest_rel.display()
+                )
+            })?;
         let copied = (|| -> Result<u64, String> {
             let mut limited = Read::by_ref(&mut source).take(metadata.len() + 1);
             let (copied, digest) =
@@ -4460,24 +4428,15 @@ fn copy_plain_file_relative(
         // on the destination name.
         let dest = base.join(dest_rel);
         let dest_parent = dest.parent().unwrap_or(base);
-        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temp = dest_parent.join(format!(
-            ".buildcrab-tmp-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let (temp, mut temp_file) = crate::fsutil::create_exclusive_temp_path(dest_parent)
+            .map_err(|error| {
+                format!(
+                    "cannot stage artifact {} to {}: {error}",
+                    src_rel.display(),
+                    dest_rel.display()
+                )
+            })?;
         let staged = (|| -> Result<(), String> {
-            let mut temp_file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(|error| {
-                    format!(
-                        "cannot stage artifact {} to {}: {error}",
-                        src_rel.display(),
-                        dest_rel.display()
-                    )
-                })?;
             let mut limited = Read::by_ref(&mut source).take(metadata.len() + 1);
             let (copied, digest) =
                 buildcrab_core::artifacts::copy_hashing_sha256(&mut limited, &mut temp_file)
@@ -4744,53 +4703,15 @@ fn ensure_root_dir(root: &Path) -> Result<(), String> {
 }
 
 /// Ensure `root/rel` exists as a directory, refusing any symlinked
-/// or non-directory component instead of writing through it.
+/// or non-directory component instead of writing through it. The
+/// root itself is created when absent. Created components pin
+/// 0o755; existing components (a restrictive usr/src) keep their
+/// mode, stripped of unsafe bits, never widened. `tmp` takes the
+/// runner's planned 0o1777; with no shm configuration here, no
+/// other component keeps an existing 0o1777.
 fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     ensure_root_dir(root)?;
-    let mut current = root.to_owned();
-    let mut prefix = PathBuf::new();
-    for component in rel.components() {
-        let Component::Normal(name) = component else {
-            return Err(format!(
-                "layout path {} is not a plain relative path",
-                rel.display()
-            ));
-        };
-        current.push(name);
-        prefix.push(name);
-        let created = match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing to write through symlinked path {}",
-                    current.display()
-                ));
-            }
-            Ok(metadata) if metadata.is_dir() => false,
-            Ok(_) => {
-                return Err(format!(
-                    "{} exists and is not a directory",
-                    current.display()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                buildcrab_core::create_dir_capped(&current)
-                    .map_err(|error| format!("cannot create {}: {error}", current.display()))?;
-                true
-            }
-            Err(error) => {
-                return Err(format!("cannot stat {}: {error}", current.display()));
-            }
-        };
-        // Created components pin 0o755; existing components
-        // (a restrictive usr/src) keep their mode, stripped
-        // of unsafe bits, never widened. `tmp` takes the
-        // runner's planned 0o1777; with no shm
-        // configuration here, no other component keeps an
-        // existing 0o1777.
-        buildcrab_core::ensure_root_component_mode(&prefix, &current, created, None)
-            .map_err(|error| format!("cannot set mode on {}: {error}", current.display()))?;
-    }
-    Ok(current)
+    crate::fsutil::ensure_dir_no_symlink(root, rel, crate::fsutil::EnsureDirWording::Layout)
 }
 
 /// Ensure `root/rel` and record every component for chown, so
@@ -4835,53 +4756,12 @@ fn atomic_write_no_symlink_mode(
     bytes: &[u8],
     mode: Option<u32>,
 ) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
-                "refusing to write through symlinked path {}",
-                path.display()
-            ));
-        }
-        Ok(metadata) if metadata.is_dir() => {
-            return Err(format!("{} is a directory", path.display()));
-        }
-        // Rename publish must not destroy a FIFO or other
-        // non-regular destination, and a stat failure is
-        // not absence.
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!("{} is not a plain file", path.display()));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!("cannot stat {}: {error}", path.display()));
-        }
-    }
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    temp.write_all(bytes)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    // Mode before sync: the sync covers the final
-    // metadata as well as the bytes.
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    temp.as_file()
-        .sync_all()
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    temp.persist(path)
-        .map_err(|error| format!("cannot write {}: {}", path.display(), error.error))?;
-    Ok(())
+    crate::fsutil::atomic_write(
+        path,
+        bytes,
+        mode,
+        crate::fsutil::AtomicTarget::RefuseNonRegular,
+    )
 }
 
 /// Remove a file or symlink; a real directory refuses instead of
@@ -5849,33 +5729,11 @@ pub(crate) fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, St
             return Err(malformed());
         }
         entries.push((
-            PathBuf::from(unescape_mountinfo(left_fields[4])),
+            PathBuf::from(crate::fsutil::unescape_mountinfo(left_fields[4])),
             right_fields[2].to_owned(),
         ));
     }
     Ok(entries)
-}
-
-#[cfg(target_os = "linux")]
-fn unescape_mountinfo(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            let octal: String = chars.by_ref().take(3).collect();
-            if octal.len() == 3
-                && let Ok(byte) = u8::from_str_radix(&octal, 8)
-            {
-                out.push(byte as char);
-                continue;
-            }
-            out.push('\\');
-            out.push_str(&octal);
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// The hidepid setting of the `/proc` mount this process
@@ -6636,47 +6494,27 @@ fn copy_typed_rpmcrab(records: &TypedRecords, root: &Path) -> Result<(), String>
             ));
         }
     }
-    match fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
-                "refusing to write typed rpmcrab document through symlinked path {}",
-                target.display()
-            ));
-        }
-        Ok(_) | Err(_) => {}
-    }
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_owned);
-    let mut temp = tempfile::NamedTempFile::new_in(&parent).map_err(|error| {
-        format!(
-            "cannot write typed rpmcrab document {}: {error}",
-            target.display()
-        )
-    })?;
-    let mut input = fs::File::open(&source).map_err(|error| {
-        format!(
-            "cannot read staged rpmcrab document {}: {error}",
-            source.display()
-        )
-    })?;
-    std::io::copy(&mut input, &mut temp)
-        .and_then(|_| temp.as_file().sync_all())
-        .map_err(|error| {
-            format!(
-                "cannot write typed rpmcrab document {}: {error}",
-                target.display()
-            )
-        })?;
-    temp.persist(target).map_err(|error| {
-        format!(
-            "cannot write typed rpmcrab document {}: {}",
-            target.display(),
-            error.error
-        )
-    })?;
-    Ok(())
+    let refusal = format!(
+        "refusing to write typed rpmcrab document through symlinked path {}",
+        target.display()
+    );
+    crate::fsutil::atomic_write_with(
+        target,
+        None,
+        crate::fsutil::AtomicTarget::RefuseSymlink(&refusal),
+        &format!("cannot write typed rpmcrab document {}", target.display()),
+        |temp| {
+            let mut input = fs::File::open(&source).map_err(|error| {
+                crate::fsutil::AtomicWriteError::Message(format!(
+                    "cannot read staged rpmcrab document {}: {error}",
+                    source.display()
+                ))
+            })?;
+            std::io::copy(&mut input, temp)
+                .map(|_| ())
+                .map_err(crate::fsutil::AtomicWriteError::from)
+        },
+    )
 }
 
 fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {

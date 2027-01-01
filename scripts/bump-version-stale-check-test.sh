@@ -132,9 +132,14 @@ plant() {
     && git -c user.name=test -c user.email=test@example.com commit -qm "$msg")
 }
 
+# case_slug NAME — filesystem-safe form of a case name.
+case_slug() {
+  printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'
+}
+
 # fixture_case NAME — fresh fixture in $dir.
 fixture_case() {
-  dir="${TMP}/$1"
+  dir="${TMP}/$(case_slug "$1")"
   make_fixture "$dir"
 }
 
@@ -193,6 +198,11 @@ require_service_fixture() {
   [ -n "$4" ] && intended+=("<param name=\"srcdir\">buildcrab-$4.crate</param>")
   [ -n "${5:-}" ] && intended+=("$5")
   [ -n "${6:-}" ] && intended+=("$6")
+  if [ "${#intended[@]}" -eq 0 ]; then
+    echo "FAIL: $name (fixture edit did not take: no intended _service line to verify)" >&2
+    failures=1
+    return 1
+  fi
   for line in ${intended[@]+"${intended[@]}"}; do
     expected=0
     for other in "${intended[@]}"; do
@@ -207,7 +217,7 @@ require_service_fixture() {
 run_case() {
   local name="$1" expect="$2" dir="$3" diag="${4:-old version 9.9.9 still appears in}" target="${5:-9.9.10}"
   local rc=0 out
-  out="${TMP}/$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_').out"
+  out="${TMP}/$(case_slug "$name").out"
   (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh "$target" >"$out" 2>&1) || rc=$?
   if [ "$expect" = fail ] && [ -n "$(cd "$dir" && git status --porcelain)" ]; then
     echo "FAIL: ${name} (failed bump left the tree dirty)" >&2
@@ -255,7 +265,14 @@ assert_bumped() {
     failures=1
     return
   fi
-  for member in crates/buildcrab crates/buildcrab-core crates/buildcrab-backends crates/buildcrab-scheduler; do grep -F -q 'version.workspace = true' "$dir/$member/Cargo.toml" || { echo "FAIL: $member/Cargo.toml stopped inheriting the workspace version" >&2; failures=1; return; }; done
+  for member in crates/buildcrab crates/buildcrab-core \
+    crates/buildcrab-backends crates/buildcrab-scheduler; do
+    if ! grep -F -q 'version.workspace = true' "$dir/$member/Cargo.toml"; then
+      echo "FAIL: $member/Cargo.toml stopped inheriting the workspace version" >&2
+      failures=1
+      return
+    fi
+  done
   for page in buildcrab buildcrab-info buildcrab-run; do
     grep -F -q "\"$page $version\"" "$dir/man/$page.1" || { echo "FAIL: man/$page.1 does not stamp $version" >&2; failures=1; return; }
   done
@@ -278,7 +295,7 @@ plant_run() {
 
 # run_bump NAME [ARGS...] — bump $dir directly, set $rc/$out.
 run_bump() {
-  rc=0; out="${TMP}/$1.out"; shift
+  rc=0; out="${TMP}/$(case_slug "$1").out"; shift
   (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh "$@" >"$out" 2>&1) || rc=$?
 }
 

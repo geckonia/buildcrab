@@ -615,6 +615,19 @@ pub struct SusetagsDiskUsage {
 }
 
 impl SusetagsDiskUsage {
+    /// The `packages.DU` row as published; validation
+    /// judges this exact string, never a second spelling.
+    fn render(&self) -> String {
+        format!(
+            "{} {} {} {} {}",
+            self.directory,
+            self.size_kib,
+            self.subtree_size_kib,
+            self.file_count,
+            self.subtree_file_count
+        )
+    }
+
     fn validate(&self) -> Result<(), SchedulerError> {
         let dir = &self.directory;
         let shape_ok = dir == "/"
@@ -636,18 +649,7 @@ impl SusetagsDiskUsage {
         }
         // The rendered row is a raw line inside `+Dir:`; it
         // must not spell a marker line.
-        refuse_section_marker(
-            "disk usage directory",
-            &format!(
-                "{} {} {} {} {}",
-                self.directory,
-                self.size_kib,
-                self.subtree_size_kib,
-                self.file_count,
-                self.subtree_file_count
-            ),
-            is_susetags_marker,
-        )?;
+        refuse_section_marker("disk usage directory", &self.render(), is_susetags_marker)?;
         Ok(())
     }
 }
@@ -936,14 +938,8 @@ fn render_susetags(by_name: &BTreeMap<&str, (&Artifact, &SusetagsPackage)>) -> (
         let mut rows: Vec<&SusetagsDiskUsage> = package.disk_usage.iter().collect();
         rows.sort_by(|a, b| a.directory.cmp(&b.directory));
         for row in rows {
-            packages_du.push_str(&format!(
-                "{} {} {} {} {}\n",
-                row.directory,
-                row.size_kib,
-                row.subtree_size_kib,
-                row.file_count,
-                row.subtree_file_count
-            ));
+            packages_du.push_str(&row.render());
+            packages_du.push('\n');
         }
         packages_du.push_str("-Dir:\n");
     }

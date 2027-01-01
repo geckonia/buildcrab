@@ -1028,4 +1028,24 @@ pub(crate) mod tests {
         assert_eq!(records[0].keyword, b"SCHILY.xattr.user.a000000");
         assert_eq!(records[39_999].keyword, b"SCHILY.xattr.user.a039999");
     }
+
+    #[test]
+    fn octal_size_spellings_parse_exactly() {
+        // Leading spaces are skipped, then octal digits
+        // run to a space/NUL terminator or the field end.
+        assert_eq!(parse_octal(b"  17\0"), Some(15));
+        assert_eq!(parse_octal(b"   777 "), Some(511));
+        assert_eq!(parse_octal(b"17"), Some(15));
+        assert_eq!(parse_octal(b"0"), Some(0));
+        // No digits at all is not a number field, whether
+        // the field is empty, all spaces, or terminator
+        // only.
+        assert_eq!(parse_octal(b""), None);
+        assert_eq!(parse_octal(b"    "), None);
+        assert_eq!(parse_octal(b"\0\0"), None);
+        // A digit after the terminator run is a second
+        // number and refuses.
+        assert_eq!(parse_octal(b"17 1"), None);
+        assert_eq!(parse_octal(b"18"), None);
+    }
 }

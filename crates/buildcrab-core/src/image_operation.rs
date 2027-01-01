@@ -27,6 +27,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::archive_names::{
+    MAX_PAX_RECORDS, WrapperNameIndex, judge_pax_plain, judge_wrapper_member_name,
+    pax_numeric_value_plain, pax_timestamp_past_epoch,
+};
 use crate::paths::{
     TempFile, contained_ancestors, contained_dir, contained_path, exclusive_temp_dir,
     exclusive_temp_file, sanitised_bare_join, sanitised_join, set_dir_mode,
@@ -1655,13 +1659,35 @@ fn copy_expanded_bounded(
     out: &mut impl Write,
     limit: u64,
 ) -> Result<u64, String> {
-    let copied =
-        std::io::copy(&mut reader.take(limit + 1), out).map_err(|error| error.to_string())?;
+    let copied = std::io::copy(&mut reader.take(limit.saturating_add(1)), out)
+        .map_err(|error| error.to_string())?;
     if copied > limit {
         return Err(format!(
             "expanded archive exceeds the {limit} byte bound; refusing"
         ));
     }
+    Ok(copied)
+}
+
+/// Copy one archive member into its spool against the
+/// running total: the budget is what remains of `cap`,
+/// and the copied bytes are what the total accounts —
+/// never a declared header or central-directory size,
+/// which a pax `size` record or a deflate stream can
+/// belie in either direction.
+fn copy_member_bounded(
+    reader: impl Read,
+    out: &mut impl Write,
+    total: &mut u64,
+    cap: u64,
+) -> Result<u64, String> {
+    let remaining = cap.saturating_sub(*total);
+    let copied = std::io::copy(&mut reader.take(remaining.saturating_add(1)), out)
+        .map_err(|error| error.to_string())?;
+    if copied > remaining {
+        return Err(format!("members total past the {cap} byte bound"));
+    }
+    *total += copied;
     Ok(copied)
 }
 
@@ -2821,44 +2847,79 @@ fn kiwi_container_postprocess(
 /// sorted bytewise, owners zeroed, directory/file modes
 /// 0755/0644, and member mtimes at the epoch. Member
 /// payloads spool through temporary files, so a large
-/// blob never loads whole.
+/// blob never loads whole. Members judge like the kiwi
+/// wrapper spool: strict bounded relative names (never
+/// lossy-rewritten), duplicate/ancestor conflicts
+/// refuse, member count and total spool bytes bounded,
+/// malformed or sparse pax refuses instead of retarring
+/// a member another extractor reads differently.
 fn retar_pinned(archive: &Path, epoch: u64, owner: Option<(u32, u32)>) -> Result<(), String> {
     let file =
         std::fs::File::open(archive).map_err(|error| io_error("cannot open", archive, &error))?;
     let mut reader = tar::Archive::new(file);
     let tmp = TempDir::new("retar")?;
     let mut members: Vec<(String, bool, PathBuf)> = Vec::new();
+    let mut names = WrapperNameIndex::new();
+    let mut total: u64 = 0;
     let entries = reader
         .entries()
         .map_err(|error| format!("cannot list archive {}: {error}", archive.display()))?;
     for (index, entry) in entries.enumerate() {
         let mut entry =
             entry.map_err(|error| format!("cannot list archive {}: {error}", archive.display()))?;
-        let path = entry
-            .path()
-            .map_err(|error| format!("archive member path: {error}"))?
-            .to_string_lossy()
-            .into_owned();
-        let path = path
-            .strip_prefix("./")
-            .unwrap_or(&path)
-            .trim_end_matches('/')
-            .to_owned();
-        if path.is_empty() || path == "." {
+        let raw = entry.path_bytes().into_owned();
+        if raw.is_empty() || raw == b"." || raw == b"./" {
             continue;
         }
+        let path = judge_wrapper_member_name(&raw).map_err(|class| {
+            format!(
+                "archive {} carries a member that is not judgeable ({class}); refusing",
+                archive.display()
+            )
+        })?;
+        if members.len() >= KIWI_PIN_MEMBER_CAP {
+            return Err(format!(
+                "archive {} carries over {KIWI_PIN_MEMBER_CAP} members; refusing",
+                archive.display()
+            ));
+        }
+        judge_pax_plain(&mut entry).map_err(|refusal| {
+            format!(
+                "archive {} member {path} carries {}; refusing",
+                archive.display(),
+                refusal.reason()
+            )
+        })?;
         let entry_type = entry.header().entry_type();
         let spool = tmp.0.join(index.to_string());
         if entry_type.is_dir() {
+            names.record(&path, true).map_err(|class| {
+                format!(
+                    "archive {} member {path}: {class}; refusing",
+                    archive.display()
+                )
+            })?;
             members.push((path, true, spool));
         } else if entry_type.is_file() {
+            names.record(&path, false).map_err(|class| {
+                format!(
+                    "archive {} member {path}: {class}; refusing",
+                    archive.display()
+                )
+            })?;
             let mut out = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&spool)
                 .map_err(|error| io_error("cannot create", &spool, &error))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|error| format!("cannot read archive member {path}: {error}"))?;
+            copy_member_bounded(&mut entry, &mut out, &mut total, TOOL_FILE_CAP).map_err(
+                |error| {
+                    format!(
+                        "archive {} member {path}: {error}; refusing",
+                        archive.display()
+                    )
+                },
+            )?;
             members.push((path, false, spool));
         } else {
             return Err(format!(
@@ -2871,12 +2932,6 @@ fn retar_pinned(archive: &Path, epoch: u64, owner: Option<(u32, u32)>) -> Result
         return Err(format!("archive {} carries no members", archive.display()));
     }
     members.sort_by(|a, b| a.0.cmp(&b.0));
-    if members.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(format!(
-            "archive {} carries duplicate members; refusing",
-            archive.display()
-        ));
-    }
     let (out_path, out) =
         exclusive_temp_file(archive.parent().unwrap_or(Path::new(".")), "archive")
             .map_err(|error| io_error("cannot create", archive, &error))?;
@@ -3011,9 +3066,6 @@ const KIWI_PIN_JSON_CAP: u64 = 16 * 1024 * 1024;
 /// Member count bound for one archive, wrapper, root
 /// tar, or zip alike.
 const KIWI_PIN_MEMBER_CAP: usize = 2_000_000;
-/// Member name bound, bytes.
-const KIWI_PIN_NAME_CAP: usize = 4096;
-
 /// One checksum-record name, judged the same by every
 /// pin (kiwi archive, productcompose tree, final
 /// top-level): a sums record (`SHA256SUMS`,
@@ -3945,12 +3997,26 @@ fn kiwi_tar_checksum(header: &mut [u8; 512]) {
 }
 
 /// Pin one PAX extended-header payload: timestamp
-/// records clamp to the epoch, uname/gname/comment
+/// records past the epoch clamp to it (pre-epoch
+/// values carry verbatim, as the shared judge admits
+/// them), uname/gname/comment
 /// records drop, every other record carries verbatim
 /// (xattrs, sparse maps, path/linkpath included).
-fn kiwi_pin_pax(payload: &[u8], epoch: u64, label: &str) -> Result<(Vec<u8>, Option<u64>), String> {
+/// Repeated keys refuse like the shared pax judge —
+/// readers resolve them first-record or last-record, so
+/// carrying both pins a layer that reads differently
+/// per reader — and per-member records (path, linkpath,
+/// size) in a global header refuse, since nothing here
+/// applies them to the members they would rename.
+fn kiwi_pin_pax(
+    payload: &[u8],
+    epoch: u64,
+    global: bool,
+    label: &str,
+) -> Result<(Vec<u8>, Option<u64>), String> {
     let mut out = Vec::new();
     let mut size_override = None;
+    let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     let mut rest = payload;
     while !rest.is_empty() {
         let space = rest
@@ -3972,6 +4038,29 @@ fn kiwi_pin_pax(payload: &[u8], epoch: u64, label: &str) -> Result<(Vec<u8>, Opt
         let key = &record[..equals];
         let value = &record[equals + 1..];
         rest = &rest[length..];
+        if seen.len() >= MAX_PAX_RECORDS {
+            return Err(format!("{label}: pax records over the bound; refusing"));
+        }
+        if !seen.insert(key) {
+            return Err(format!(
+                "{label}: repeated pax record key {}; refusing",
+                String::from_utf8_lossy(key)
+            ));
+        }
+        if global && matches!(key, b"path" | b"linkpath" | b"size") {
+            return Err(format!(
+                "{label}: global pax header carries per-member record {}; \
+                 refusing",
+                String::from_utf8_lossy(key)
+            ));
+        }
+        if let Ok(key_text) = std::str::from_utf8(key)
+            && !pax_numeric_value_plain(key_text, value)
+        {
+            return Err(format!(
+                "{label}: unreadable numeric pax record {key_text}; refusing"
+            ));
+        }
         match key {
             b"uname" | b"gname" | b"comment" => continue,
             b"size" => {
@@ -3984,17 +4073,12 @@ fn kiwi_pin_pax(payload: &[u8], epoch: u64, label: &str) -> Result<(Vec<u8>, Opt
                 kiwi_pax_record(&mut out, record);
             }
             b"mtime" | b"atime" | b"ctime" => {
-                let text = std::str::from_utf8(value)
-                    .map_err(|_| format!("{label}: pax timestamp is not text; refusing"))?;
-                let (whole, fraction) = match text.split_once('.') {
-                    Some((whole, fraction)) => (whole, fraction),
-                    None => (text, ""),
-                };
-                let whole: u64 = whole
-                    .parse()
-                    .map_err(|_| format!("{label}: pax timestamp {text:?}; refusing"))?;
-                let over =
-                    whole > epoch || (whole == epoch && fraction.bytes().any(|byte| byte != b'0'));
+                let over = pax_timestamp_past_epoch(value, epoch).ok_or_else(|| {
+                    format!(
+                        "{label}: pax timestamp {:?}; refusing",
+                        String::from_utf8_lossy(value)
+                    )
+                })?;
                 let pinned: Vec<u8> = if over {
                     format!("{key}={epoch}", key = String::from_utf8_lossy(key)).into_bytes()
                 } else {
@@ -4166,7 +4250,7 @@ fn kiwi_pin_root_tar(
             reader
                 .read_exact(&mut padding)
                 .map_err(|error| format!("{label}: truncated pax header: {error}"))?;
-            let (pinned, size_override) = kiwi_pin_pax(&payload, epoch, label)?;
+            let (pinned, size_override) = kiwi_pin_pax(&payload, epoch, typeflag == b'g', label)?;
             kiwi_tar_write_number(&mut header[124..136], pinned.len() as u64);
             kiwi_tar_write_number(&mut header[136..148], mtime.min(epoch));
             header[265..297].fill(0);
@@ -4565,29 +4649,14 @@ impl KiwiWrapper {
     }
 }
 
-/// Judge one wrapper member name: a bounded relative
-/// path of plain components, no escape, no backslash
-/// separator shape.
+/// Judge one wrapper member name through the shared
+/// archive-name judge: a bounded relative path of plain
+/// components, no escape, no backslash separator shape,
+/// strict UTF-8.
 fn kiwi_member_name(raw: &str, label: &str) -> Result<String, String> {
-    let mut name = raw;
-    while let Some(stripped) = name.strip_prefix("./") {
-        name = stripped;
-    }
-    let name = name.trim_end_matches('/');
-    if name.is_empty()
-        || name.len() > KIWI_PIN_NAME_CAP
-        || name.starts_with('/')
-        || name.contains('\\')
-        || name
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return Err(format!(
-            "{label}: archive member {raw:?} is not a bounded relative \
-             member name; refusing"
-        ));
-    }
-    Ok(name.to_owned())
+    judge_wrapper_member_name(raw.as_bytes()).map_err(|class| {
+        format!("{label}: archive member {raw:?} is not judgeable ({class}); refusing")
+    })
 }
 
 /// Spool a container wrapper tar whole, judging
@@ -4605,60 +4674,53 @@ fn kiwi_spool_wrapper(archive: &Path, label: &str) -> Result<KiwiWrapper, String
         counter: 0,
     };
     let mut total: u64 = 0;
+    let mut names = WrapperNameIndex::new();
     let entries = reader
         .entries()
         .map_err(|error| format!("{label}: cannot list archive members: {error}"))?;
     for entry in entries {
         let mut entry =
             entry.map_err(|error| format!("{label}: cannot list archive members: {error}"))?;
-        let raw = entry
-            .path()
-            .map_err(|error| format!("{label}: archive member path: {error}; refusing"))?
-            .to_string_lossy()
-            .into_owned();
-        if raw == "." || raw == "./" {
+        let raw = entry.path_bytes().into_owned();
+        if raw == b"." || raw == b"./" {
             continue;
         }
-        let name = kiwi_member_name(&raw, label)?;
-        if wrapper.files.len() + wrapper.dirs.len() > KIWI_PIN_MEMBER_CAP {
+        let name = judge_wrapper_member_name(&raw).map_err(|class| {
+            format!("{label}: archive member is not judgeable ({class}); refusing")
+        })?;
+        judge_pax_plain(&mut entry).map_err(|refusal| {
+            format!(
+                "{label}: archive member {name} carries {}; refusing",
+                refusal.reason()
+            )
+        })?;
+        if wrapper.files.len() + wrapper.dirs.len() >= KIWI_PIN_MEMBER_CAP {
             return Err(format!(
                 "{label}: archive carries over {KIWI_PIN_MEMBER_CAP} members; refusing"
             ));
         }
         let entry_type = entry.header().entry_type();
+        // The shared name index is the duplicate/ancestor
+        // judge; the maps below only carry the spool for
+        // wrapper rendering, so they insert directly
+        // instead of re-judging duplicates a second way.
         if entry_type.is_dir() {
-            if wrapper.files.contains_key(&name) || !wrapper.dirs.insert(name.clone()) {
-                return Err(format!(
-                    "{label}: archive carries duplicate member {name}; refusing"
-                ));
-            }
+            names
+                .record(&name, true)
+                .map_err(|class| format!("{label}: archive member {name}: {class}; refusing"))?;
+            wrapper.dirs.insert(name);
         } else if entry_type.is_file() {
-            if wrapper.dirs.contains(&name) || wrapper.files.contains_key(&name) {
-                return Err(format!(
-                    "{label}: archive carries duplicate member {name}; refusing"
-                ));
-            }
-            total = total.saturating_add(entry.header().size().unwrap_or(0));
-            if total > TOOL_FILE_CAP {
-                return Err(format!(
-                    "{label}: archive members total past the {TOOL_FILE_CAP} \
-                     byte bound; refusing"
-                ));
-            }
+            names
+                .record(&name, false)
+                .map_err(|class| format!("{label}: archive member {name}: {class}; refusing"))?;
             let spool = wrapper.new_spool()?;
             let mut out = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&spool)
                 .map_err(|error| io_error("cannot create", &spool, &error))?;
-            let copied = std::io::copy(&mut entry.by_ref().take(TOOL_FILE_CAP + 1), &mut out)
-                .map_err(|error| format!("{label}: cannot read member {name}: {error}"))?;
-            if copied > TOOL_FILE_CAP {
-                return Err(format!(
-                    "{label}: member {name} expands past the {TOOL_FILE_CAP} \
-                     byte bound; refusing"
-                ));
-            }
+            copy_member_bounded(&mut entry, &mut out, &mut total, TOOL_FILE_CAP)
+                .map_err(|error| format!("{label}: member {name}: {error}; refusing"))?;
             wrapper.files.insert(name, spool);
         } else {
             return Err(format!(
@@ -5899,7 +5961,7 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
     let tmp = TempDir::new("kiwi-zip")?;
     let mut counter = 0usize;
     let mut members: Vec<ZipMember> = Vec::new();
-    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut names = WrapperNameIndex::new();
     let mut total: u64 = 0;
     for index in 0..reader.len() {
         let mut member = reader
@@ -5910,12 +5972,14 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
             .map_err(|_| format!("{label}: zip member {index} name is not utf-8; refusing"))?;
         let is_dir = name.ends_with('/');
         let judged = kiwi_member_name(&name, label)?;
-        let name = if is_dir { format!("{judged}/") } else { judged };
-        if !seen.insert(name.clone()) {
-            return Err(format!(
-                "{label}: zip carries duplicate member {name}; refusing"
-            ));
-        }
+        let name = if is_dir {
+            format!("{judged}/")
+        } else {
+            judged.clone()
+        };
+        names
+            .record(&judged, is_dir)
+            .map_err(|class| format!("{label}: zip member {name}: {class}; refusing"))?;
         let base = name.rsplit('/').next().unwrap_or(&name);
         if matches!(
             base,
@@ -5947,13 +6011,6 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
                 ));
             }
         }
-        total = total.saturating_add(member.size());
-        if total > TOOL_FILE_CAP {
-            return Err(format!(
-                "{label}: zip members total past the {TOOL_FILE_CAP} byte \
-                 bound; refusing"
-            ));
-        }
         counter += 1;
         let spool = tmp.0.join(format!("member-{counter}"));
         {
@@ -5962,17 +6019,8 @@ fn kiwi_pin_zip(archive: &Path, out: std::fs::File, epoch: u64, label: &str) -> 
                 .create_new(true)
                 .open(&spool)
                 .map_err(|error| io_error("cannot create", &spool, &error))?;
-            let copied = std::io::copy(
-                &mut member.by_ref().take(TOOL_FILE_CAP + 1),
-                &mut spool_file,
-            )
-            .map_err(|error| format!("{label}: cannot read zip member {name}: {error}"))?;
-            if copied > TOOL_FILE_CAP {
-                return Err(format!(
-                    "{label}: zip member {name} expands past the \
-                     {TOOL_FILE_CAP} byte bound; refusing"
-                ));
-            }
+            copy_member_bounded(&mut member, &mut spool_file, &mut total, TOOL_FILE_CAP)
+                .map_err(|error| format!("{label}: zip member {name}: {error}; refusing"))?;
         }
         // Pin member mode deterministically: source
         // system/attributes vary by host (a DOS-made
@@ -9069,6 +9117,16 @@ echo ok
         .unwrap();
         assert_eq!(copied, 1200);
         assert_eq!(out.len(), 1200);
+        // A ceiling limit must not wrap the one-past read
+        // limit to zero and copy nothing.
+        let mut out = Vec::new();
+        let copied = copy_expanded_bounded(
+            flate2::read::MultiGzDecoder::new(archive.as_slice()),
+            &mut out,
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(copied, 1200);
     }
 
     #[test]
@@ -9217,6 +9275,373 @@ echo ok
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn retar_pinned_judges_member_names_and_ancestors() {
+        // The wrapper retar judges like the kiwi wrapper:
+        // non-UTF-8 names refuse instead of lossy-rewriting,
+        // escaping and overlong names refuse, and a file
+        // where a later member needs a directory (or the
+        // reverse) refuses instead of retarring a wrapper
+        // no extractor can land whole.
+        fn write_members(root: &Path, members: &[(&[u8], bool)]) -> PathBuf {
+            let archive = root.join("wrapper.tar");
+            let mut bytes = Vec::new();
+            for (name, directory) in members {
+                if name.len() > 100 {
+                    // GNU longname entry carrying the name.
+                    let mut long = tar::Header::new_gnu();
+                    long.set_entry_type(tar::EntryType::GNULongName);
+                    long.set_size(name.len() as u64 + 1);
+                    long.set_mode(0o644);
+                    long.set_path("././@LongLink").unwrap();
+                    long.set_cksum();
+                    bytes.extend_from_slice(long.as_bytes());
+                    bytes.extend_from_slice(name);
+                    bytes.push(0);
+                    bytes.resize(bytes.len().next_multiple_of(512), 0);
+                }
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(if *directory {
+                    tar::EntryType::Directory
+                } else {
+                    tar::EntryType::Regular
+                });
+                header.set_size(if *directory { 0 } else { 1 });
+                header.set_mode(0o644);
+                // Raw name bytes into the ustar name field:
+                // set_path would refuse the escaping shapes
+                // this test exists to judge.
+                let field = &mut header.as_mut_bytes()[..100];
+                field.fill(0);
+                let take = name.len().min(100);
+                field[..take].copy_from_slice(&name[..take]);
+                header.set_cksum();
+                bytes.extend_from_slice(header.as_bytes());
+                if !directory {
+                    bytes.extend_from_slice(b"x");
+                    bytes.resize(bytes.len().next_multiple_of(512), 0);
+                }
+            }
+            bytes.resize(bytes.len() + 1024, 0);
+            std::fs::write(&archive, bytes).unwrap();
+            archive
+        }
+        let cases: &[&[(&[u8], bool)]] = &[
+            &[(b"a\xff", false)],
+            &[(b"../escape", false)],
+            &[(b"/absolute", false)],
+            &[(b"a", false), (b"a/b", false)],
+            &[(b"a/b", false), (b"a", false)],
+            &[(b"a//b", false)],
+            &[(b"a\\b", false)],
+        ];
+        for (index, members) in cases.iter().enumerate() {
+            let root = temp_root(&format!("retar-judge-{index}"));
+            let archive = write_members(&root, members);
+            let error = retar_pinned(&archive, 1_767_225_600, None).unwrap_err();
+            assert!(!error.is_empty(), "case {index}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Overlong name past the shared member-name bound.
+        let root = temp_root("retar-judge-long");
+        let long = "a/".repeat(2100) + "f";
+        let archive = write_members(&root, &[(long.as_bytes(), false)]);
+        assert!(retar_pinned(&archive, 1_767_225_600, None).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        // Explicit directory over implied ancestor stands.
+        let root = temp_root("retar-judge-ok");
+        let archive = write_members(&root, &[(b"a/b", false), (b"a", true)]);
+        retar_pinned(&archive, 1_767_225_600, None).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn member_spool_accounting_counts_copied_bytes() {
+        // The running total accounts copied bytes against
+        // what remains of the cap, so a member whose
+        // declared size understates its stream (pax size,
+        // deflate expansion) still refuses at the bound.
+        let mut total = 0u64;
+        let mut spool = Vec::new();
+        assert_eq!(
+            copy_member_bounded(&b"123456"[..], &mut spool, &mut total, 10).unwrap(),
+            6
+        );
+        assert_eq!(total, 6);
+        assert!(copy_member_bounded(&b"12345"[..], &mut spool, &mut total, 10).is_err());
+        assert_eq!(total, 6);
+        assert_eq!(
+            copy_member_bounded(&b"1234"[..], &mut spool, &mut total, 10).unwrap(),
+            4
+        );
+        assert_eq!(total, 10);
+        assert!(copy_member_bounded(&b"1"[..], &mut spool, &mut total, 10).is_err());
+        let mut total = 0u64;
+        assert!(copy_member_bounded(&b"12345678901"[..], &mut spool, &mut total, 10).is_err());
+        // A ceiling cap must not wrap the one-past read
+        // limit to zero and spool nothing.
+        let mut total = 0u64;
+        let mut spool = Vec::new();
+        assert_eq!(
+            copy_member_bounded(&b"abc"[..], &mut spool, &mut total, u64::MAX).unwrap(),
+            3
+        );
+        assert_eq!(spool, b"abc");
+    }
+
+    #[test]
+    fn kiwi_wrapper_and_zip_judge_ancestors_both_orders() {
+        // The kiwi tar spool and the zip pin judge
+        // duplicate/ancestor shapes through the shared
+        // wrapper index, in either member order.
+        fn tar_members(root: &Path, members: &[(&str, bool)]) -> PathBuf {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (name, directory) in members {
+                let mut header = tar::Header::new_ustar();
+                header.set_entry_type(if *directory {
+                    tar::EntryType::Directory
+                } else {
+                    tar::EntryType::Regular
+                });
+                header.set_size(if *directory { 0 } else { 1 });
+                header.set_mode(0o644);
+                builder
+                    .append_data(
+                        &mut header,
+                        name,
+                        if *directory { &b""[..] } else { &b"x"[..] },
+                    )
+                    .unwrap();
+            }
+            let archive = root.join("wrapper.tar");
+            std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+            archive
+        }
+        for (index, members) in [
+            &[("a", false), ("a/b", false)][..],
+            &[("a/b", false), ("a", false)][..],
+            &[("a", false), ("a", false)][..],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let root = temp_root(&format!("kiwi-ancestor-{index}"));
+            let archive = tar_members(&root, members);
+            assert!(
+                kiwi_spool_wrapper(&archive, "test").is_err(),
+                "case {index}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let root = temp_root("kiwi-ancestor-ok");
+        let archive = tar_members(&root, &[("a/b", false), ("a", true)]);
+        kiwi_spool_wrapper(&archive, "test").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        fn zip_members(root: &Path, members: &[&str]) -> PathBuf {
+            use std::io::Write as _;
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for name in members {
+                writer
+                    .start_file(
+                        *name,
+                        zip::write::FullFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
+                    .unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+            let archive = root.join("package.zip");
+            std::fs::write(&archive, writer.finish().unwrap().into_inner()).unwrap();
+            archive
+        }
+        for (index, members) in [&["a", "a/b"][..], &["a/b", "a"][..]].iter().enumerate() {
+            let root = temp_root(&format!("zip-ancestor-{index}"));
+            let archive = zip_members(&root, members);
+            let out = std::fs::File::create(root.join("pinned.zip")).unwrap();
+            assert!(
+                kiwi_pin_zip(&archive, out, 1_767_225_600, "test").is_err(),
+                "case {index}"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let root = temp_root("zip-ancestor-ok");
+        let archive = zip_members(&root, &["a/b", "a/"]);
+        let out = std::fs::File::create(root.join("pinned.zip")).unwrap();
+        kiwi_pin_zip(&archive, out, 1_767_225_600, "test").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_tar_pin_refuses_repeated_and_global_pax_records() {
+        // The root-tar rewrite judges pax like the shared
+        // layer: repeated keys refuse instead of pinning
+        // a layer readers resolve differently, and a
+        // global header's per-member records refuse
+        // instead of carrying unapplied.
+        fn pax_payload(records: &[(&str, &str)]) -> Vec<u8> {
+            let mut payload = Vec::new();
+            for (key, value) in records {
+                let body = format!("{key}={value}\n");
+                let mut length = body.len() + 2;
+                loop {
+                    let record = format!("{length} {body}");
+                    if record.len() == length {
+                        payload.extend_from_slice(record.as_bytes());
+                        break;
+                    }
+                    length = record.len();
+                }
+            }
+            payload
+        }
+        fn header(typeflag: u8, size: u64, name: &str) -> [u8; 512] {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            kiwi_tar_write_number(&mut header[100..108], 0o644);
+            kiwi_tar_write_number(&mut header[108..116], 0);
+            kiwi_tar_write_number(&mut header[116..124], 0);
+            kiwi_tar_write_number(&mut header[124..136], size);
+            kiwi_tar_write_number(&mut header[136..148], 0);
+            header[156] = typeflag;
+            header[257..263].copy_from_slice(b"ustar\0");
+            kiwi_tar_checksum(&mut header);
+            header
+        }
+        fn layer(typeflag: u8, records: &[(&str, &str)]) -> Vec<u8> {
+            let payload = pax_payload(records);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&header(typeflag, payload.len() as u64, "pax"));
+            bytes.extend_from_slice(&payload);
+            bytes.resize(bytes.len().next_multiple_of(512), 0);
+            bytes.extend_from_slice(&header(b'0', 1, "a"));
+            bytes.extend_from_slice(b"x");
+            bytes.resize(bytes.len().next_multiple_of(512), 0);
+            bytes.resize(bytes.len() + 1024, 0);
+            bytes
+        }
+        for (index, (typeflag, records)) in [
+            (b'x', &[("path", "clean"), ("path", "../../escape")][..]),
+            (b'x', &[("size", "1"), ("size", "999999999")][..]),
+            (b'g', &[("path", "renamed")][..]),
+            (b'g', &[("size", "999999999")][..]),
+            (b'x', &[("size", "99999999999999999999999999")][..]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bytes = layer(*typeflag, records);
+            let mut pinned = Vec::new();
+            assert!(
+                kiwi_pin_root_tar(&bytes[..], &mut pinned, 1_767_225_600, "test").is_err(),
+                "case {index}"
+            );
+        }
+        let bytes = layer(b'x', &[("path", "a/b"), ("size", "1")]);
+        let mut pinned = Vec::new();
+        kiwi_pin_root_tar(&bytes[..], &mut pinned, 1_767_225_600, "test").unwrap();
+        // Pre-epoch timestamps stand like the shared
+        // judge admits them: never past the epoch bound,
+        // they carry verbatim in per-member and global
+        // headers, including a negative fraction at a
+        // zero epoch.
+        for (typeflag, epoch) in [(b'x', 1_767_225_600u64), (b'g', 1_767_225_600), (b'x', 0)] {
+            let bytes = layer(typeflag, &[("mtime", "-1.5"), ("atime", "-0.5")]);
+            let mut pinned = Vec::new();
+            kiwi_pin_root_tar(&bytes[..], &mut pinned, epoch, "test").unwrap();
+            let pinned = String::from_utf8_lossy(&pinned);
+            assert!(pinned.contains("mtime=-1.5"), "{pinned}");
+            assert!(pinned.contains("atime=-0.5"), "{pinned}");
+        }
+    }
+
+    #[test]
+    fn spool_loops_account_copied_bytes_not_declared_sizes() {
+        // A pax size record carries the member size the
+        // header field understates as zero: retar and the
+        // kiwi spool copy the whole member, accounting
+        // copied bytes. A zip member whose central
+        // directory understates its size refuses mid-copy
+        // instead of spooling past the accounting.
+        fn pax_sized_archive(root: &Path) -> PathBuf {
+            let payload = b"9 size=5\n";
+            let mut bytes = Vec::new();
+            let mut pax = tar::Header::new_ustar();
+            pax.set_entry_type(tar::EntryType::XHeader);
+            pax.set_size(payload.len() as u64);
+            pax.set_mode(0o644);
+            pax.set_path("pax").unwrap();
+            pax.set_cksum();
+            bytes.extend_from_slice(pax.as_bytes());
+            bytes.extend_from_slice(payload);
+            bytes.resize(bytes.len().next_multiple_of(512), 0);
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_path("a").unwrap();
+            header.set_cksum();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(b"hello");
+            bytes.resize(bytes.len().next_multiple_of(512), 0);
+            bytes.resize(bytes.len() + 1024, 0);
+            let archive = root.join("wrapper.tar");
+            std::fs::write(&archive, bytes).unwrap();
+            archive
+        }
+        let root = temp_root("spool-pax-size");
+        let archive = pax_sized_archive(&root);
+        let wrapper = kiwi_spool_wrapper(&archive, "test").unwrap();
+        assert_eq!(
+            std::fs::read(wrapper.files.get("a").unwrap()).unwrap(),
+            b"hello"
+        );
+        drop(wrapper);
+        retar_pinned(&archive, 1_767_225_600, None).unwrap();
+        let file = std::fs::File::open(&archive).unwrap();
+        let mut reader = tar::Archive::new(file);
+        let mut entry = reader.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.header().size().unwrap(), 5);
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"hello");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = temp_root("spool-zip-understated");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "a",
+                zip::write::FullFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        {
+            use std::io::Write as _;
+            writer.write_all(&vec![b'x'; 1000]).unwrap();
+        }
+        let mut bytes = writer.finish().unwrap().into_inner();
+        // Understate the central-directory uncompressed
+        // size: the spool must still copy and account the
+        // whole deflate stream.
+        let central = bytes
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .unwrap();
+        bytes[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
+        let archive = root.join("package.zip");
+        std::fs::write(&archive, bytes).unwrap();
+        // The reader refuses a stream larger than its
+        // declared size mid-copy, so an understated
+        // member cannot spool past the accounting.
+        let pinned_path = root.join("pinned.zip");
+        let out = std::fs::File::create(&pinned_path).unwrap();
+        let error = kiwi_pin_zip(&archive, out, 1_767_225_600, "test").unwrap_err();
+        assert!(error.contains("test: zip member a:"), "{error}");
+        assert!(error.contains("; refusing"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn sbom_failure_preserves_existing_sidecar() {
         let root = temp_root("sbom-preserve");

@@ -10117,14 +10117,27 @@ mod tests {
     fn oversized_rpmlist_refuses_naming_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("rpmlist");
-        fs::write(
-            &list,
-            "x".repeat(usize::try_from(MAX_RPMLIST_BYTES).unwrap() + 1),
-        )
-        .unwrap();
+        // Literal size, not MAX_RPMLIST_BYTES: a fixture
+        // derived from the constant would shrink with it
+        // and stop pinning the cap value.
+        fs::write(&list, "x".repeat(16 * 1024 * 1024 + 1)).unwrap();
         let error = parse_rpmlist(&list, &env(dir.path())).unwrap_err();
         assert!(error.contains("rpmlist"), "{error}");
         assert!(error.contains("byte cap"), "{error}");
+    }
+
+    #[test]
+    fn rpmlist_at_the_cap_is_read_not_cap_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("rpmlist");
+        // A comment line padded to exactly the literal
+        // cap: read whole and parsed, so a cap shrunk
+        // below 16 MiB refuses here instead of passing.
+        let mut text = "#".to_owned();
+        text.push_str(&" ".repeat(16 * 1024 * 1024 - 1));
+        fs::write(&list, text).unwrap();
+        let parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();
+        assert!(parsed.dependencies.is_empty());
     }
 
     #[cfg(unix)]

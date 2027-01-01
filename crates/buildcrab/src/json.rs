@@ -143,6 +143,13 @@ mod tests {
     use super::*;
     use crate::registry;
 
+    /// The request cap as a literal, deliberately not
+    /// `MAX_REQUEST_BYTES`: fixtures derived from the
+    /// production constant would shrink with it and stop
+    /// pinning the cap value. Fixture size and expected
+    /// column both derive from this one expression.
+    const REQUEST_CAP: usize = 16 * 1024 * 1024;
+
     #[test]
     fn info_writes_discovery_json() {
         let dir = tempfile::tempdir().unwrap();
@@ -221,11 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let request = dir.path().join("request.json");
         let verdict = dir.path().join("verdict.json");
-        fs::write(
-            &request,
-            " ".repeat(usize::try_from(MAX_REQUEST_BYTES).unwrap() + 1),
-        )
-        .unwrap();
+        fs::write(&request, " ".repeat(REQUEST_CAP + 1)).unwrap();
         assert_eq!(run_run(&request, &verdict, &registry().unwrap()), 1);
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
@@ -238,11 +241,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let request = dir.path().join("request.json");
         let verdict = dir.path().join("verdict.json");
-        fs::write(
-            &request,
-            " ".repeat(usize::try_from(MAX_REQUEST_BYTES).unwrap()),
-        )
-        .unwrap();
+        fs::write(&request, " ".repeat(REQUEST_CAP)).unwrap();
         assert_eq!(run_run(&request, &verdict, &registry().unwrap()), 1);
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
@@ -253,7 +252,7 @@ mod tests {
         // other failure lacked the cap phrase.
         assert_eq!(
             value["diagnostic"],
-            format!("request is not a JSON object (line 1 column {MAX_REQUEST_BYTES})"),
+            format!("request is not a JSON object (line 1 column {REQUEST_CAP})"),
             "{text}"
         );
     }

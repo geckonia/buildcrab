@@ -2524,6 +2524,13 @@ struct Solver<'a> {
     depreffered_rank: &'a BTreeMap<&'a str, usize>,
     conflict_groups: &'a [Vec<String>],
     candidate_cache: BTreeMap<String, (Vec<Candidate>, bool)>,
+    /// Singleton candidates by rendered expression, beside
+    /// the leaf cache: a `with`/`without` node whose operands
+    /// name no required leaf would otherwise rescan and
+    /// re-sort the whole provider pool on every evaluation,
+    /// and the search-node bound counts obligations, not
+    /// pool work per obligation.
+    singleton_cache: BTreeMap<String, Vec<usize>>,
 }
 
 impl<'a> Solver<'a> {
@@ -2554,7 +2561,16 @@ impl<'a> Solver<'a> {
     /// expression alone: `Prefer`, neither, depreffered,
     /// recipe over repository, highest package EVR, name,
     /// exact arch over `noarch`, then identity.
-    fn singleton_candidates(&self, node: &Node) -> Vec<usize> {
+    fn singleton_candidates(&mut self, node: &Node) -> Vec<usize> {
+        // Rendered form is the expression identity the
+        // search already dedupes branches by; the candidate
+        // set depends only on the expression and the round's
+        // fixed provider pool, so it caches beside the leaf
+        // candidates.
+        let key = node.render();
+        if let Some(cached) = self.singleton_cache.get(&key) {
+            return cached.clone();
+        }
         let mut required_names = Vec::new();
         node.required_leaf_names(&mut required_names);
         let pool: Vec<usize> = if required_names.is_empty() {
@@ -2563,7 +2579,10 @@ impl<'a> Solver<'a> {
             let mut rarest: Option<&Vec<usize>> = None;
             for name in &required_names {
                 match self.providers_by_name.get(name.as_str()) {
-                    None => return Vec::new(),
+                    None => {
+                        self.singleton_cache.insert(key, Vec::new());
+                        return Vec::new();
+                    }
                     Some(indices) => {
                         if rarest.is_none_or(|current| indices.len() < current.len()) {
                             rarest = Some(indices);
@@ -2597,6 +2616,7 @@ impl<'a> Solver<'a> {
                 .then_with(|| (provider(a).arch == "noarch").cmp(&(provider(b).arch == "noarch")))
                 .then_with(|| provider(a).identity().cmp(&provider(b).identity()))
         });
+        self.singleton_cache.insert(key, indices.clone());
         indices
     }
 
@@ -3748,6 +3768,7 @@ pub fn expand(input: &ExpansionInput) -> Result<Expansion, SchedulerError> {
             depreffered_rank: &depreffered_rank,
             conflict_groups: &input.hints.conflict_groups,
             candidate_cache: BTreeMap::new(),
+            singleton_cache: BTreeMap::new(),
         };
         // Requirements no selected set can satisfy are named
         // without searching them, so they never mask a
@@ -3816,4 +3837,84 @@ pub fn expand(input: &ExpansionInput) -> Result<Expansion, SchedulerError> {
         }
     }
     Ok(expansion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singleton_candidates_cache_by_rendered_expression() {
+        let recipe = RecipePackage {
+            id: JobId::new("app").unwrap(),
+            name: "app".to_owned(),
+            evr: "1.0-1".to_owned(),
+            arch: "x86_64".to_owned(),
+            priority: 0,
+            constraints: Constraints::default(),
+            build_requires: Vec::new(),
+            rich_build_requires: Vec::new(),
+            requires: Vec::new(),
+            provides: Vec::new(),
+            conflicts: Vec::new(),
+            rich_conflicts: Vec::new(),
+        };
+        let provider = |name: &str| Provider {
+            name: name.to_owned(),
+            evr: "1.0-1".to_owned(),
+            arch: "x86_64".to_owned(),
+            job: None,
+            provides: Vec::new(),
+            conflicts: Vec::new(),
+            requires: Vec::new(),
+            rich_conflicts: Vec::new(),
+        };
+        let providers = vec![provider("alpha"), provider("beta")];
+        let providers_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let prefer_rank: BTreeMap<&str, usize> = BTreeMap::new();
+        let depreffered_rank: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut solver = Solver {
+            recipe: &recipe,
+            input_arch: "x86_64",
+            providers: &providers,
+            providers_by_name: &providers_by_name,
+            prefer_rank: &prefer_rank,
+            depreffered_rank: &depreffered_rank,
+            conflict_groups: &[],
+            candidate_cache: BTreeMap::new(),
+            singleton_cache: BTreeMap::new(),
+        };
+        // A `with` over a `not` names no required leaf, so
+        // the pool is every provider; both satisfy it alone.
+        let leaf = |name: &str| {
+            Rc::new(Node {
+                kind: NodeKind::Leaf(CapabilityRef::new(name)),
+                substituted_from: BTreeSet::new(),
+            })
+        };
+        let node = Node::composite(
+            NodeKind::With(vec![Rc::new(Node {
+                kind: NodeKind::Not(leaf("gamma")),
+                substituted_from: BTreeSet::new(),
+            })]),
+            &[],
+        );
+        assert_eq!(solver.singleton_candidates(&node), vec![0, 1]);
+        assert_eq!(
+            solver.singleton_cache.get(&node.render()),
+            Some(&vec![0, 1]),
+            "the pool scan is cached under the rendered expression"
+        );
+        // A second, separately built expression with the
+        // same rendering reuses the cached scan.
+        let twin = Node::composite(
+            NodeKind::With(vec![Rc::new(Node {
+                kind: NodeKind::Not(leaf("gamma")),
+                substituted_from: BTreeSet::new(),
+            })]),
+            &[],
+        );
+        assert_eq!(solver.singleton_candidates(&twin), vec![0, 1]);
+        assert_eq!(solver.singleton_cache.len(), 1);
+    }
 }

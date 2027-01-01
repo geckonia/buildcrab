@@ -27,4 +27,4 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-roxmltree = "0.20"
+roxmltree = "0.21"

@@ -163,10 +163,12 @@ fn condition_macros(macros: &MacroSet, arch: &str) -> PrjconfMacros {
         table.mark_unknown("_target_cpu");
     }
     for (name, _) in macros.definitions() {
-        match macros.get(&name) {
-            Some(value) => table.define(&name, value),
-            None if macros.is_defined(&name) => table.mark_unknown(&name),
-            None => table.forget(&name),
+        if let Some(value) = macros.get(&name) {
+            table.define(&name, value);
+        } else if macros.is_defined(&name) {
+            table.mark_unknown(&name);
+        } else {
+            table.forget(&name);
         }
     }
     for name in macros.undefines() {
@@ -292,7 +294,6 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                     }
                     cond.seen_else = true;
                     cond.active = cond.parent_active && !cond.taken;
-                    cond.taken = cond.taken || cond.active;
                 }
                 ConditionalKind::Endif => {
                     check_no_argument(name, rest, line_number)?;

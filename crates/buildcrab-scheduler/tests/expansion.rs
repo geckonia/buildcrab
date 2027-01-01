@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use buildcrab_scheduler::{
     BuildDependency, BuildInfo, CapabilityRef, Constraints, DependencyExpr, ExpansionHints,
     ExpansionInput, JobId, RecipePackage, RepositoryPackage, RichDependency, SchedulerError,
-    Substitute, SubstituteReplacement, UnsatisfiableReason, VersionOp, expand, solve,
+    Substitute, SubstituteReplacement, UnsatisfiableReason, VersionOp, WorkerSpec, dispatch,
+    expand, solve,
 };
 
 fn recipe(id: &str, name: &str, evr: &str, requires: Vec<CapabilityRef>) -> RecipePackage {
@@ -426,7 +427,11 @@ fn bootstrap_and_noarch_recipes_draw_from_the_build_arch() {
     let mut docs = recipe("docs", "docs", "1.0-1", vec![req("gcc")]);
     docs.arch = "noarch".to_owned();
     let expansion = expand(&input(vec![docs], vec![repo("gcc", "13-1")])).unwrap();
-    assert_eq!(expansion.jobs[0].arch, "noarch");
+    assert_eq!(expansion.jobs[0].arch, "x86_64");
+    assert_eq!(
+        expansion.buildinfo[&JobId::new("docs").unwrap()].arch,
+        "noarch"
+    );
     assert_eq!(bdep_names(&expansion, "docs"), vec!["gcc 13-1 x86_64"]);
 }
 
@@ -2056,4 +2061,27 @@ fn duplicate_substitute_last_wins_whole() {
     let expansion = expand(&expansion_input).unwrap();
     assert!(expansion.unsatisfiable.is_empty());
     assert_eq!(bdep_names(&expansion, "app"), Vec::<String>::new());
+}
+
+#[test]
+fn noarch_recipe_job_dispatches_to_build_arch_worker() {
+    let mut docs = recipe("docs.noarch", "docs", "1.0-1", vec![req("gcc")]);
+    docs.arch = "noarch".to_owned();
+    let expansion = expand(&input(vec![docs], vec![repo("gcc", "13.2-1")])).unwrap();
+    assert_eq!(expansion.jobs[0].arch, "x86_64");
+    assert_eq!(
+        expansion.buildinfo[&JobId::new("docs.noarch").unwrap()].arch,
+        "noarch"
+    );
+    let worker = WorkerSpec {
+        id: "w1".to_owned(),
+        arch: "x86_64".to_owned(),
+        capabilities: BTreeSet::new(),
+        memory_mib: 1024,
+        disk_mib: 1024,
+        busy: false,
+    };
+    let plan = dispatch(&expansion.jobs, &[worker]).unwrap();
+    assert_eq!(plan.assignments.len(), 1);
+    assert!(plan.unassigned.is_empty());
 }

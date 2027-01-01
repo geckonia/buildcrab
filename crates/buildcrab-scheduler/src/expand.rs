@@ -3770,7 +3770,11 @@ pub fn expand(input: &ExpansionInput) -> Result<Expansion, SchedulerError> {
                     .collect();
                 expansion.jobs.push(JobSpec {
                     id: recipe.id.clone(),
-                    arch: recipe.arch.clone(),
+                    // Job arch is the build arch a worker must
+                    // declare; a noarch recipe still builds with
+                    // build-arch tools and dependencies. Output
+                    // arch stays on the buildinfo below.
+                    arch: input.arch.clone(),
                     priority: recipe.priority,
                     depends_on,
                     constraints: recipe.constraints.clone(),

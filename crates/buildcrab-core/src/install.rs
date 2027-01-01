@@ -1102,7 +1102,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
 /// build-user declaration beside it refuses instead
 /// of being dropped; an image operation honours the
 /// build user for its spawned tools and published
-/// sidecars. An op beside `host` refuses (its paths are
+/// files. An op beside `host` refuses (its paths are
 /// root-relative); an image operation beside `host` is
 /// the stock host-side shape and passes, and beside an
 /// install phase refuses, where an op install phase
@@ -4457,7 +4457,7 @@ mod tests {
         // bootstrap extraction shape. Both pass.
         assert!(validate_steps(&[image().with_host(true)]).is_ok());
         // The build user beside an image operation is
-        // honoured for its tools and sidecars.
+        // honoured for its tools and published files.
         assert!(validate_steps(&[image().with_run_as(RunAs::BuildUser)]).is_ok());
         assert!(
             InstallPlan::new(vec![Step::install_op(

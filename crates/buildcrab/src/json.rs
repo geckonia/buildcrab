@@ -230,6 +230,19 @@ mod tests {
     }
 
     #[test]
+    fn request_at_the_cap_is_read_not_cap_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = dir.path().join("request.json");
+        let verdict = dir.path().join("verdict.json");
+        fs::write(&request, " ".repeat(16 * 1024 * 1024)).unwrap();
+        assert_eq!(run_run(&request, &verdict, &registry().unwrap()), 1);
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
+        let text = value.to_string();
+        assert!(!text.contains("cap"), "{text}");
+    }
+
+    #[test]
     fn run_always_writes_a_verdict() {
         let dir = tempfile::tempdir().unwrap();
         let registry = registry().unwrap();

@@ -46,7 +46,7 @@ pub use preinstallimage::PreinstallImageBackend;
 pub use productcompose::ProductComposeBackend;
 pub use rpm::RpmBackend;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use buildcrab_core::artifacts::ArtifactSpec;
@@ -200,6 +200,44 @@ pub(crate) fn rpm_closure_install_steps(
         install_steps.push(step);
     }
     Ok(install_steps)
+}
+
+/// How a backend stamps an explicit zero epoch in its
+/// reproducible step environment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZeroEpoch {
+    /// The backend profile at epoch zero, like any other
+    /// declared epoch.
+    Profile,
+    /// `SOURCE_DATE_EPOCH=0` alone, arming no profile.
+    StampOnly,
+}
+
+/// Step environment from a backend's reproducible profile:
+/// the profile at the judged epoch, the backend's
+/// no-epoch environment when no epoch is judged (empty
+/// for most backends; deb stamps its changelog profile),
+/// and the backend's zero-epoch rule. Profile refusal
+/// surfaces as unsupported, naming the profile error.
+pub(crate) fn reproducible_step_env(
+    epoch: Option<u64>,
+    profile: fn(u64) -> Result<BTreeMap<String, String>, buildcrab_core::reproducible::ReproError>,
+    no_epoch: fn() -> BTreeMap<String, String>,
+    zero_epoch: ZeroEpoch,
+) -> Result<BTreeMap<String, StepText>, BackendError> {
+    let env = match epoch {
+        None => no_epoch(),
+        Some(0) if zero_epoch == ZeroEpoch::StampOnly => {
+            BTreeMap::from([("SOURCE_DATE_EPOCH".to_owned(), "0".to_owned())])
+        }
+        Some(epoch) => {
+            profile(epoch).map_err(|error| BackendError::Unsupported(error.to_string()))?
+        }
+    };
+    Ok(env
+        .into_iter()
+        .map(|(key, value)| (key, value.into()))
+        .collect())
 }
 
 /// Typed host-side tar extraction of a staged package or
@@ -2031,6 +2069,81 @@ mod tests {
 
     fn request(arch: &str, distro: &str) -> BuildRequest {
         test_request("recipe", PathBuf::from("."), arch, distro)
+    }
+
+    #[test]
+    fn reproducible_step_env_preserves_backend_epoch_rules() {
+        use buildcrab_core::reproducible::{
+            deb_changelog_profile_environment, deb_profile_environment, kiwi_profile_environment,
+        };
+        let rendered = |env: BTreeMap<String, StepText>| {
+            env.into_iter()
+                .map(|(key, value)| (key, value.resolve("")))
+                .collect::<BTreeMap<String, String>>()
+        };
+        // No judged epoch: the no-epoch environment stands
+        // (empty for kiwi, the changelog profile for deb).
+        assert!(
+            reproducible_step_env(
+                None,
+                kiwi_profile_environment,
+                BTreeMap::new,
+                ZeroEpoch::StampOnly,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            rendered(
+                reproducible_step_env(
+                    None,
+                    deb_profile_environment,
+                    deb_changelog_profile_environment,
+                    ZeroEpoch::Profile,
+                )
+                .unwrap()
+            ),
+            deb_changelog_profile_environment()
+        );
+        // Explicit zero: kiwi stamps the epoch alone, deb
+        // arms its profile at zero.
+        assert_eq!(
+            rendered(
+                reproducible_step_env(
+                    Some(0),
+                    kiwi_profile_environment,
+                    BTreeMap::new,
+                    ZeroEpoch::StampOnly,
+                )
+                .unwrap()
+            ),
+            BTreeMap::from([("SOURCE_DATE_EPOCH".to_owned(), "0".to_owned())])
+        );
+        assert_eq!(
+            rendered(
+                reproducible_step_env(
+                    Some(0),
+                    deb_profile_environment,
+                    deb_changelog_profile_environment,
+                    ZeroEpoch::Profile,
+                )
+                .unwrap()
+            ),
+            deb_profile_environment(0).unwrap()
+        );
+        // A judged epoch arms the profile exactly.
+        assert_eq!(
+            rendered(
+                reproducible_step_env(
+                    Some(1_767_225_600),
+                    kiwi_profile_environment,
+                    BTreeMap::new,
+                    ZeroEpoch::StampOnly,
+                )
+                .unwrap()
+            ),
+            kiwi_profile_environment(1_767_225_600).unwrap()
+        );
     }
 
     #[test]

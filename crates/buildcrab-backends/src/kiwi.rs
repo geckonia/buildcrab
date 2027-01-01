@@ -239,10 +239,11 @@ use buildcrab_core::runner::{RunAs, StepText};
 use super::docker_containerinfo::{ContainerInfo, Repo};
 use super::{
     BuildflagContext, BuildflagPolicy, CONTAINER_REQUEST_FIELDS, ContainerTimestamp,
-    IMAGE_DEPENDENCY_FLAGS, container_timestamp_flag, operation_step, operation_step_as,
+    IMAGE_DEPENDENCY_FLAGS, ZeroEpoch, container_timestamp_flag, operation_step, operation_step_as,
     other_artifact_spec, package_identity, package_summaries_enabled, read_recipe,
-    rpm_install_plan, scm_timestamp, staged_recipe_dir, validate_bare_name, validate_buildflags,
-    validate_distro_settings, validate_image_init, validate_image_plan, workdir,
+    reproducible_step_env, rpm_install_plan, scm_timestamp, staged_recipe_dir, validate_bare_name,
+    validate_buildflags, validate_distro_settings, validate_image_init, validate_image_plan,
+    workdir,
 };
 
 /// The kiwi backend.
@@ -1582,33 +1583,6 @@ fn kiwi_epoch(request: &BuildRequest, recipe: &KiwiRecipe) -> Result<Option<u64>
     }
 }
 
-/// The reproducible profile environment for every plan
-/// step, when an epoch stamps: the canonical build
-/// environment beside `SOURCE_DATE_EPOCH`, so timezone,
-/// locale, hostname, and hash seeds travel with the
-/// epoch instead of leaking ambient host values. An
-/// explicit zero flag pin is the stock stamp alone --
-/// epoch zero arms no profile -- and no epoch stamps
-/// nothing.
-fn reproducible_step_env(
-    epoch: Option<u64>,
-) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
-    match epoch {
-        None => Ok(std::collections::BTreeMap::new()),
-        Some(0) => Ok(std::collections::BTreeMap::from([(
-            "SOURCE_DATE_EPOCH".to_owned(),
-            StepText::literal("0"),
-        )])),
-        Some(epoch) => Ok(
-            buildcrab_core::reproducible::kiwi_profile_environment(epoch)
-                .map_err(|error| unsupported(error.to_string()))?
-                .into_iter()
-                .map(|(key, value)| (key, value.into()))
-                .collect(),
-        ),
-    }
-}
-
 /// The buildtime stamp the containerinfo and SBOM
 /// writers carry: the judged epoch (declared, or a
 /// consumed container-timestamp flag on a container
@@ -1859,7 +1833,12 @@ impl RecipeBackend for KiwiBackend {
         // explicit-zero shapes keep the stock invocation
         // exactly.
         let epoch = kiwi_epoch(request, &recipe)?;
-        let profile_env = reproducible_step_env(epoch)?;
+        let profile_env = reproducible_step_env(
+            epoch,
+            buildcrab_core::reproducible::kiwi_profile_environment,
+            std::collections::BTreeMap::new,
+            ZeroEpoch::StampOnly,
+        )?;
         let profile_armed = matches!(epoch, Some(epoch) if epoch > 0);
         let command = BuildCommand::new_typed("kiwi-ng", args)?;
         let mut step = Step::build("kiwi-ng", command)

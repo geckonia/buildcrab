@@ -123,9 +123,9 @@ use buildcrab_core::runner::RunAs;
 use buildcrab_core::runner::StepText;
 
 use super::{
-    IMAGE_DEPENDENCY_FLAGS, PREINSTALLIMAGE_REQUEST_FIELDS, other_artifact_spec, read_recipe,
-    rpm_install_plan, validate_bare_name, validate_image_init, validate_image_plan,
-    validate_recipe_name, workdir,
+    IMAGE_DEPENDENCY_FLAGS, PREINSTALLIMAGE_REQUEST_FIELDS, ZeroEpoch, other_artifact_spec,
+    read_recipe, reproducible_step_env, rpm_install_plan, validate_bare_name, validate_image_init,
+    validate_image_plan, validate_recipe_name, workdir,
 };
 
 /// The preinstallimage backend.
@@ -772,25 +772,6 @@ fn declaration(request: &BuildRequest, recipe: &PreinstallRecipe) -> Declaration
     }
 }
 
-/// The preinstallimage reproducible profile environment
-/// for the records, tar, info, and compression steps, when an
-/// epoch is declared. Without a declared epoch the map
-/// is empty and no profile is invented.
-fn reproducible_step_env(
-    request: &BuildRequest,
-) -> Result<std::collections::BTreeMap<String, StepText>, BackendError> {
-    match request.source_date_epoch() {
-        Some(epoch) => Ok(
-            buildcrab_core::reproducible::preinstallimage_profile_environment(epoch)
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?
-                .into_iter()
-                .map(|(key, value)| (key, value.into()))
-                .collect(),
-        ),
-        None => Ok(std::collections::BTreeMap::new()),
-    }
-}
-
 impl RecipeBackend for PreinstallImageBackend {
     fn id(&self) -> &'static str {
         "preinstallimage"
@@ -1022,7 +1003,12 @@ impl RecipeBackend for PreinstallImageBackend {
             records_args.push(StepText::literal(*name));
             records_args.push(StepText::literal(*hdrmd5));
         }
-        let profile_env = reproducible_step_env(request)?;
+        let profile_env = reproducible_step_env(
+            request.source_date_epoch(),
+            buildcrab_core::reproducible::preinstallimage_profile_environment,
+            std::collections::BTreeMap::new,
+            ZeroEpoch::Profile,
+        )?;
         let mut records_step = Step::build(
             "preinstallimage-records",
             BuildCommand::new_typed("sh", records_args)?,

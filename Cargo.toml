@@ -9,6 +9,10 @@ rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/geckonia/buildcrab"
 
+[workspace.dependencies]
+opensuse-spec-model = "0.6.1"
+opensuse-source-validator = "0.6.1"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

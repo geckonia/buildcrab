@@ -1430,9 +1430,13 @@ fn susetags_dependency_shape_and_evr_are_judged() {
     let metadata = with_requires(vec![
         dep("(hello or world >= 1:2.0-1)", None, None),
         dep("(hello)", None, None),
+        // A colon inside a bracketed capability name is part
+        // of the name, not a zypp namespace spelling.
+        dep("(perl(Net::FTP) or hello)", None, None),
     ])
     .expect("boolean dependency renders");
     assert!(metadata.packages.contains("(hello or world >= 1:2.0-1)"));
+    assert!(metadata.packages.contains("(perl(Net::FTP) or hello)"));
     assert!(metadata.packages.contains("\n(hello)\n"));
     // A zypp-namespaced capability and a != bound are susetags
     // spellings the rpm grammar does not carry; both render.

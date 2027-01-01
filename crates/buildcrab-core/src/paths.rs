@@ -1230,23 +1230,35 @@ pub fn copy_file_masked(source: &Path, target: &Path, mode: u32) -> io::Result<u
             format!("{} is not a regular file", source.display()),
         ));
     }
+    let mut input = open_source_file(source)?;
+    publish_masked(target, mode, |output| io::copy(&mut input, output))
+}
+
+#[cfg(unix)]
+const SOURCE_OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+/// Open `source` and judge the opened descriptor itself
+/// regular. The non-blocking open keeps a FIFO swapped
+/// in for the checked file from waiting on a writer;
+/// the descriptor is then judged before any read.
+fn open_source_file(source: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
-    let mut input = {
+    let input = {
         use std::os::unix::fs::OpenOptionsExt;
         fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .custom_flags(SOURCE_OPEN_FLAGS)
             .open(source)?
     };
     #[cfg(not(unix))]
-    let mut input = fs::File::open(source)?;
+    let input = fs::File::open(source)?;
     if !input.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", source.display()),
         ));
     }
-    publish_masked(target, mode, |output| io::copy(&mut input, output))
+    Ok(input)
 }
 
 /// Open `source` and verify the opened file itself is a
@@ -1264,25 +1276,7 @@ pub fn copy_file_masked(source: &Path, target: &Path, mode: u32) -> io::Result<u
 /// available, so the bound is the post-open containment
 /// resolution alone.
 pub(crate) fn open_contained_file(source: &Path, root_physical: &Path) -> io::Result<fs::File> {
-    // A non-blocking open keeps a FIFO swapped in for the
-    // checked file from waiting on a writer; the opened
-    // descriptor is then judged regular before any read.
-    #[cfg(unix)]
-    let input = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(source)?
-    };
-    #[cfg(not(unix))]
-    let input = fs::File::open(source)?;
-    if !input.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", source.display()),
-        ));
-    }
+    let input = open_source_file(source)?;
     let resolved = physical_path(source)?;
     if !is_within(&resolved, root_physical) {
         return Err(io::Error::new(
@@ -1298,7 +1292,7 @@ pub(crate) fn open_contained_file(source: &Path, root_physical: &Path) -> io::Re
         use std::os::unix::fs::MetadataExt;
         let opened = input.metadata()?;
         let named = fs::metadata(&resolved)?;
-        if opened.dev() != named.dev() || opened.ino() != named.ino() {
+        if [opened.dev(), opened.ino()] != [named.dev(), named.ino()] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -1366,22 +1360,35 @@ pub(crate) fn hard_link_publish(source: &Path, target: &Path) -> io::Result<bool
     }
     #[cfg(not(unix))]
     {
-        // An existing destination takes the copy
-        // fallback; the masked copy temp-publishes and
-        // rename-replaces it, so a destination already
-        // linking to the source is never truncated
-        // through the shared inode.
-        if fs::symlink_metadata(target).is_ok() {
-            return Ok(false);
+        hard_link_publish_direct(source, target, |from, to| fs::hard_link(from, to))
+    }
+}
+
+/// The non-Unix publish shape, compiled on every
+/// platform so its judgements are unit-tested where
+/// the suite runs: an existing destination takes the
+/// copy fallback (the masked copy temp-publishes and
+/// rename-replaces it, so a destination already
+/// linking to the source is never truncated through
+/// the shared inode), a direct link publishes only
+/// when the name landed plain, and any link failure
+/// is the fallback signal.
+#[cfg_attr(unix, allow(dead_code))]
+fn hard_link_publish_direct(
+    source: &Path,
+    target: &Path,
+    mut link: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    if fs::symlink_metadata(target).is_ok() {
+        return Ok(false);
+    }
+    match link(source, target) {
+        Ok(()) if linked_candidate_is_plain(target) => Ok(true),
+        Ok(()) => {
+            let _ = fs::remove_file(target);
+            Ok(false)
         }
-        match fs::hard_link(source, target) {
-            Ok(()) if linked_candidate_is_plain(target) => Ok(true),
-            Ok(()) => {
-                let _ = fs::remove_file(target);
-                Ok(false)
-            }
-            Err(_) => Ok(false),
-        }
+        Err(_) => Ok(false),
     }
 }
 
@@ -1389,7 +1396,7 @@ pub(crate) fn hard_link_publish(source: &Path, target: &Path) -> io::Result<bool
 fn hard_link_publish_with(
     source: &Path,
     target: &Path,
-    link: impl Fn(&Path, &Path) -> io::Result<()>,
+    mut link: impl FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<bool> {
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
     for _ in 0..64 {
@@ -1474,25 +1481,39 @@ pub fn hard_link_no_replace(source: &Path, target: &Path) -> io::Result<bool> {
     }
     #[cfg(not(unix))]
     {
-        if fs::symlink_metadata(target).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} already exists", target.display()),
-            ));
+        hard_link_no_replace_direct(source, target, |from, to| fs::hard_link(from, to))
+    }
+}
+
+/// The non-Unix no-replace shape, compiled on every
+/// platform so its judgements are unit-tested where
+/// the suite runs: an existing destination refuses,
+/// a direct link publishes only when the name landed
+/// plain, and a destination appearing after the
+/// pre-check is never rename-replaced by the copy
+/// fallback — `AlreadyExists` propagates exactly as
+/// on Unix, any other link failure is the fallback
+/// signal.
+#[cfg_attr(unix, allow(dead_code))]
+fn hard_link_no_replace_direct(
+    source: &Path,
+    target: &Path,
+    mut link: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        ));
+    }
+    match link(source, target) {
+        Ok(()) if linked_candidate_is_plain(target) => Ok(true),
+        Ok(()) => {
+            let _ = fs::remove_file(target);
+            Ok(false)
         }
-        match fs::hard_link(source, target) {
-            Ok(()) if linked_candidate_is_plain(target) => Ok(true),
-            Ok(()) => {
-                let _ = fs::remove_file(target);
-                Ok(false)
-            }
-            // A destination appearing after the pre-check
-            // is never rename-replaced by the copy
-            // fallback: AlreadyExists propagates exactly
-            // as on Unix.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-            Err(_) => Ok(false),
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => Ok(false),
     }
 }
 
@@ -1500,7 +1521,7 @@ pub fn hard_link_no_replace(source: &Path, target: &Path) -> io::Result<bool> {
 fn hard_link_no_replace_with(
     source: &Path,
     target: &Path,
-    link: impl Fn(&Path, &Path) -> io::Result<()>,
+    mut link: impl FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<bool> {
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
     for _ in 0..64 {
@@ -1546,6 +1567,39 @@ fn temp_candidate(parent: &Path) -> PathBuf {
     ))
 }
 
+/// Create the private temp file beside `parent`:
+/// candidate-name collisions retry the next name, any
+/// other creation failure propagates at once, and 64
+/// collisions exhaust as a collision error.
+fn create_publish_temp(parent: &Path) -> io::Result<(PathBuf, fs::File)> {
+    create_publish_temp_with(parent, temp_candidate)
+}
+
+fn create_publish_temp_with(
+    parent: &Path,
+    mut candidate: impl FnMut(&Path) -> PathBuf,
+) -> io::Result<(PathBuf, fs::File)> {
+    for _ in 0..64 {
+        let path = candidate(parent);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "copy temp name collision",
+    ))
+}
+
 fn publish_masked(
     target: &Path,
     mode: u32,
@@ -1578,27 +1632,7 @@ fn publish_masked_with(
         Err(error) => return Err(error),
     }
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
-    let mut temp = None;
-    for _ in 0..64 {
-        let candidate = temp_candidate(parent);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
-            Ok(file) => {
-                temp = Some((candidate, file));
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let (temp_path, mut output) = temp
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "copy temp name collision"))?;
+    let (temp_path, mut output) = create_publish_temp(parent)?;
     let result = (|| -> io::Result<u64> {
         let copied = write(&mut output)?;
         #[cfg(unix)]
@@ -2342,6 +2376,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn contained_copy_verifies_the_opened_file_against_the_tree() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let tree = dir.path().join("tree");
         fs::create_dir(&tree).unwrap();
@@ -2378,6 +2413,41 @@ mod tests {
                 .is_err()
         );
         assert!(!refused.exists());
+        // A FIFO inside the tree refuses at the opened
+        // descriptor instead of blocking the open on a
+        // writer that never comes.
+        let fifo = tree.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let error =
+            copy_contained_file_masked(&fifo, &tree_physical, &refused, |mode| mode & 0o777)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(!refused.exists());
+        // The mode handed to `mode_of` is the opened
+        // file's mode with special bits intact and
+        // nothing added: the caller masks, this layer
+        // derives exactly.
+        let special = tree.join("special.txt");
+        fs::write(&special, "special\n").unwrap();
+        fs::set_permissions(&special, fs::Permissions::from_mode(0o4755)).unwrap();
+        let mut seen = 0;
+        copy_contained_file_masked(&special, &tree_physical, &target, |mode| {
+            seen = mode;
+            mode & 0o777
+        })
+        .unwrap();
+        assert_eq!(seen, 0o4755);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "special\n");
     }
 
     #[cfg(unix)]
@@ -2763,7 +2833,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hard_link_no_replace_retries_collisions_and_rechecks_target() {
-        use std::cell::Cell;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -2771,10 +2840,10 @@ mod tests {
         let target = dir.path().join("target");
         // A candidate-name collision retries the next name
         // and still publishes.
-        let collisions = Cell::new(0);
+        let mut collisions = 0;
         let linked = hard_link_no_replace_with(&source, &target, |from, to| {
-            if to != target.as_path() && collisions.get() == 0 {
-                collisions.set(1);
+            if to != target.as_path() && collisions == 0 {
+                collisions = 1;
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"));
             }
             fs::hard_link(from, to)
@@ -2851,6 +2920,227 @@ mod tests {
         assert!(!linked, "special-bit target must not publish");
         assert!(!target.exists());
         // No temp candidate name leaks on any path.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_publish_retries_collisions_and_exhausts() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, "new").unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "old").unwrap();
+        // A candidate-name collision retries the next
+        // name and still publishes over the destination.
+        let mut collisions = 0;
+        let linked = hard_link_publish_with(&source, &target, |from, to| {
+            if collisions == 0 {
+                collisions = 1;
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"));
+            }
+            fs::hard_link(from, to)
+        })
+        .unwrap();
+        assert!(linked);
+        assert_eq!(
+            fs::metadata(&target).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        // Collisions without end exhaust as a collision
+        // error after 64 candidates, destination standing.
+        let mut attempts = 0;
+        let error = hard_link_publish_with(&source, &target, |_, _| {
+            attempts += 1;
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(attempts, 64);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_direct_shapes_judge_the_landed_name() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, "payload").unwrap();
+        // Publish shape: an existing destination takes
+        // the fallback without any link attempt.
+        let target = dir.path().join("target");
+        fs::write(&target, "old").unwrap();
+        let mut calls = 0;
+        let linked = hard_link_publish_direct(&source, &target, |from, to| {
+            calls += 1;
+            fs::hard_link(from, to)
+        })
+        .unwrap();
+        assert!(!linked);
+        assert_eq!(calls, 0);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        fs::remove_file(&target).unwrap();
+        // A plain landed link publishes as another name
+        // for the source inode.
+        assert!(
+            hard_link_publish_direct(&source, &target, |from, to| { fs::hard_link(from, to) })
+                .unwrap()
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+        fs::remove_file(&target).unwrap();
+        // A non-plain landed name is removed and reads
+        // as fallback, never as a published link.
+        let linked = hard_link_publish_direct(&source, &target, |from, to| {
+            std::os::unix::fs::symlink(from, to)
+        })
+        .unwrap();
+        assert!(!linked, "symlink at target must not publish");
+        assert!(fs::symlink_metadata(&target).is_err());
+        // A link failure is the fallback signal.
+        let linked = hard_link_publish_direct(&source, &target, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "link refused",
+            ))
+        })
+        .unwrap();
+        assert!(!linked);
+        assert!(!target.exists());
+        // A destination appearing at link time is also
+        // the fallback signal in the publish shape —
+        // AlreadyExists propagates only in the
+        // no-replace shape — and the raced destination
+        // stands for the masked-copy fallback.
+        let linked = hard_link_publish_direct(&source, &target, |_, to| {
+            fs::write(to, "raced").unwrap();
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"))
+        })
+        .unwrap();
+        assert!(!linked);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "raced");
+        fs::remove_file(&target).unwrap();
+        // No-replace shape: an existing destination
+        // refuses before any link attempt and stands.
+        fs::write(&target, "old").unwrap();
+        let mut calls = 0;
+        let error = hard_link_no_replace_direct(&source, &target, |from, to| {
+            calls += 1;
+            fs::hard_link(from, to)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(calls, 0);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        fs::remove_file(&target).unwrap();
+        assert!(
+            hard_link_no_replace_direct(&source, &target, |from, to| { fs::hard_link(from, to) })
+                .unwrap()
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+        fs::remove_file(&target).unwrap();
+        let linked = hard_link_no_replace_direct(&source, &target, |from, to| {
+            std::os::unix::fs::symlink(from, to)
+        })
+        .unwrap();
+        assert!(!linked, "symlink at target must not publish");
+        assert!(fs::symlink_metadata(&target).is_err());
+        // A destination appearing at link time
+        // propagates AlreadyExists; any other failure
+        // is the fallback signal.
+        let error = hard_link_no_replace_direct(&source, &target, |_, _| {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        let linked = hard_link_no_replace_direct(&source, &target, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "link refused",
+            ))
+        })
+        .unwrap();
+        assert!(!linked);
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn masked_publish_temp_collisions_and_stat_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A candidate-name collision retries the next
+        // name; the created temp is the fresh name.
+        let taken = dir.path().join("taken");
+        fs::write(&taken, "taken").unwrap();
+        let fresh = dir.path().join("fresh");
+        let mut names = 0;
+        let (path, file) = create_publish_temp_with(dir.path(), |_| {
+            names += 1;
+            if names == 1 {
+                taken.clone()
+            } else {
+                fresh.clone()
+            }
+        })
+        .unwrap();
+        assert_eq!(path, fresh);
+        // The publish temp is private from creation:
+        // mode 0600 before any masked mode is applied.
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(file);
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "taken");
+        // Collisions without end exhaust after 64
+        // candidates as a collision error.
+        let mut attempts = 0;
+        let error = create_publish_temp_with(dir.path(), |_| {
+            attempts += 1;
+            taken.clone()
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(error.to_string().contains("collision"), "{error}");
+        assert_eq!(attempts, 64);
+        // A creation failure other than a collision
+        // propagates as itself at once.
+        let mut attempts = 0;
+        let error = create_publish_temp_with(dir.path(), |_| {
+            attempts += 1;
+            dir.path().join("gone/temp")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert_eq!(attempts, 1);
+        // A destination stat failure other than absence
+        // propagates before anything is written: only
+        // absence or a plain file may be replaced.
+        let overlong = dir.path().join("x".repeat(300));
+        let mut wrote = false;
+        let result = publish_masked_with(
+            &overlong,
+            0o644,
+            |output| {
+                use std::io::Write;
+                wrote = true;
+                output.write_all(b"x")?;
+                Ok(1)
+            },
+            |from, to| fs::rename(from, to),
+        );
+        assert!(result.is_err());
+        assert!(!wrote, "stat failure must precede the write");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 

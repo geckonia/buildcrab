@@ -62,7 +62,10 @@ pub struct Constraints {
 pub struct JobSpec {
     /// Unique id within the graph.
     pub id: JobId,
-    /// Architecture name, opaque to the core.
+    /// Build architecture a worker must declare to take
+    /// this job, opaque to the core. Expansion emits the
+    /// round build arch even for a noarch recipe, whose
+    /// output arch lives on its buildinfo.
     pub arch: String,
     /// Higher dispatches first; ties break by job id.
     #[serde(default)]

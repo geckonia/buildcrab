@@ -522,6 +522,27 @@ mod tests {
             destination_name(&InputSource::Url("not a url".to_owned())),
             None
         );
+        // A bare-slash fragment carries no rename, so the
+        // path's file segment stages; a one-character rename
+        // is a rename, and a rename ending in a slash has no
+        // file segment at all.
+        for (url, name) in [
+            (
+                "https://example.invalid/demo-1.tar.gz#/",
+                Some("demo-1.tar.gz"),
+            ),
+            ("https://example.invalid/demo-1.tar.gz#/a", Some("a")),
+            (
+                "https://example.invalid/demo-1.tar.gz#/renamed.tar.gz/",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                destination_name(&InputSource::Url(url.to_owned())).as_deref(),
+                name,
+                "{url}"
+            );
+        }
     }
 
     #[test]

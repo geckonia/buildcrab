@@ -387,6 +387,37 @@ pub struct RpmmdMetadata {
     pub primary_size_bytes: u64,
 }
 
+/// Whether a parsed rich dependency is a boolean tree over
+/// plain capability leaves: macro-bearing, negated,
+/// depreferred, namespace, locale, split-provides, and
+/// other-provider leaves are recorded grammar this surface
+/// does not judge, never boolean leaves here.
+fn boolean_shape(rich: &RichDependency) -> bool {
+    match rich {
+        RichDependency::Capability(capability) => !capability.name.contains(':'),
+        RichDependency::Group(inner) => boolean_shape(inner),
+        RichDependency::And(sides) | RichDependency::Or(sides) | RichDependency::With(sides) => {
+            sides.iter().all(boolean_shape)
+        }
+        RichDependency::Without(left, right) => boolean_shape(left) && boolean_shape(right),
+        RichDependency::If {
+            required,
+            trigger,
+            else_required,
+        }
+        | RichDependency::Unless {
+            required,
+            trigger,
+            else_required,
+        } => {
+            boolean_shape(required)
+                && boolean_shape(trigger)
+                && else_required.as_deref().is_none_or(boolean_shape)
+        }
+        _ => false,
+    }
+}
+
 /// Dependency name as it rides in an `rpm:entry` `name` attribute,
 /// judged by the shared spec-model grammar; returns whether the
 /// name is a boolean expression. Spaces are allowed only where rpm
@@ -454,7 +485,9 @@ fn validate_dependency_name(section: &'static str, value: &str) -> Result<bool, 
         // A boolean tree is carried only in its canonical
         // spelling, so what renders is what was judged.
         Some(parsed)
-            if !matches!(parsed, RichDependency::Capability(_)) && parsed.to_string() == value =>
+            if !matches!(parsed, RichDependency::Capability(_))
+                && boolean_shape(&parsed)
+                && parsed.to_string() == value =>
         {
             Ok(true)
         }

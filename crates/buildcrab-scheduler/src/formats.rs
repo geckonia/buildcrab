@@ -395,6 +395,37 @@ pub struct SusetagsDependency {
     pub evr: Option<String>,
 }
 
+/// Whether a parsed rich dependency is a boolean tree over
+/// plain capability leaves: macro-bearing, negated,
+/// depreferred, namespace, locale, split-provides, and
+/// other-provider leaves are recorded grammar this surface
+/// does not judge, never boolean leaves here.
+fn boolean_shape(rich: &RichDependency) -> bool {
+    match rich {
+        RichDependency::Capability(capability) => !capability.name.contains(':'),
+        RichDependency::Group(inner) => boolean_shape(inner),
+        RichDependency::And(sides) | RichDependency::Or(sides) | RichDependency::With(sides) => {
+            sides.iter().all(boolean_shape)
+        }
+        RichDependency::Without(left, right) => boolean_shape(left) && boolean_shape(right),
+        RichDependency::If {
+            required,
+            trigger,
+            else_required,
+        }
+        | RichDependency::Unless {
+            required,
+            trigger,
+            else_required,
+        } => {
+            boolean_shape(required)
+                && boolean_shape(trigger)
+                && else_required.as_deref().is_none_or(boolean_shape)
+        }
+        _ => false,
+    }
+}
+
 impl SusetagsDependency {
     fn validate(&self, section: &'static str) -> Result<(), SchedulerError> {
         if self.name.is_empty() {
@@ -436,7 +467,7 @@ impl SusetagsDependency {
             // so padded or respaced expressions are refused
             // rather than rendered as a second spelling.
             return match RichDependency::parse(&self.name) {
-                Some(parsed) if parsed.to_string() == self.name => Ok(()),
+                Some(parsed) if boolean_shape(&parsed) && parsed.to_string() == self.name => Ok(()),
                 _ => Err(invalid(
                     "dependency name",
                     "must be a boolean dependency expression in canonical spelling",

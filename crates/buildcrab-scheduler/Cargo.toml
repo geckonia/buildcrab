@@ -12,7 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
-opensuse-spec-model = "0.5.11"
+opensuse-spec-model = "0.6.1"
 quick-xml = "0.43"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

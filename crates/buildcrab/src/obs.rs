@@ -10120,7 +10120,7 @@ mod tests {
         fs::write(&list, "x".repeat(16 * 1024 * 1024 + 1)).unwrap();
         let error = parse_rpmlist(&list, &env(dir.path())).unwrap_err();
         assert!(error.contains("rpmlist"), "{error}");
-        assert!(error.contains("cap"), "{error}");
+        assert!(error.contains("byte cap"), "{error}");
     }
 
     #[cfg(unix)]
@@ -15422,7 +15422,7 @@ mod tests {
         .unwrap();
         let error = sbom_config_travels("kiwi", &distro, &view, &recipe, "x86_64").unwrap_err();
         assert!(error.contains("kiwi recipe"), "{error}");
-        assert!(error.contains("cap"), "{error}");
+        assert!(error.contains("byte cap"), "{error}");
     }
 
     #[test]

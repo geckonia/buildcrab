@@ -226,7 +226,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
         let text = value.to_string();
-        assert!(text.contains("cap"), "{text}");
+        assert!(text.contains("byte cap"), "{text}");
     }
 
     #[test]
@@ -239,7 +239,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&verdict).unwrap()).unwrap();
         let text = value.to_string();
-        assert!(!text.contains("cap"), "{text}");
+        assert!(!text.contains("byte cap"), "{text}");
     }
 
     #[test]

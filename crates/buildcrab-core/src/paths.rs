@@ -1696,6 +1696,26 @@ fn publish_masked_with(
 mod tests {
     use super::*;
 
+    // Create a FIFO through the mkfifo syscall itself:
+    // no external binary, so no PATH dependency in the
+    // unit suite. rustix is the safe wrapper (unsafe is
+    // forbidden workspace-wide) and named_path gives the
+    // same spelling the no-follow opens use.
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) -> io::Result<()> {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            named_path(path),
+            rustix::fs::Mode::RUSR
+                | rustix::fs::Mode::WUSR
+                | rustix::fs::Mode::RGRP
+                | rustix::fs::Mode::WGRP
+                | rustix::fs::Mode::ROTH
+                | rustix::fs::Mode::WOTH,
+        )
+        .map_err(io::Error::from)
+    }
+
     #[cfg(unix)]
     #[test]
     fn hard_link_publish_replaces_only_on_success() {
@@ -1763,13 +1783,7 @@ mod tests {
                 .is_symlink()
         );
         let fifo_dest = dir.path().join("fifo-dest");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo_dest)
-                .status()
-                .unwrap()
-                .success()
-        );
+        make_fifo(&fifo_dest).unwrap();
         assert!(copy_file_masked(&source, &fifo_dest, 0o644).is_err());
         assert!(!fs::symlink_metadata(&fifo_dest).unwrap().is_file());
     }
@@ -2509,13 +2523,7 @@ mod tests {
         // Non-regular sources (direct or through a link)
         // refuse before open instead of blocking on a FIFO.
         let fifo = dir.path().join("fifo-source");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        make_fifo(&fifo).unwrap();
         assert!(copy_file_masked(&fifo, &dir.path().join("fifo-copy"), 0o644).is_err());
         let fifo_link = dir.path().join("fifo-link");
         std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
@@ -2715,15 +2723,8 @@ mod tests {
         .unwrap();
         assert!(!linked, "special-bit candidate must not publish");
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
-        let linked = hard_link_publish_with(&source, &target, |_, candidate| {
-            let status = std::process::Command::new("mkfifo")
-                .arg(candidate)
-                .status()
-                .map_err(io::Error::other)?;
-            assert!(status.success(), "mkfifo must create the candidate");
-            Ok(())
-        })
-        .unwrap();
+        let linked =
+            hard_link_publish_with(&source, &target, |_, candidate| make_fifo(candidate)).unwrap();
         assert!(!linked, "non-regular candidate must not publish");
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         // No temp candidate name leaks on any rejection.
@@ -2831,13 +2832,7 @@ mod tests {
         assert!(!hard_link_no_replace(&link, &link_target).unwrap());
         assert!(!link_target.exists());
         let fifo = dir.path().join("fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        make_fifo(&fifo).unwrap();
         let fifo_target = dir.path().join("fifo-target");
         assert!(!hard_link_no_replace(&fifo, &fifo_target).unwrap());
         assert!(!fifo_target.exists());
@@ -3197,13 +3192,7 @@ mod tests {
         );
         assert_eq!(mode_of(&file), 0o777);
         let fifo = dir.path().join("fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        make_fifo(&fifo).unwrap();
         assert_eq!(
             sanitize_dir_mode(&fifo).unwrap_err().kind(),
             io::ErrorKind::NotADirectory
@@ -3707,13 +3696,7 @@ mod tests {
         // instead of blocking the open waiting for a
         // writer.
         let fifo = dir.path().join("fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        make_fifo(&fifo).unwrap();
         fs::set_permissions(&fifo, fs::Permissions::from_mode(0o644)).unwrap();
         set_file_mode_no_follow(&fifo, 0o600).unwrap();
         assert_eq!(mode_of(&fifo), 0o600);

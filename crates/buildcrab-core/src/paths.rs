@@ -3669,4 +3669,114 @@ mod tests {
             )
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_setting_pins_exact_modes_and_refusals() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode_of =
+            |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+        // A readable plain file takes exactly the asked
+        // mode, in both directions.
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        set_file_mode_no_follow(&file, 0o600).unwrap();
+        assert_eq!(mode_of(&file), 0o600);
+        set_file_mode_no_follow(&file, 0o644).unwrap();
+        assert_eq!(mode_of(&file), 0o644);
+        // A directory is refused even at its own mode:
+        // the already-correct no-op never applies to a
+        // non-file.
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            set_file_mode_no_follow(&sub, 0o755).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // An unreadable file already at the asked mode is
+        // a no-op success: no open is attempted, so no
+        // platform without a path handle can refuse it.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        set_file_mode_no_follow(&file, 0o000).unwrap();
+        assert_eq!(mode_of(&file), 0o000);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        // A FIFO chmods through the non-blocking handle
+        // instead of blocking the open waiting for a
+        // writer.
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::set_permissions(&fifo, fs::Permissions::from_mode(0o644)).unwrap();
+        set_file_mode_no_follow(&fifo, 0o600).unwrap();
+        assert_eq!(mode_of(&fifo), 0o600);
+        // A socket cannot be opened or pinned: the open
+        // failure propagates as itself, never rewritten
+        // as the unreadable-child unsupported refusal.
+        let socket = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            set_file_mode_no_follow(&socket, 0o700).unwrap();
+            assert_eq!(mode_of(&socket), 0o700, "socket pinned by path handle");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let error = set_file_mode_no_follow(&socket, 0o700).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+            assert_eq!(mode_of(&socket), 0o755, "socket mode untouched");
+        }
+        // The path-handle fallback refuses a final symlink
+        // with the loop error itself, not the unsupported
+        // unreadable-child refusal.
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o2777)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = chmod_via_path_handle(&link, 0o755, false, true, &fs::metadata(&real).unwrap())
+            .unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+        assert_eq!(mode_of(&real), 0o2777, "no chmod through the link");
+        // An exec-only directory pins through the fallback
+        // handle on every Unix: search permission is
+        // enough to hold the inode.
+        let exec_only = dir.path().join("exec-only");
+        fs::create_dir(&exec_only).unwrap();
+        fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o100)).unwrap();
+        chmod_via_path_handle(
+            &exec_only,
+            0o755,
+            false,
+            true,
+            &fs::metadata(&exec_only).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mode_of(&exec_only), 0o755);
+        // The fallback directory shape refuses a plain
+        // file instead of chmodding it as a directory.
+        assert!(
+            chmod_via_path_handle(&file, 0o600, false, true, &fs::metadata(&file).unwrap())
+                .is_err()
+        );
+        assert_eq!(mode_of(&file), 0o644, "file not chmodded as directory");
+        // An existing root component without a read bit
+        // still sanitizes exactly: group/other write and
+        // special bits strip, the restrictive owner bits
+        // stay.
+        let component = dir.path().join("component");
+        fs::create_dir(&component).unwrap();
+        fs::set_permissions(&component, fs::Permissions::from_mode(0o120)).unwrap();
+        ensure_root_component_mode(Path::new("etc"), &component, false, None).unwrap();
+        assert_eq!(mode_of(&component), 0o100);
+        fs::set_permissions(&component, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }

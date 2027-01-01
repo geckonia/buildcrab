@@ -1195,6 +1195,8 @@ mod tests {
         let file = std::fs::File::create(path).unwrap();
         let mut builder = tar::Builder::new(file);
         let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
         header.set_entry_type(tar::EntryType::Regular);
         header.set_size(1);
         header.set_mode(0o644);

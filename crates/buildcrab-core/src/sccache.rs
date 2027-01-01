@@ -1446,6 +1446,8 @@ mod tests {
         let mut builder = tar::Builder::new(file);
         for (name, kind, data) in entries {
             let mut header = tar::Header::new_gnu();
+            header.set_uid(0);
+            header.set_gid(0);
             header.set_entry_type(*kind);
             header.set_size(data.len() as u64);
             header.set_mode(if *kind == tar::EntryType::Directory {
@@ -1584,6 +1586,8 @@ mod tests {
             let file_handle = std::fs::File::create(&path).unwrap();
             let mut builder = tar::Builder::new(file_handle);
             let mut header = tar::Header::new_gnu();
+            header.set_uid(0);
+            header.set_gid(0);
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(1);
             header.set_mode(0o644);
@@ -1606,6 +1610,8 @@ mod tests {
         let file_handle = std::fs::File::create(&path).unwrap();
         let mut builder = tar::Builder::new(file_handle);
         let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
         header.set_entry_type(tar::EntryType::Regular);
         header.set_size(1);
         header.set_mode(0o644);
@@ -1618,6 +1624,8 @@ mod tests {
         let file_handle = std::fs::File::create(&path).unwrap();
         let mut builder = tar::Builder::new(file_handle);
         let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
         header.set_entry_type(tar::EntryType::Directory);
         header.set_size(0);
         header.set_mode(0o555);
@@ -1640,6 +1648,8 @@ mod tests {
         let mut builder = tar::Builder::new(file);
         for index in 0..256 {
             let mut header = tar::Header::new_gnu();
+            header.set_uid(0);
+            header.set_gid(0);
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(1);
             header.set_mode(0o644);
@@ -1648,6 +1658,8 @@ mod tests {
                 .unwrap();
         }
         let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
         header.set_entry_type(tar::EntryType::Directory);
         header.set_size(0);
         header.set_mode(0o755);
@@ -1672,6 +1684,8 @@ mod tests {
         let mut builder = tar::Builder::new(file);
         for index in 0..600 {
             let mut header = tar::Header::new_gnu();
+            header.set_uid(0);
+            header.set_gid(0);
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(1);
             header.set_mode(0o644);
@@ -3069,7 +3083,10 @@ mod tests {
         let path = dir.path().join("malformed-pax.tar");
         std::fs::write(&path, bytes).unwrap();
         let error = validate_archive(&path).unwrap_err();
-        assert!(error.to_string().contains("cannot be judged"), "{error}");
+        assert!(
+            error.to_string().contains("malformed pax record"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3103,6 +3120,8 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         let mut builder = tar::Builder::new(file);
         let mut header = tar::Header::new_gnu();
+        header.set_uid(0);
+        header.set_gid(0);
         header.set_entry_type(tar::EntryType::Regular);
         header.set_size(1);
         header.set_mode(0o644);

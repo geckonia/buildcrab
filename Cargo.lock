@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "buildcrab"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "buildcrab",
  "buildcrab-backends",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "buildcrab-backends"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alpm-srcinfo",
  "alpm-types 0.13.0",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "buildcrab-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "buildcrab-core",
  "bzip2",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "buildcrab-scheduler"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
  "getrandom",

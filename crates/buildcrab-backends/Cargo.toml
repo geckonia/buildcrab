@@ -83,6 +83,9 @@ alpm-types = { version = "0.14", optional = true }
 alpm-types-srcinfo = { package = "alpm-types", version = "0.13", optional = true }
 cpio = { version = "0.5", optional = true }
 deb822-lossless = { version = "0.5", default-features = false, optional = true }
+# Maintained in jelmer/debian-parsers under debversion/;
+# the crates.io repository metadata points at the
+# archived jelmer/debversion-rs repository.
 debversion = { version = "0.5", default-features = false, optional = true }
 opensuse-source-validator = { workspace = true, optional = true }
 opensuse-spec-model = { workspace = true, optional = true }

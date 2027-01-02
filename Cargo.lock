@@ -1077,9 +1077,9 @@ dependencies = [
 
 [[package]]
 name = "debversion"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb206cc784e512d4674bd21aa347a3294792c8a65e6463429d343a4491f7aa9b"
+checksum = "5d2bc82a694bdcbf96794c74eaa6b72e4b908249f919de799b912b7023aa72ab"
 dependencies = [
  "lazy-regex",
  "num-bigint",

@@ -68,6 +68,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write as _;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -4312,36 +4313,67 @@ fn chown_paths(paths: &[PathBuf], uid: u32, gid: u32) -> Result<(), String> {
     }
 }
 
-/// Run the OBS-compat surface; returns the process exit code.
-pub fn run(args: &[String], registry: &Registry) -> i32 {
-    run_with_env(args, registry, &Env::from_process())
+/// A diagnostic on stderr that can never panic the entry
+/// point when stderr itself is unwritable: a refusal must
+/// still reach its verdict write and failure code.
+pub(crate) fn diagnostic(message: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
 }
 
+/// Run the OBS-compat surface; returns the process exit code.
+/// The backend registry is built only once argv parses to a
+/// build: help and the lifecycle verbs promise no verdict
+/// and must not replace one when registry construction or
+/// the help write itself fails.
+pub fn run(args: &[String]) -> i32 {
+    let env = Env::from_process();
+    let mut stdout = std::io::stdout().lock();
+    run_inner(args, None, &env, &mut stdout)
+}
+
+#[cfg(test)]
 fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
+    let mut stdout = std::io::stdout().lock();
+    run_inner(args, Some(registry), env, &mut stdout)
+}
+
+fn run_inner(
+    args: &[String],
+    registry: Option<&Registry>,
+    env: &Env,
+    out: &mut dyn std::io::Write,
+) -> i32 {
     let parsed = match parse(args, env) {
         Ok(parsed) => parsed,
         Err(exit) => {
+            let mut code = exit.code;
             if exit.to_stdout {
-                print!("{}", exit.message);
+                if let Err(error) = out
+                    .write_all(exit.message.as_bytes())
+                    .and_then(|()| out.flush())
+                {
+                    diagnostic(&format!("buildcrab: cannot write help: {error}"));
+                    code = 1;
+                }
             } else {
-                eprintln!("{}", exit.message);
+                diagnostic(&exit.message);
             }
             // A refusal still replaces any previous job's
             // verdict at the worker-named path; help
             // (exit 0) is not a build outcome and leaves
-            // the record alone.
+            // the record alone, even when writing it fails.
             if exit.code != 0
                 && let Some(records) = refusal_records(env)
             {
                 write_typed_refusal(&records, exit.message.trim());
             }
-            return exit.code;
+            return code;
         }
     };
     // Consumed environment is validated before the root is
     // touched, for wipe as well as build.
     if let Err(message) = env.validate() {
-        eprintln!("{message}");
+        diagnostic(&message);
         if let Some(records) = refusal_records(env) {
             write_typed_refusal(&records, &message);
         }
@@ -4356,7 +4388,25 @@ fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
     if parsed.sysrq.is_some() {
         return sysrq(&parsed);
     }
-    build(&parsed, registry, env)
+    match registry {
+        Some(registry) => build(&parsed, registry, env),
+        None => match buildcrab_backends::dispatch::registry() {
+            Ok(registry) => build(&parsed, &registry, env),
+            Err(error) => {
+                diagnostic(&format!(
+                    "buildcrab: cannot build backend registry: {error}"
+                ));
+                if let Some(records) = refusal_records(env) {
+                    write_typed_refusal_kind(
+                        &records,
+                        &format!("cannot build backend registry: {error}"),
+                        ErrorKind::Engine,
+                    );
+                }
+                1
+            }
+        },
+    }
 }
 
 /// The marked root a lifecycle verb may act on, or the refusal
@@ -4401,7 +4451,7 @@ fn marked_lifecycle_root(args: &ObsArgs, env: &Env, verb: &str) -> Result<PathBu
 }
 
 fn lifecycle_refusal(message: String) -> i32 {
-    eprintln!("{}", sanitize_log_field(&message));
+    diagnostic(&sanitize_log_field(&message));
     1
 }
 
@@ -5935,7 +5985,7 @@ fn write_typed_refusal(records: &TypedRecords, message: &str) {
 fn write_typed_refusal_kind(records: &TypedRecords, message: &str, kind: ErrorKind) {
     let verdict = Verdict::stable_refusal(engine::ENGINE_VERSION, kind, message.to_owned());
     if let Err(error) = write_typed_verdict(records, &verdict) {
-        eprintln!("{}", sanitize_log_field(&error));
+        diagnostic(&sanitize_log_field(&error));
     }
 }
 
@@ -8715,6 +8765,45 @@ mod tests {
         test_env.vars.remove("BUILD_RPMS");
         let code = run_with_env(&["--help".to_owned()], &registry().unwrap(), &test_env);
         assert_eq!(code, 0);
+        assert_eq!(fs::read_to_string(&verdict_path).unwrap(), stale);
+        // Help whose write fails is a failure code, never a
+        // panic, and still promises no verdict: the existing
+        // record stays untouched.
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(28))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(28))
+            }
+        }
+        let code = run_inner(
+            &["--help".to_owned()],
+            Some(&registry().unwrap()),
+            &test_env,
+            &mut FailingWriter,
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(&verdict_path).unwrap(), stale);
+        // A write accepted into a buffer whose flush fails
+        // is the same failure, not a success.
+        struct FlushFailingWriter;
+        impl std::io::Write for FlushFailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(28))
+            }
+        }
+        let code = run_inner(
+            &["--help".to_owned()],
+            Some(&registry().unwrap()),
+            &test_env,
+            &mut FlushFailingWriter,
+        );
+        assert_eq!(code, 1);
         assert_eq!(fs::read_to_string(&verdict_path).unwrap(), stale);
     }
 

@@ -84,7 +84,6 @@ required-features = ["test-helper"]
 # feature-gated fake helper beside the test binary.
 buildcrab-core = { path = ".", features = ["test-helper"] }
 criterion = "0.8.2"
-tempfile = "3"
 
 [[bench]]
 name = "registry_detect"

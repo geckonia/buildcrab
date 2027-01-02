@@ -73,8 +73,6 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use buildcrab_backends::rpm::buildconfig::parse_buildconfig_for_arch;
-#[cfg(test)]
-use buildcrab_backends::rpm::obs_conversion::macro_line_name;
 use buildcrab_backends::rpm::obs_conversion::{ChangelogOutcome, ObsBuildType as BuildType};
 use buildcrab_backends::rpm::validate_baselibs_internal_recipe;
 use buildcrab_core::backend::{InputSource, Registry, validate_backend_init};
@@ -107,14 +105,54 @@ fn buildconfig_settings(
     buildcrab_backends::rpm::obs_conversion::buildconfig_settings(config, arch, build_type)
 }
 
-#[cfg(test)]
-fn changelog_full_timestamps(distro: &DistroConfig) -> bool {
-    buildcrab_backends::rpm::obs_conversion::changelog_full_timestamps(distro.settings())
+/// Backend id for recipe types with a backend slot; the
+/// rest refuse at init naming the type, never silently
+/// approximated. Adapter knowledge: the conversion API
+/// carries the type, this surface routes it.
+fn build_type_backend(build_type: BuildType) -> Option<&'static str> {
+    match build_type {
+        BuildType::Spec => Some("rpm"),
+        BuildType::Dsc => Some("deb"),
+        BuildType::Arch => Some("arch"),
+        BuildType::Apk => Some("apk"),
+        BuildType::Flatpak => Some("flatpak"),
+        BuildType::Docker => Some("docker"),
+        BuildType::Kiwi => Some("kiwi"),
+        BuildType::ProductCompose => Some("productcompose"),
+        BuildType::PreinstallImage => Some("preinstallimage"),
+        BuildType::Other(_) => None,
+    }
 }
 
-#[cfg(test)]
-fn email_only_headings(distro: &DistroConfig) -> Result<bool, String> {
-    buildcrab_backends::rpm::obs_conversion::email_only_headings(distro.settings())
+/// TOPDIR directories created for the recipe type,
+/// relative to TOPDIR. Adapter layout, not conversion.
+fn build_type_topdir_dirs(build_type: BuildType, host_arch: &str) -> Vec<String> {
+    let dirs: &[&str] = match build_type {
+        BuildType::Spec => &[
+            "BUILD",
+            "SOURCES",
+            "SPECS",
+            "SRPMS",
+            "BUILDROOT",
+            "OTHER",
+            "RPMS/noarch",
+            "RPMS/i386",
+        ],
+        BuildType::Dsc => &["OTHER", "SOURCES", "DEBS"],
+        BuildType::Arch => &["OTHER", "SOURCES", "ARCHPKGS", "BUILD"],
+        BuildType::Apk => &["OTHER", "SOURCES", "APKS", "BUILD"],
+        BuildType::Flatpak => &["OTHER", "SOURCES", "FLATPAK_ROOT"],
+        BuildType::Docker => &["SOURCES"],
+        BuildType::Kiwi => &["OTHER", "SOURCES", "KIWI"],
+        BuildType::ProductCompose => &["OTHER", "SOURCES", "PRODUCT", "BUILD", "RPMS", "SRPMS"],
+        BuildType::PreinstallImage => &["OTHER"],
+        BuildType::Other(_) => &["OTHER", "SOURCES"],
+    };
+    let mut dirs: Vec<String> = dirs.iter().map(|dir| (*dir).to_owned()).collect();
+    if build_type == BuildType::Spec {
+        dirs.push(format!("RPMS/{host_arch}"));
+    }
+    dirs
 }
 
 /// The converted `.changes` stamp for an rpm recipe under
@@ -2663,7 +2701,7 @@ fn resolve_distro(
         // validates them under its richer policy. A type
         // with no backend slot keeps refusing the setting
         // below like every other unapplied setting.
-        if build_type != BuildType::Spec && build_type.backend().is_some() {
+        if build_type != BuildType::Spec && build_type_backend(build_type).is_some() {
             let policy = match build_type {
                 BuildType::Docker => buildcrab_backends::BuildflagPolicy::docker(),
                 BuildType::Kiwi => buildcrab_backends::BuildflagPolicy::kiwi(),
@@ -6204,7 +6242,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         Ok(recipe) => recipe,
         Err(message) => return init_failure(args, &context, "recipe", None, &message),
     };
-    let Some(backend) = recipe.build_type.backend() else {
+    let Some(backend) = build_type_backend(recipe.build_type) else {
         return init_failure(
             args,
             &context,
@@ -6597,7 +6635,7 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
     // Ensure the layout directories before the engine runs, so a
     // symlinked component planted in a reused root refuses here
     // instead of being written through during the build.
-    for dir in recipe.build_type.topdir_dirs(&context.host_arch) {
+    for dir in build_type_topdir_dirs(recipe.build_type, &context.host_arch) {
         ensure_dir_no_symlink(root, &Path::new(TOPDIR).join(&dir))?;
         if recipe.build_type == BuildType::Spec {
             ensure_dir_no_symlink(root, &Path::new(RPM_TOPDIR).join(&dir))?;
@@ -6864,7 +6902,7 @@ fn build_request(
     distro: DistroConfig,
     rpmlist: Option<Rpmlist>,
 ) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
-    let backend = recipe.build_type.backend().expect("checked by caller");
+    let backend = build_type_backend(recipe.build_type).expect("checked by caller");
     let stamp_release = backend != "arch" || distro.settings().contains_key("release");
     // A docker or kiwi container buildconfig carrying
     // sbom:<format> travels with the dist/configdir
@@ -7653,7 +7691,7 @@ fn write_layout(
     let mut chown: Vec<PathBuf> = Vec::new();
     // Every ensured directory and its intermediate components are
     // chowned, so no layout directory stays root-owned.
-    for dir in recipe.build_type.topdir_dirs(&context.host_arch) {
+    for dir in build_type_topdir_dirs(recipe.build_type, &context.host_arch) {
         ensure_dir_recorded(root, &Path::new(TOPDIR).join(&dir), &mut chown)?;
         if recipe.build_type == BuildType::Spec {
             ensure_dir_recorded(root, &Path::new(RPM_TOPDIR).join(&dir), &mut chown)?;
@@ -10568,29 +10606,6 @@ mod tests {
     }
 
     #[test]
-    fn macro_line_name_skips_verbatim_directives() {
-        // Conditional and other verbatim directives define
-        // no macro; the diagnostic must not name one.
-        for line in [
-            "%ifarch x86_64",
-            "%if 0%{?suse_version}",
-            "%elifarch aarch64",
-            "%else",
-            "%endif",
-            "%include /etc/rpm/macros",
-            "%load /usr/lib/rpm/macros",
-            "%dnl a comment",
-        ] {
-            assert_eq!(macro_line_name(line), None, "{line}");
-        }
-        assert_eq!(macro_line_name("%vendor suse"), Some("vendor"));
-        assert_eq!(macro_line_name("%define demo_macro 1"), Some("demo_macro"));
-        assert_eq!(macro_line_name("%global demo_macro 1"), Some("demo_macro"));
-        assert_eq!(macro_line_name("%undefine demo_macro"), Some("demo_macro"));
-        assert_eq!(macro_line_name("%undef demo_macro"), Some("demo_macro"));
-    }
-
-    #[test]
     fn clean_unhonourable_values_refuse_at_init_and_delete_nothing() {
         // Advertised fields whose values the backend cannot
         // honour refuse at init naming the value, before
@@ -10888,104 +10903,6 @@ mod tests {
             );
             assert!(root2.exists());
         }
-    }
-
-    #[test]
-    fn email_only_headings_follow_macro_values() {
-        let distro = |macros: Vec<&str>, flags: Vec<&str>| {
-            DistroConfig::new("default")
-                .unwrap()
-                .with_setting(
-                    "macros",
-                    macros.iter().map(|line| (*line).to_owned()).collect(),
-                )
-                .unwrap()
-                .with_setting(
-                    "buildflags",
-                    flags.iter().map(|flag| (*flag).to_owned()).collect(),
-                )
-                .unwrap()
-        };
-        // ALP/SLE shape: is_opensuse defined as 0 is email-only.
-        assert!(
-            email_only_headings(&distro(
-                vec!["%suse_version 1600", "%is_opensuse 0"],
-                vec![]
-            ))
-            .unwrap()
-        );
-        assert!(email_only_headings(&distro(vec!["%define suse_version 1500"], vec![])).unwrap());
-        // openSUSE shape and the fullname opt-out keep names.
-        assert!(
-            !email_only_headings(&distro(
-                vec!["%suse_version 1699", "%is_opensuse 1"],
-                vec![]
-            ))
-            .unwrap()
-        );
-        assert!(
-            !email_only_headings(&distro(
-                vec!["%suse_version 1500", "%fullname_in_changelog 0"],
-                vec![]
-            ))
-            .unwrap()
-        );
-        assert!(!email_only_headings(&distro(vec![], vec![])).unwrap());
-        // Last definition wins; %undefine removes one.
-        assert!(
-            email_only_headings(&distro(
-                vec![
-                    "%suse_version 1500",
-                    "%is_opensuse 1",
-                    "%is_opensuse 0",
-                    "%fullname_in_changelog 1",
-                    "%undefine fullname_in_changelog",
-                ],
-                vec![]
-            ))
-            .unwrap()
-        );
-        // An unexpanded value refuses instead of guessing.
-        assert!(
-            email_only_headings(&distro(vec!["%suse_version %{?sle_version}"], vec![])).is_err()
-        );
-        // The canonical empty definition reads as empty, not
-        // as an unexpanded value: %{nil} is MacroSet's render
-        // of an empty macro.
-        assert!(!email_only_headings(&distro(vec!["%suse_version %{nil}"], vec![])).unwrap());
-        assert!(
-            email_only_headings(&distro(
-                vec!["%suse_version 1600", "%is_opensuse %{nil}"],
-                vec![]
-            ))
-            .unwrap()
-        );
-        // A conditional definition refuses naming the construct.
-        assert!(
-            email_only_headings(&distro(
-                vec!["%if 1", "%suse_version 1600", "%endif"],
-                vec![]
-            ))
-            .is_err()
-        );
-        // Full timestamps: bare flag and value 1 on, value 0
-        // and a later 0 off.
-        assert!(changelog_full_timestamps(&distro(
-            vec![],
-            vec!["changelogfulltimestamps"]
-        )));
-        assert!(changelog_full_timestamps(&distro(
-            vec![],
-            vec!["changelogfulltimestamps:1"]
-        )));
-        assert!(!changelog_full_timestamps(&distro(
-            vec![],
-            vec!["changelogfulltimestamps:0"]
-        )));
-        assert!(!changelog_full_timestamps(&distro(
-            vec![],
-            vec!["changelogfulltimestamps:1", "changelogfulltimestamps:0"]
-        )));
     }
 
     #[test]

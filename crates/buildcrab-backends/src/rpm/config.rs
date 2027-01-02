@@ -202,6 +202,32 @@ fn verbatim_head(line: &str) -> Option<(&str, &str)> {
     })
 }
 
+/// Macro-file directive heads that define no macro:
+/// conditionals, include/load, and the `dnl` comment.
+/// One classification for the config parser and the OBS
+/// conversion gate, so a directive added here is
+/// recognised by both.
+pub(crate) fn is_verbatim_directive(head: &str) -> bool {
+    matches!(
+        head,
+        "dnl"
+            | "if"
+            | "ifarch"
+            | "ifnarch"
+            | "ifos"
+            | "ifnos"
+            | "elif"
+            | "elifarch"
+            | "elifnarch"
+            | "elifos"
+            | "elifnos"
+            | "else"
+            | "endif"
+            | "include"
+            | "load"
+    )
+}
+
 fn classify_verbatim(line: &str) -> VerbatimKind {
     let trimmed = line.trim_ascii();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -269,8 +295,7 @@ fn classify_verbatim(line: &str) -> VerbatimKind {
         }
         // Macro-file directives are not definitions; argv cannot
         // reproduce them.
-        "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifnarch"
-        | "elifos" | "elifnos" | "else" | "endif" | "include" | "load" => VerbatimKind::Other,
+        head if is_verbatim_directive(head) => VerbatimKind::Other,
         _ => define(head, tail, false),
     }
 }

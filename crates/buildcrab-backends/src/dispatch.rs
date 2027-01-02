@@ -30,10 +30,6 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::bwrap_shim;
 use crate::json;
-use crate::{
-    ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, KiwiBackend,
-    PreinstallImageBackend, ProductComposeBackend, RpmBackend,
-};
 
 /// Rust build engine replacing obs-build: minimal container, add deps,
 /// build software, return artifacts.
@@ -47,7 +43,7 @@ use crate::{
 #[command(
     name = "buildcrab",
     version,
-    about,
+    about = "Rust build engine replacing obs-build",
     disable_help_subcommand = true,
     disable_version_flag = true
 )]
@@ -74,18 +70,27 @@ pub enum Command {
     },
 }
 
-/// Registry with every implemented recipe backend.
+/// Registry with every compiled-in recipe backend.
 pub fn registry() -> Result<Registry, BackendError> {
     let mut registry = Registry::new();
-    registry.register(Box::new(RpmBackend::new()))?;
-    registry.register(Box::new(DebBackend::new()))?;
-    registry.register(Box::new(ArchBackend::new()))?;
-    registry.register(Box::new(ApkBackend::new()))?;
-    registry.register(Box::new(FlatpakBackend::default()))?;
-    registry.register(Box::new(KiwiBackend::new()))?;
-    registry.register(Box::new(DockerBackend::new()))?;
-    registry.register(Box::new(PreinstallImageBackend::new()))?;
-    registry.register(Box::new(ProductComposeBackend::new()))?;
+    #[cfg(feature = "rpm")]
+    registry.register(Box::new(crate::RpmBackend::new()))?;
+    #[cfg(feature = "deb")]
+    registry.register(Box::new(crate::DebBackend::new()))?;
+    #[cfg(feature = "arch")]
+    registry.register(Box::new(crate::ArchBackend::new()))?;
+    #[cfg(feature = "apk")]
+    registry.register(Box::new(crate::ApkBackend::new()))?;
+    #[cfg(feature = "flatpak")]
+    registry.register(Box::new(crate::FlatpakBackend::default()))?;
+    #[cfg(feature = "kiwi")]
+    registry.register(Box::new(crate::KiwiBackend::new()))?;
+    #[cfg(feature = "docker")]
+    registry.register(Box::new(crate::DockerBackend::new()))?;
+    #[cfg(feature = "preinstallimage")]
+    registry.register(Box::new(crate::PreinstallImageBackend::new()))?;
+    #[cfg(feature = "productcompose")]
+    registry.register(Box::new(crate::ProductComposeBackend::new()))?;
     Ok(registry)
 }
 
@@ -161,6 +166,28 @@ fn dispatch(args: &[OsString]) -> Option<Surface> {
         }
         _ => None,
     }
+}
+
+/// Hidden first token an embedder binary uses to route its
+/// own argv into the engine dispatch: the delivered copy is
+/// invoked as `<binary> __buildcrab-engine info|run ...`.
+/// The identity-drop helper and bwrap shim re-executions
+/// carry no prefix; [`run_embedder_dispatch_os`] owns those
+/// shapes directly.
+pub const SELF_EXEC_TOKEN: &str = "__buildcrab-engine";
+
+/// Embedder entry: own only the self-exec token, the
+/// identity-drop helper token and the bwrap shim shape.
+/// Bare `info`/`run` stays the embedder's own CLI surface,
+/// unlike [`run_dispatch_os`] for the standalone binary.
+pub fn run_embedder_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
+    if args.first().is_some_and(|arg| arg == SELF_EXEC_TOKEN) {
+        return run_dispatch_os(program, &args[1..]).or(Some(1));
+    }
+    if let Some(code) = bwrap_shim::run_if_shim(program, args) {
+        return Some(code);
+    }
+    executor::run_exec_helper(args)
 }
 
 /// Run the engine dispatch when `args` (argv tokens after the

@@ -8,12 +8,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
-use crate::deb::select_changes_file;
+use crate::{BoundedReadError, read_bounded, select_changes_file};
 
 use super::MacroSet;
+use super::config::is_verbatim_directive;
 
 /// A converted `.changes` stamp: the changelog text, the
 /// SOURCE_DATE_EPOCH its latest entry names, and the
@@ -40,58 +40,23 @@ pub struct ChangelogOutcome {
 /// file instead of materialising an unbounded caller file.
 const MAX_CHANGES_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Read a `.changes` file whole, capped, regular files
-/// only: the path is judged before opening so a FIFO
-/// refuses without blocking, the opened descriptor is
-/// judged again so a swap under the open still refuses,
-/// and the read is bounded one byte past the cap.
+/// Read a `.changes` file whole inside
+/// [`MAX_CHANGES_BYTES`] through the crate's bounded
+/// regular-file reader, naming the file in refusals.
 fn read_changes_capped(path: &Path) -> Result<Vec<u8>, String> {
-    let path_metadata = fs::metadata(path)
-        .map_err(|error| format!("cannot read .changes {}: {error}", path.display()))?;
-    if !path_metadata.is_file() {
-        return Err(format!(
+    read_bounded(path, MAX_CHANGES_BYTES as usize, false).map_err(|error| match error {
+        BoundedReadError::Io(error) => {
+            format!("cannot read .changes {}: {error}", path.display())
+        }
+        BoundedReadError::NotRegular => format!(
             "cannot read .changes {}: not a regular file; refusing",
             path.display()
-        ));
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|error| format!("cannot read .changes {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot read .changes {}: {error}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "cannot read .changes {}: not a regular file; refusing",
-            path.display()
-        ));
-    }
-    if metadata.len() > MAX_CHANGES_BYTES {
-        return Err(format!(
-            "cannot read .changes {}: {} bytes exceeds the {MAX_CHANGES_BYTES} byte cap; refusing",
-            path.display(),
-            metadata.len()
-        ));
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(MAX_CHANGES_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read .changes {}: {error}", path.display()))?;
-    if bytes.len() as u64 > MAX_CHANGES_BYTES {
-        return Err(format!(
+        ),
+        BoundedReadError::OverBound => format!(
             "cannot read .changes {}: exceeds the {MAX_CHANGES_BYTES} byte cap; refusing",
             path.display()
-        ));
-    }
-    Ok(bytes)
+        ),
+    })
 }
 
 /// obs-build recipe type, from the recipe file name. The
@@ -128,23 +93,6 @@ impl ObsBuildType {
         }
     }
 
-    /// Backend id for types with a backend slot; the rest refuse at
-    /// init naming the type, never silently approximated.
-    pub fn backend(self) -> Option<&'static str> {
-        match self {
-            ObsBuildType::Spec => Some("rpm"),
-            ObsBuildType::Dsc => Some("deb"),
-            ObsBuildType::Arch => Some("arch"),
-            ObsBuildType::Apk => Some("apk"),
-            ObsBuildType::Flatpak => Some("flatpak"),
-            ObsBuildType::Docker => Some("docker"),
-            ObsBuildType::Kiwi => Some("kiwi"),
-            ObsBuildType::ProductCompose => Some("productcompose"),
-            ObsBuildType::PreinstallImage => Some("preinstallimage"),
-            ObsBuildType::Other(_) => None,
-        }
-    }
-
     /// Binary format the type builds, as buildconfig
     /// `Binarytype:` names it. Docker, kiwi,
     /// productcompose, and other types have no modelled
@@ -163,38 +111,6 @@ impl ObsBuildType {
             _ => None,
         }
     }
-
-    /// TOPDIR directories created for the type, relative to TOPDIR.
-    pub fn topdir_dirs(self, host_arch: &str) -> Vec<String> {
-        let dirs: &[&str] = match self {
-            ObsBuildType::Spec => &[
-                "BUILD",
-                "SOURCES",
-                "SPECS",
-                "SRPMS",
-                "BUILDROOT",
-                "OTHER",
-                "RPMS/noarch",
-                "RPMS/i386",
-            ],
-            ObsBuildType::Dsc => &["OTHER", "SOURCES", "DEBS"],
-            ObsBuildType::Arch => &["OTHER", "SOURCES", "ARCHPKGS", "BUILD"],
-            ObsBuildType::Apk => &["OTHER", "SOURCES", "APKS", "BUILD"],
-            ObsBuildType::Flatpak => &["OTHER", "SOURCES", "FLATPAK_ROOT"],
-            ObsBuildType::Docker => &["SOURCES"],
-            ObsBuildType::Kiwi => &["OTHER", "SOURCES", "KIWI"],
-            ObsBuildType::ProductCompose => {
-                &["OTHER", "SOURCES", "PRODUCT", "BUILD", "RPMS", "SRPMS"]
-            }
-            ObsBuildType::PreinstallImage => &["OTHER"],
-            ObsBuildType::Other(_) => &["OTHER", "SOURCES"],
-        };
-        let mut dirs: Vec<String> = dirs.iter().map(|dir| (*dir).to_owned()).collect();
-        if self == ObsBuildType::Spec {
-            dirs.push(format!("RPMS/{host_arch}"));
-        }
-        dirs
-    }
 }
 
 /// The macro name one rendered macro line defines or
@@ -203,7 +119,7 @@ impl ObsBuildType {
 /// or `None` for a line shape carrying no single macro name
 /// (a verbatim
 /// directive, a continuation body, a conditional).
-pub fn macro_line_name(line: &str) -> Option<&str> {
+pub(crate) fn macro_line_name(line: &str) -> Option<&str> {
     let rest = line.strip_prefix('%')?;
     let (head, tail) = match rest.find(|c: char| c.is_ascii_whitespace()) {
         Some(index) => (&rest[..index], rest[index..].trim_start()),
@@ -214,10 +130,7 @@ pub fn macro_line_name(line: &str) -> Option<&str> {
         // no macro, exactly as classify_verbatim judges
         // them in the rpm config parser: `%ifarch x86_64`
         // names no macro `ifarch`.
-        "dnl" | "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch"
-        | "elifnarch" | "elifos" | "elifnos" | "else" | "endif" | "include" | "load" => {
-            return None;
-        }
+        head if is_verbatim_directive(head) => return None,
         "define" | "global" | "undefine" | "undef" => tail
             .split(|c: char| c.is_ascii_whitespace() || c == '(')
             .next()
@@ -710,7 +623,7 @@ pub fn buildconfig_settings(
     Ok(settings)
 }
 
-pub fn changelog_full_timestamps(settings: &BTreeMap<String, Vec<String>>) -> bool {
+pub(crate) fn changelog_full_timestamps(settings: &BTreeMap<String, Vec<String>>) -> bool {
     let mut value: Option<&str> = None;
     if let Some(flags) = settings.get("buildflags") {
         for flag in flags {
@@ -731,7 +644,9 @@ pub fn changelog_full_timestamps(settings: &BTreeMap<String, Vec<String>>) -> bo
 /// definition wins and `%undefine` removes one. A relevant
 /// macro whose value is not a plain number refuses instead of
 /// guessing the heading form from an unexpanded value.
-pub fn email_only_headings(settings: &BTreeMap<String, Vec<String>>) -> Result<bool, String> {
+pub(crate) fn email_only_headings(
+    settings: &BTreeMap<String, Vec<String>>,
+) -> Result<bool, String> {
     // The distro macro lines are read through the same
     // MacroSet model the backend renders them with, so the
     // canonical empty definition (`%suse_version %{nil}`)
@@ -912,4 +827,117 @@ pub fn changelog_from_changes(
         }),
         warning: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(macros: Vec<&str>, flags: Vec<&str>) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([
+            (
+                "macros".to_owned(),
+                macros.iter().map(|line| (*line).to_owned()).collect(),
+            ),
+            (
+                "buildflags".to_owned(),
+                flags.iter().map(|flag| (*flag).to_owned()).collect(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn macro_line_name_skips_verbatim_directives() {
+        for line in [
+            "%ifarch x86_64",
+            "%if 0%{?suse_version}",
+            "%elifarch aarch64",
+            "%else",
+            "%endif",
+            "%include /etc/rpm/macros",
+            "%load /usr/lib/rpm/macros",
+            "%dnl a comment",
+        ] {
+            assert_eq!(macro_line_name(line), None, "{line}");
+        }
+        assert_eq!(macro_line_name("%vendor suse"), Some("vendor"));
+        assert_eq!(macro_line_name("%define demo_macro 1"), Some("demo_macro"));
+        assert_eq!(macro_line_name("%global demo_macro 1"), Some("demo_macro"));
+        assert_eq!(macro_line_name("%undefine demo_macro"), Some("demo_macro"));
+        assert_eq!(macro_line_name("%undef demo_macro"), Some("demo_macro"));
+    }
+
+    #[test]
+    fn email_only_headings_follow_macro_values() {
+        assert!(
+            email_only_headings(&settings(
+                vec!["%suse_version 1600", "%is_opensuse 0"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(email_only_headings(&settings(vec!["%define suse_version 1500"], vec![])).unwrap());
+        assert!(
+            !email_only_headings(&settings(
+                vec!["%suse_version 1699", "%is_opensuse 1"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(
+            !email_only_headings(&settings(
+                vec!["%suse_version 1500", "%fullname_in_changelog 0"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(!email_only_headings(&settings(vec![], vec![])).unwrap());
+        assert!(
+            email_only_headings(&settings(
+                vec![
+                    "%suse_version 1500",
+                    "%is_opensuse 1",
+                    "%is_opensuse 0",
+                    "%fullname_in_changelog 1",
+                    "%undefine fullname_in_changelog",
+                ],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(
+            email_only_headings(&settings(vec!["%suse_version %{?sle_version}"], vec![])).is_err()
+        );
+        assert!(!email_only_headings(&settings(vec!["%suse_version %{nil}"], vec![])).unwrap());
+        assert!(
+            email_only_headings(&settings(
+                vec!["%suse_version 1600", "%is_opensuse %{nil}"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(
+            email_only_headings(&settings(
+                vec!["%if 1", "%suse_version 1600", "%endif"],
+                vec![]
+            ))
+            .is_err()
+        );
+        assert!(changelog_full_timestamps(&settings(
+            vec![],
+            vec!["changelogfulltimestamps"]
+        )));
+        assert!(changelog_full_timestamps(&settings(
+            vec![],
+            vec!["changelogfulltimestamps:1"]
+        )));
+        assert!(!changelog_full_timestamps(&settings(
+            vec![],
+            vec!["changelogfulltimestamps:0"]
+        )));
+        assert!(!changelog_full_timestamps(&settings(
+            vec![],
+            vec!["changelogfulltimestamps:1", "changelogfulltimestamps:0"]
+        )));
+    }
 }

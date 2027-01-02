@@ -23,7 +23,7 @@
 //! Thu Jan  2 1997 as rpm cannot represent earlier changelog
 //! dates), `%` escaped as `%%`, and continuation lines indented.
 
-use crate::deb::{valid_debian_version, valid_package_name};
+use crate::{valid_debian_version, valid_package_name};
 
 use super::escape_changelog_percent;
 use opensuse_source_validator::changelog::stock::{

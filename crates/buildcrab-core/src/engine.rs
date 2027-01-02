@@ -20,14 +20,14 @@ use crate::artifacts::{
     ArtifactError, ArtifactSnapshot, collect_partial_fresh, copy_hashing_sha256, snapshot_artifacts,
 };
 use crate::backend::{
-    BackendError, BuildPlan, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
-    backend_snapshot, dependency_staging_path, recipe_inside_sources,
+    BackendError, BuildPlan, Declaration, InputSource, PlanContext, RecipeBackend, Registry,
+    StagingSource, backend_snapshot, dependency_staging_path, recipe_inside_sources,
     validate_backend_init_snapshot,
 };
 use crate::contract::{
-    ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MetricCounter,
-    RetryHint, RootPreparation, Stage, StageResult, StagingMode, Verdict, is_unsafe_build_root,
-    validate_declared_url,
+    ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MaterializedInput,
+    MetricCounter, RetryHint, RootPreparation, Stage, StageResult, StagingMode, Verdict,
+    is_unsafe_build_root, validate_declared_url,
 };
 use crate::install::{
     ExecutorErrorKind, ExecutorFields, StepExecutor, StepReport, StepsError, execute_steps,
@@ -55,6 +55,80 @@ pub fn info(registry: &Registry) -> Result<Info, BackendError> {
         .collect::<Result<Vec<_>, _>>()?;
     Info::new(ENGINE_VERSION, backends)
         .map_err(|error| BackendError::Unsupported(error.to_string()))
+}
+
+/// Pair every declared URL input the request does not
+/// already materialize with the file it names in the source
+/// tree, when that file is present: the fragment's last
+/// segment for the rename form (`.../v1.tar.gz#/name-1.tar.gz`),
+/// else the URL path's last segment. Source trees handed to
+/// the engine already carry the fetched file for each
+/// declared URL (an OBS checkout, a caller source directory),
+/// so the present file is the materialized input; a URL
+/// naming no present file stays unpaired and the engine
+/// refuses it as before. Explicit materialized inputs are
+/// kept verbatim and win over pairing. Both the OBS surface
+/// (source view) and the JSON surface (request sources) pair
+/// through here, so a declared URL stages identically on
+/// either.
+pub fn pair_source_tree_url_inputs(
+    request: &BuildRequest,
+    declaration: &Declaration,
+    sources: &Path,
+) -> BuildRequest {
+    let mut materialized: Vec<MaterializedInput> = request.materialized_inputs().to_vec();
+    let mut added = false;
+    for input in &declaration.inputs {
+        let InputSource::Url(url) = &input.source else {
+            continue;
+        };
+        if materialized.iter().any(|entry| entry.url() == url) {
+            continue;
+        }
+        let Some(name) = declared_url_file_name(url) else {
+            continue;
+        };
+        let file = sources.join(&name);
+        if file.is_file()
+            && let Ok(entry) = MaterializedInput::new(url.clone(), file)
+        {
+            materialized.push(entry);
+            added = true;
+        }
+    }
+    if added && let Ok(updated) = request.clone().with_materialized_inputs(materialized) {
+        return updated;
+    }
+    request.clone()
+}
+
+/// The source-tree file name a declared URL names: the
+/// fragment's last segment when the URL carries a rename
+/// fragment, else the path's last segment. `None` when the
+/// URL names no plain file.
+pub fn declared_url_file_name(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let name = match parsed
+        .fragment()
+        .filter(|fragment| fragment.starts_with('/') && fragment.len() > 1)
+    {
+        Some(fragment) => fragment.rsplit('/').next()?.to_owned(),
+        None => parsed
+            .path_segments()?
+            .next_back()
+            .filter(|segment| !segment.is_empty())?
+            .to_owned(),
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// Run one build request to a verdict. This never panics on a
@@ -3498,6 +3572,80 @@ mod tests {
     struct Fixture {
         dir: tempfile::TempDir,
         request: BuildRequest,
+    }
+
+    #[test]
+    fn pair_source_tree_url_inputs_pairs_present_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(sources.join("demo-1.2.tar.gz"), "tarball\n").unwrap();
+        fs::write(sources.join("plain-1.tar.gz"), "tarball\n").unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            sources.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(dir.path().join("root")).unwrap(),
+        )
+        .unwrap();
+        let declaration = Declaration {
+            inputs: vec![
+                // Rename fragment: the present file is the
+                // fragment name, not the URL path name.
+                Input {
+                    name: "Source".into(),
+                    source: InputSource::Url(
+                        "https://example.invalid/v1.2.tar.gz#/demo-1.2.tar.gz".into(),
+                    ),
+                },
+                Input {
+                    name: "Source1".into(),
+                    source: InputSource::Url("https://example.invalid/plain-1.tar.gz".into()),
+                },
+                // No present file: stays unpaired.
+                Input {
+                    name: "Source2".into(),
+                    source: InputSource::Url("https://example.invalid/absent-1.tar.gz".into()),
+                },
+            ],
+            ..Declaration::default()
+        };
+        let paired = pair_source_tree_url_inputs(&request, &declaration, &sources);
+        let urls: Vec<&str> = paired
+            .materialized_inputs()
+            .iter()
+            .map(|input| input.url())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.invalid/v1.2.tar.gz#/demo-1.2.tar.gz",
+                "https://example.invalid/plain-1.tar.gz",
+            ]
+        );
+        assert!(
+            paired.materialized_inputs()[0]
+                .file()
+                .ends_with("demo-1.2.tar.gz")
+        );
+        // An explicit materialized input wins over pairing.
+        let explicit = dir.path().join("explicit.tar.gz");
+        fs::write(&explicit, "explicit\n").unwrap();
+        let request = request
+            .with_materialized_inputs(vec![
+                MaterializedInput::new(
+                    "https://example.invalid/v1.2.tar.gz#/demo-1.2.tar.gz",
+                    explicit.clone(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        let paired = pair_source_tree_url_inputs(&request, &declaration, &sources);
+        assert_eq!(paired.materialized_inputs()[0].file(), explicit);
+        assert_eq!(paired.materialized_inputs().len(), 2);
+        assert_eq!(declared_url_file_name("https://example.invalid/"), None);
     }
 
     fn make_fixture() -> Fixture {

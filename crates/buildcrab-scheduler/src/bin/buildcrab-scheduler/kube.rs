@@ -11,7 +11,9 @@
 //! scratch, resource limits equal to requests, and the spool
 //! claim as the only shared volume.
 
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use buildcrab_scheduler::AssignmentMessage;
@@ -213,7 +215,10 @@ pub trait JobCreator {
 
 /// The in-cluster API client: bearer token from the projected
 /// service-account file, server certificate chained to the
-/// cluster CA bundle.
+/// cluster CA bundle. Unix-only; the deployment target is
+/// Linux, and the TLS provider compiles C a Windows
+/// check-only cross build cannot.
+#[cfg(unix)]
 pub struct ApiJobCreator {
     agent: ureq::Agent,
     api_server: String,
@@ -221,6 +226,7 @@ pub struct ApiJobCreator {
     token_path: std::path::PathBuf,
 }
 
+#[cfg(unix)]
 impl ApiJobCreator {
     /// Build the client from the kubernetes config section.
     /// The namespace defaults to the service-account
@@ -293,6 +299,7 @@ impl ApiJobCreator {
     }
 }
 
+#[cfg(unix)]
 impl JobCreator for ApiJobCreator {
     fn create_job(&mut self, manifest: &Value, message: &AssignmentMessage) -> Result<(), String> {
         let token = self.token()?;
@@ -355,6 +362,30 @@ impl JobCreator for ApiJobCreator {
             "kubernetes create Job answered {status}: {}",
             body.chars().take(512).collect::<String>()
         ))
+    }
+}
+
+/// Non-Unix stub: pool fleets refuse at startup, naming the
+/// bound, instead of silently never creating a Job.
+#[cfg(not(unix))]
+pub struct ApiJobCreator;
+
+#[cfg(not(unix))]
+impl ApiJobCreator {
+    /// Refuse: Kubernetes Job creation is Unix-only.
+    pub fn new(_kubernetes: &Kubernetes) -> Result<Self, String> {
+        Err("kubernetes Job creation is Unix-only; use the static worker fleet".to_owned())
+    }
+}
+
+#[cfg(not(unix))]
+impl JobCreator for ApiJobCreator {
+    fn create_job(
+        &mut self,
+        _manifest: &Value,
+        _message: &AssignmentMessage,
+    ) -> Result<(), String> {
+        Err("kubernetes Job creation is Unix-only".to_owned())
     }
 }
 
@@ -444,3 +475,4 @@ mod tests {
         );
     }
 }
+

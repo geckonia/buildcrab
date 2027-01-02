@@ -578,22 +578,30 @@ fn rpm_boolean_true(value: &str) -> bool {
     }
 }
 
-/// Pin an rpm payload compression value to a fixed thread
-/// count by stripping its thread flag: threaded xz/zstd
-/// output depends on the CPU count, so `w19T8.zstdio`
-/// becomes `w19.zstdio` at the same type and level. A value
-/// with no thread flag passes unchanged for rpmbuild to
-/// judge; a threaded shape outside the modelled
-/// `w<level>[T<threads>].<type>` form refuses rather than
-/// passing a thread count the profile cannot pin.
-pub fn strip_payload_threads(value: &str) -> Result<String, ReproError> {
-    let threaded = value.char_indices().any(|(index, c)| {
-        c == 'T'
-            && value[index + c.len_utf8()..]
-                .chars()
-                .next()
-                .is_some_and(|next| next.is_ascii_digit())
-    });
+/// Threading of an rpm payload compression value, in the
+/// modelled `w<level>[T<threads>].<type>` form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadThreads {
+    /// No thread flag: single-threaded compression.
+    Unthreaded,
+    /// A fixed thread count in the value itself. The
+    /// count is a deterministic input: threaded xz/zstd
+    /// output depends on the thread count, and a count
+    /// pinned by the value does not depend on the host
+    /// CPU count.
+    Fixed(u32),
+    /// `T0`: the compressor picks the host CPU count, so
+    /// the output depends on ambient host state.
+    Automatic,
+    /// A threaded shape outside the modelled form.
+    Unmodelled,
+}
+
+/// Judge the threading of a payload compression value. A
+/// value with no thread flag is unthreaded for rpmbuild
+/// to judge; a threaded shape outside the modelled form
+/// is unmodelled rather than passed.
+pub fn payload_threads(value: &str) -> PayloadThreads {
     if let Some((head, kind)) = value.split_once('.')
         && !kind.is_empty()
         && kind.chars().all(|c| c.is_ascii_alphanumeric())
@@ -605,26 +613,54 @@ pub fn strip_payload_threads(value: &str) -> Result<String, ReproError> {
         };
         if !level.is_empty() && level.chars().all(|c| c.is_ascii_digit()) {
             return match threads {
-                None => Ok(value.to_owned()),
-                Some(threads)
-                    if !threads.is_empty() && threads.chars().all(|c| c.is_ascii_digit()) =>
-                {
-                    Ok(format!("w{level}.{kind}"))
-                }
-                Some(_) => Err(profile_override(
-                    "payload_compression",
-                    "threaded payload compression cannot be pinned",
-                )),
+                None => PayloadThreads::Unthreaded,
+                Some(threads) => match threads.parse::<u32>() {
+                    Ok(0) => PayloadThreads::Automatic,
+                    Ok(count) => PayloadThreads::Fixed(count),
+                    Err(_) => PayloadThreads::Unmodelled,
+                },
             };
         }
     }
+    let threaded = value.char_indices().any(|(index, c)| {
+        c == 'T'
+            && value[index + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_digit())
+    });
     if threaded {
-        return Err(profile_override(
+        PayloadThreads::Unmodelled
+    } else {
+        PayloadThreads::Unthreaded
+    }
+}
+
+/// Pin an rpm payload compression value to a fixed thread
+/// count by stripping its thread flag: threaded xz/zstd
+/// output depends on the thread count, so `w19T8.zstdio`
+/// becomes `w19.zstdio` at the same type and level. A value
+/// with no thread flag passes unchanged for rpmbuild to
+/// judge; a threaded shape outside the modelled form
+/// refuses rather than passing a thread count the profile
+/// cannot pin.
+pub fn strip_payload_threads(value: &str) -> Result<String, ReproError> {
+    match payload_threads(value) {
+        PayloadThreads::Unthreaded => Ok(value.to_owned()),
+        PayloadThreads::Fixed(_) | PayloadThreads::Automatic => {
+            let (head, kind) = value.split_once('.').unwrap_or((value, ""));
+            let level = head
+                .strip_prefix('w')
+                .and_then(|rest| rest.split_once('T'))
+                .map(|(level, _)| level)
+                .unwrap_or("");
+            Ok(format!("w{level}.{kind}"))
+        }
+        PayloadThreads::Unmodelled => Err(profile_override(
             "payload_compression",
             "threaded payload compression cannot be pinned",
-        ));
+        )),
     }
-    Ok(value.to_owned())
 }
 
 fn profile_override(field: &'static str, reason: &str) -> ReproError {
@@ -1853,6 +1889,12 @@ mod tests {
         assert_eq!(strip_payload_threads("w6T0.xzdio").unwrap(), "w6.xzdio");
         assert_eq!(strip_payload_threads("w9.gzdio").unwrap(), "w9.gzdio");
         assert_eq!(strip_payload_threads("w19.zstdio").unwrap(), "w19.zstdio");
+        // A fixed count is a deterministic input; T0 picks
+        // the host CPU count and is not.
+        assert_eq!(payload_threads("w19T4.zstdio"), PayloadThreads::Fixed(4));
+        assert_eq!(payload_threads("w6T0.xzdio"), PayloadThreads::Automatic);
+        assert_eq!(payload_threads("w19.zstdio"), PayloadThreads::Unthreaded);
+        assert_eq!(payload_threads("w19T.zstdio"), PayloadThreads::Unmodelled);
         for bad in [
             "w19T.zstdio",
             "wT8.zstdio",

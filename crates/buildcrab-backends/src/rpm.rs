@@ -2532,28 +2532,42 @@ fn expand_modelled_source_macros(
     value: &str,
 ) -> Result<String, SourceMacroError> {
     let unsupported = || SourceMacroError::Unmodelled;
-    let modelled = || {
-        SourceMacroError::Modelled(BackendError::Unsupported(
-            "macro source input is not supported; only %{name}, %{version}, \
-             and modelled literal defines expand"
-                .to_owned(),
-        ))
+    // A recognised macro whose value does not expand keeps
+    // its identity and the validation cause: the same
+    // message as `Unmodelled` would tell the caller a
+    // supported macro such as `%{version}` is unsupported
+    // without saying why expansion failed. The macro value
+    // itself is never named; it may carry credentials.
+    let modelled = |macro_name: &str, cause: BackendError| {
+        let cause = match cause {
+            BackendError::InvalidRecipe(message) | BackendError::Unsupported(message) => message,
+            other => other.to_string(),
+        };
+        SourceMacroError::Modelled(BackendError::Unsupported(format!(
+            "macro source input %{{{macro_name}}} is modelled but its value \
+             does not expand: {cause}"
+        )))
     };
     let name_value = |summary: &SpecSummary| {
         summary
             .expanded_package_name(&summary.name)
-            .map_err(|_| modelled())
+            .map_err(|cause| modelled("name", cause))
     };
     let version_value = |summary: &SpecSummary| {
         if summary.version.contains('%') {
-            return Err(modelled());
+            return Err(modelled(
+                "version",
+                BackendError::Unsupported(
+                    "the Version value carries a macro or percent segment".to_owned(),
+                ),
+            ));
         }
         spec::validate_literal_scalar("Version", &summary.version, spec::version_release_grammar())
-            .map_err(|_| modelled())?;
+            .map_err(|cause| modelled("version", cause))?;
         Ok(summary.version.clone())
     };
-    let define_value = |value: &str| {
-        spec::validate_flavor_literal(value).map_err(|_| modelled())?;
+    let define_value = |macro_name: &str, value: &str| {
+        spec::validate_flavor_literal(value).map_err(|cause| modelled(macro_name, cause))?;
         Ok(value.to_owned())
     };
     let mut expanded = String::new();
@@ -2573,7 +2587,7 @@ fn expand_modelled_source_macros(
                 "name" => name_value(summary)?,
                 "version" => version_value(summary)?,
                 _ => match summary.defines.iter().find(|(name, _)| name == ident) {
-                    Some((_, value)) => define_value(value)?,
+                    Some((_, value)) => define_value(ident, value)?,
                     None => return Err(unsupported()),
                 },
             };
@@ -2600,7 +2614,7 @@ fn expand_modelled_source_macros(
                 .defines
                 .iter()
                 .find(|(name, _)| name == ident)
-                .map(|(_, value)| define_value(value))
+                .map(|(_, value)| define_value(ident, value))
                 .transpose()?,
         };
         if let Some(segment) = segment {
@@ -4978,9 +4992,18 @@ stray prose
             );
         }
         // A macro-bearing name or version does not expand.
-        for spec in [
-            "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}.tar.gz\n",
-            "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: https://example.invalid/%{version}.tar.gz\n",
+        // The diagnostic names the failing modelled macro
+        // and its cause, never the unmodelled message that
+        // would call a supported macro unsupported.
+        for (spec, macro_name) in [
+            (
+                "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}.tar.gz\n",
+                "name",
+            ),
+            (
+                "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: https://example.invalid/%{version}.tar.gz\n",
+                "version",
+            ),
         ] {
             let summary = parse_spec(spec).unwrap();
             let error = RpmBackend::new()
@@ -4988,6 +5011,16 @@ stray prose
                 .unwrap_err();
             assert!(
                 matches!(error, BackendError::Unsupported(_)),
+                "{spec}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("%{{{macro_name}}} is modelled")),
+                "{spec}: {error}"
+            );
+            assert!(
+                !error.to_string().contains("only %{name}"),
                 "{spec}: {error}"
             );
             assert!(
@@ -4999,11 +5032,23 @@ stray prose
         // value does not expand refuses in a file input
         // exactly as in a URL input, braced and bare alike,
         // instead of keeping the literal filename.
-        for spec in [
-            "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: %{version}.tar.gz\n",
-            "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: %version.tar.gz\n",
-            "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: %{name}.tar.gz\n",
-            "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: %name.tar.gz\n",
+        for (spec, macro_name) in [
+            (
+                "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: %{version}.tar.gz\n",
+                "version",
+            ),
+            (
+                "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: %version.tar.gz\n",
+                "version",
+            ),
+            (
+                "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: %{name}.tar.gz\n",
+                "name",
+            ),
+            (
+                "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: %name.tar.gz\n",
+                "name",
+            ),
         ] {
             let summary = parse_spec(spec).unwrap();
             let error = RpmBackend::new()
@@ -5014,7 +5059,9 @@ stray prose
                 "{spec:?}: {error}"
             );
             assert!(
-                error.to_string().contains("macro source"),
+                error
+                    .to_string()
+                    .contains(&format!("%{{{macro_name}}} is modelled")),
                 "{spec:?}: {error}"
             );
             assert!(
@@ -5032,7 +5079,11 @@ stray prose
             .declaration(&request(), &summary)
             .unwrap_err();
         assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
-        assert!(error.to_string().contains("macro source"), "{error}");
+        assert!(
+            error.to_string().contains("%{flavor} is modelled"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("must be a literal"), "{error}");
         // An unmodelled macro in a file input is not a
         // failed modelled expansion: the filename stays as
         // declared and its staging destination is the
@@ -5072,7 +5123,13 @@ stray prose
                 "{version}: {error}"
             );
             assert!(
-                error.to_string().contains("macro source"),
+                error.to_string().contains("%{version} is modelled"),
+                "{version}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("Version value carries a macro or percent segment"),
                 "{version}: {error}"
             );
             assert!(
@@ -5080,6 +5137,30 @@ stray prose
                 "{version}"
             );
         }
+        // A literal version the scalar grammar rejects
+        // carries that validation cause under `%{version}`.
+        let mut summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{version}.tar.gz\n",
+        )
+        .unwrap();
+        summary.version = "1/2".into();
+        // Declaration validates the Version tag before
+        // expansion, so judge the expansion diagnostic at
+        // the input classifier staging also calls.
+        let error = input_source(
+            request().sources(),
+            &summary,
+            "https://example.invalid/%{version}.tar.gz",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("%{version} is modelled"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("illegal character in Version"),
+            "{error}"
+        );
         // A credential URL is refused without echoing it.
         let summary = parse_spec(
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://user:secret@example.invalid/demo.tar.gz\n",

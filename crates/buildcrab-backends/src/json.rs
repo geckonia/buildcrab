@@ -81,6 +81,27 @@ pub(crate) fn run_run(request_path: &Path, verdict_path: &Path, registry: &Regis
     let verdict = match read_text_capped(request_path, MAX_REQUEST_BYTES, "request") {
         Ok(text) => match parse_request(&text, engine::ENGINE_VERSION) {
             Ok(request) => {
+                // Pair declared URL inputs with the files the
+                // source tree already carries, as the OBS
+                // surface pairs its source view: a caller
+                // source directory (an OBS checkout) holds the
+                // fetched tarball under the name the URL or
+                // its rename fragment declares, numbered
+                // `Source0:` and unnumbered `Source:` alike.
+                // A declaration refusal skips pairing; the
+                // engine then reports it as before.
+                let request = match request.backend() {
+                    Some(id) => registry.select(id),
+                    None => request
+                        .recipe()
+                        .to_str()
+                        .and_then(|recipe| registry.detect_selection(recipe).ok().flatten()),
+                }
+                .and_then(|selected| selected.backend().declare(&request).ok())
+                .map(|declaration| {
+                    engine::pair_source_tree_url_inputs(&request, &declaration, request.sources())
+                })
+                .unwrap_or(request);
                 let layout = request.root_layout();
                 let (uid, gid) = match request.build_user() {
                     Some(user) => (user.uid(), user.gid()),
@@ -354,6 +375,44 @@ mod tests {
             value["unchanged"]
                 .as_bool()
                 .is_none_or(|unchanged| !unchanged)
+        );
+    }
+
+    #[cfg(feature = "rpm")]
+    #[test]
+    fn run_pairs_url_source_with_present_source_tree_file() {
+        // The unnumbered Source with a rename fragment: the
+        // checkout carries the tarball under the fragment
+        // name, so the JSON surface pairs it instead of
+        // refusing a URL input with no materialized file.
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1.2\nRelease: 1\nSummary: demo\nLicense: MIT\nSource: https://example.invalid/v%{version}.tar.gz#/%{name}-%{version}.tar.gz\n\n%description\ndemo\n\n%files\n",
+        )
+        .unwrap();
+        fs::write(sources.join("demo-1.2.tar.gz"), "tarball\n").unwrap();
+        let request = serde_json::json!({
+            "contract_version": 1,
+            "backend": "rpm",
+            "recipe": "demo.spec",
+            "sources": sources,
+            "arch": "x86_64",
+            "distro": {"id": "openSUSE:Factory"},
+            "root_layout": {"root": dir.path().join("root")},
+        });
+        let request_path = dir.path().join("request.json");
+        fs::write(&request_path, request.to_string()).unwrap();
+        let verdict_path = dir.path().join("verdict.json");
+        let _ = run_run(&request_path, &verdict_path, &registry().unwrap());
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+        let text = value.to_string();
+        assert!(
+            !text.contains("no materialized file"),
+            "URL source not paired with present file: {text}"
         );
     }
 

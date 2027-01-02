@@ -45,6 +45,8 @@ pub mod failure;
 #[cfg(feature = "rpm")]
 pub mod genbuildreqs;
 #[cfg(feature = "rpm")]
+pub(crate) mod macro_families;
+#[cfg(feature = "rpm")]
 pub mod modulemd;
 #[cfg(feature = "obs-conversion")]
 pub mod obs_conversion;
@@ -111,9 +113,13 @@ pub use config::{BuildMode, MacroDefine, MacroSet, RpmConfig, Stage, Verbosity};
 #[cfg(feature = "rpm")]
 pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbuild};
 #[cfg(feature = "rpm")]
-pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
+pub use macro_families::MacroFamilyInputs;
 #[cfg(feature = "rpm")]
-pub use spec::{SpecInput, SpecPackage, SpecSummary, parse_spec, parse_spec_for_arch};
+pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
+pub use spec::{
+    SpecInput, SpecPackage, SpecSummary, parse_spec, parse_spec_for_arch,
+    parse_spec_with_macro_inputs,
+};
 
 #[cfg(feature = "rpm")]
 /// Read the spec source as UTF-8 text, refusing legacy
@@ -652,8 +658,13 @@ impl RpmBackend {
         // judges conditional certainty against them, never
         // by the standard expansion of an overridden name.
         let overridden = macro_override_names(request, &config)?;
-        let summary =
-            spec::parse_spec_for_arch_and_overrides(&source, Some(request.arch()), &overridden)?;
+        let family_inputs = macro_family_inputs(request, &config)?;
+        let summary = spec::parse_spec_for_arch_and_inputs(
+            &source,
+            Some(request.arch()),
+            &overridden,
+            &family_inputs,
+        )?;
         // The scheduler release stamps the build, as stock
         // obs-build stamps it: defining the %release macro
         // alone does not move the spec Release tag, so a
@@ -664,10 +675,11 @@ impl RpmBackend {
         let (source, summary) = match effective_release {
             Some(release) if release != summary.release => {
                 let stamped = stamp_release(&source, release)?;
-                let stamped_summary = spec::parse_spec_for_arch_and_overrides(
+                let stamped_summary = spec::parse_spec_for_arch_and_inputs(
                     &stamped,
                     Some(request.arch()),
                     &overridden,
+                    &family_inputs,
                 )?;
                 if stamped_summary.release != release
                     || stamped_summary.name != summary.name
@@ -886,10 +898,11 @@ impl RpmBackend {
         // original beside it.
         let recipe_contents = if let Some(changelog) = request.changelog() {
             let stamped = changelog::stamp_changelog(&source, changelog)?;
-            let stamped_summary = spec::parse_spec_for_arch_and_overrides(
+            let stamped_summary = spec::parse_spec_for_arch_and_inputs(
                 &stamped,
                 Some(request.arch()),
                 &overridden,
+                &family_inputs,
             )?;
             let stamped_declaration = self.declaration_from_derivations(
                 request,
@@ -1480,8 +1493,13 @@ impl RpmBackend {
         let raw_source = read_spec_source(&path)?;
         let source = substitute_recipe_tokens(&raw_source, request)?;
         let overridden = macro_override_names(request, &self.config)?;
-        let summary =
-            spec::parse_spec_for_arch_and_overrides(&source, Some(request.arch()), &overridden)?;
+        let family_inputs = macro_family_inputs(request, &self.config)?;
+        let summary = spec::parse_spec_for_arch_and_inputs(
+            &source,
+            Some(request.arch()),
+            &overridden,
+            &family_inputs,
+        )?;
         self.declaration(request, &summary)
     }
 }
@@ -1922,11 +1940,13 @@ fn apply_reproducible_profile(
 /// naming the macro, and so do the sibling judged macros:
 /// a native or expansion-valued CPU flag in any definition
 /// (so expanding that macro into `optflags` cannot smuggle
-/// it), a threaded
+/// it), an automatic (`T0`) or unmodelled threaded
 /// `_binary_payload`/`_source_payload` definition (a spec
 /// definition wins at parse, so its thread flag cannot be
 /// stripped in rpmmacros the way a distro/caller value
-/// pins), an `optflags`/payload/`source_date_epoch`/
+/// pins; a fixed thread count in the spec is a
+/// deterministic input and passes as written), an
+/// `optflags`/payload/`source_date_epoch`/
 /// `_buildtime` undefine, and a `source_date_epoch` or
 /// `_buildtime` definition inconsistent with the declared
 /// epoch. Consistent, equivalent-spelling, or unthreaded
@@ -2001,12 +2021,21 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
                          refusing to build stamped reproducible"
                         )));
                     }
-                    let pinned = judge_payload_value("recipe", name, value)?;
-                    if pinned != value {
+                    // A fixed thread count is pinned by
+                    // the spec itself and passes as
+                    // written; automatic or unmodelled
+                    // threading depends on the host or
+                    // cannot be judged and refuses.
+                    judge_payload_value("recipe", name, value)?;
+                    if matches!(
+                        buildcrab_core::reproducible::payload_threads(value),
+                        buildcrab_core::reproducible::PayloadThreads::Automatic
+                    ) {
                         return Err(BackendError::Unsupported(format!(
                             "recipe defines reproducible profile macro {name} with \
-                         threaded payload compression that cannot be pinned \
-                         in rpmmacros; refusing to build stamped reproducible"
+                         automatic payload compression threading that depends \
+                         on the host CPU count; refusing to build stamped \
+                         reproducible"
                         )));
                     }
                 }
@@ -2330,6 +2359,53 @@ pub(crate) fn macro_override_names(
         names.push(name.split('(').next().unwrap_or(name).to_owned());
     }
     Ok(names)
+}
+
+#[cfg(feature = "rpm")]
+/// Macro-family inputs from the caller's macro
+/// environment: the literal `%pythons` build set and
+/// `%primary_python` flavor, judged in rpm's precedence
+/// order (backend config, distro macros, caller defines).
+/// A non-literal or undefined value drops the input, so
+/// `%python_subpackages` refuses instead of guessing.
+fn macro_family_inputs(
+    request: &BuildRequest,
+    config: &RpmConfig,
+) -> Result<MacroFamilyInputs, BackendError> {
+    let mut values: [Option<String>; 2] = [None, None];
+    let mut apply = |set: &MacroSet| {
+        for (slot, name) in values.iter_mut().zip(["pythons", "primary_python"]) {
+            if set.is_undefined(name) {
+                *slot = None;
+            } else if let Some(value) = set.get(name) {
+                *slot = Some(value.to_owned());
+            }
+        }
+    };
+    apply(config.macros());
+    for (key, setting) in request.distro().settings() {
+        if key == "macros" && !setting.iter().all(|value| value.trim_ascii().is_empty()) {
+            apply(&MacroSet::parse_rpmmacros(&format!(
+                "{}\n",
+                setting.join("\n")
+            ))?);
+        }
+    }
+    for define in request.defines() {
+        let (name, value) = match define.split_once([' ', '\t']) {
+            Some((name, value)) => (name, value.trim_ascii()),
+            None => continue,
+        };
+        for (slot, wanted) in values.iter_mut().zip(["pythons", "primary_python"]) {
+            if name == wanted {
+                *slot = Some(value.to_owned());
+            }
+        }
+    }
+    Ok(MacroFamilyInputs::from_macro_values(
+        values[0].as_deref(),
+        values[1].as_deref(),
+    ))
 }
 
 #[cfg(feature = "rpm")]
@@ -2989,10 +3065,12 @@ impl RecipeBackend for RpmBackend {
             let raw_source = read_spec_source(&path)?;
             let source = substitute_recipe_tokens(&raw_source, request)?;
             let overridden = macro_override_names(request, &self.config)?;
-            let summary = spec::parse_spec_for_arch_and_overrides(
+            let family_inputs = macro_family_inputs(request, &self.config)?;
+            let summary = spec::parse_spec_for_arch_and_inputs(
                 &source,
                 Some(request.arch()),
                 &overridden,
+                &family_inputs,
             )?;
             self.declaration_with_derivations(request, &summary)?;
         }
@@ -6146,14 +6224,16 @@ stray prose
         assert!(backend.validate_init(&bad).is_err());
         let _ = std::fs::remove_dir_all(dir);
 
-        // Threaded recipe payload definitions refuse naming
-        // the macro (a spec %global wins at parse, so the
-        // thread flag cannot be stripped in rpmmacros);
-        // unthreaded recipe payload definitions pass.
+        // Automatic-threaded recipe payload definitions
+        // refuse naming the macro (T0 picks the host CPU
+        // count, and a spec %global wins at parse so it
+        // cannot be stripped in rpmmacros); a fixed thread
+        // count is a deterministic input and passes, as do
+        // unthreaded definitions.
         for spec in [
-            "%global _binary_payload w19T8.zstdio\nName: demo\nVersion: 1\nRelease: 1\n",
-            "%global _source_payload w6T4.xzdio\nName: demo\nVersion: 1\nRelease: 1\n",
-            "%{global:_binary_payload w19T8.zstdio}\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global _binary_payload w19T0.zstdio\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global _source_payload w6T0.xzdio\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%{global:_binary_payload w19T0.zstdio}\nName: demo\nVersion: 1\nRelease: 1\n",
             "%undefine _binary_payload\nName: demo\nVersion: 1\nRelease: 1\n",
             "%undefine _source_payload\nName: demo\nVersion: 1\nRelease: 1\n",
             "%undefine optflags\nName: demo\nVersion: 1\nRelease: 1\n",
@@ -6170,12 +6250,17 @@ stray prose
             assert!(backend.validate_init(&epoch).is_err(), "{spec}");
             let _ = std::fs::remove_dir_all(dir);
         }
-        let (dir, request) = plan_fixture(
+        for spec in [
             "%global _binary_payload w19.zstdio\nName: demo\nVersion: 1\nRelease: 1\n",
-        );
-        let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
-        assert!(plan(&epoch).is_ok());
-        let _ = std::fs::remove_dir_all(dir);
+            "%global _binary_payload w19T4.zstdio\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%global _source_payload w6T4.xzdio\nName: demo\nVersion: 1\nRelease: 1\n",
+        ] {
+            let (dir, request) = plan_fixture(spec);
+            let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();
+            assert!(plan(&epoch).is_ok(), "{spec}");
+            assert!(backend.validate_init(&epoch).is_ok(), "{spec}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
 
         // A source_date_epoch macro definition beside the
         // declared epoch env judges by source: consistent
@@ -6326,7 +6411,7 @@ stray prose
         // The %define and braced spellings judge like %global.
         for spec in [
             "%define optflags -O2 -mtune=native\nName: demo\nVersion: 1\nRelease: 1\n",
-            "%{define:_source_payload w6T4.xzdio}\nName: demo\nVersion: 1\nRelease: 1\n",
+            "%{define:_source_payload w6T0.xzdio}\nName: demo\nVersion: 1\nRelease: 1\n",
         ] {
             let (dir, request) = plan_fixture(spec);
             let epoch = request.with_source_date_epoch(1_765_972_800).unwrap();

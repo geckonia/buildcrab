@@ -4518,6 +4518,15 @@ impl Scanner {
                         }
                     } else if case_variant_builtin(name) && !self.bodies.contains_key(name) {
                         0
+                    } else if !self.any_name_overridden
+                        && !self.overridden_names.contains(name)
+                        && !self.bodies.contains_key(name)
+                        && (crate::rpm::macro_families::STORED_DEFINITION_MACROS.contains(&name)
+                            || name == "python_subpackages")
+                    {
+                        // A modelled family statement defines
+                        // its own known names, never any name.
+                        0
                     } else {
                         let argument_class = self.bodies.get(name).is_some_and(|bodies| {
                             bodies.iter().any(|body| {
@@ -4539,7 +4548,14 @@ impl Scanner {
                     let name = *name;
                     let negated = raw.starts_with("%{!?") || raw.starts_with("%{?!");
                     if *conditional {
-                        if !self.conditional_can_expand(name, negated) {
+                        if !self.conditional_can_expand(name, negated)
+                            || (argument.is_none()
+                                && !self.any_name_overridden
+                                && !self.overridden_names.contains(name)
+                                && !self.bodies.contains_key(name)
+                                && crate::rpm::macro_families::STORED_DEFINITION_MACROS
+                                    .contains(&name))
+                        {
                             0
                         } else if let Some(argument) = argument {
                             self.text_may_generate_replacement_inner(argument, visited, in_body)
@@ -4583,6 +4599,19 @@ impl Scanner {
                                     .max(if Self::tag_shaped(argument) { 1 } else { 0 })
                             })
                         }
+                    } else if !self.any_name_overridden
+                        && !self.overridden_names.contains(name)
+                        && !self.bodies.contains_key(name)
+                        && (argument.is_some_and(|argument| {
+                            crate::rpm::macro_families::modelled_parametric(name, argument)
+                        }) || (argument.is_none()
+                            && crate::rpm::macro_families::STORED_DEFINITION_MACROS
+                                .contains(&name)))
+                    {
+                        // A modelled family invocation expands
+                        // to dependency text, scriptlet shell,
+                        // or its own stored definition.
+                        0
                     } else if self.bodies.contains_key(name)
                         || self.definedness(name) == Definedness::Maybe
                     {
@@ -8898,6 +8927,21 @@ impl Scanner {
                 {
                     hazards.add_both(HazardKind::Generation, construct);
                 }
+            }
+            _ if !self.any_name_overridden
+                && !self.overridden_names.contains(name)
+                && !self.bodies.contains_key(name)
+                && !self.defined.contains(name)
+                && argument.is_some_and(|argument| {
+                    crate::rpm::macro_families::modelled_parametric(name, argument)
+                }) =>
+            {
+                // A modelled macro family (systemd, ruby,
+                // python dependency/scriptlet macros) with
+                // an argument in its grammar expands to
+                // dependency text or scriptlet shell, never
+                // a section. A defined or overridden name
+                // keeps its own expansion above.
             }
             _ => {
                 // An unknown brace form with an argument is

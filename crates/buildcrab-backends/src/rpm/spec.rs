@@ -48,6 +48,9 @@ use rpm_spec::ast::{
 };
 use rpm_spec::parse_result::{Severity, codes};
 
+use crate::rpm::macro_families::{
+    MacroFamilyInputs, STORED_DEFINITION_MACROS, parse_flavor_list, python_generated_packages,
+};
 use crate::rpm::scan::{LineKind, conditional_kind, modelled_pkg_config_value, section_header};
 
 /// One declared source input (`Source0:`, `Patch0:`, `%sourcelist`
@@ -303,6 +306,16 @@ struct Partial {
     packages: Vec<(bool, String, Vec<String>, bool, bool)>,
     dynamic_build_requires: bool,
     macro_definitions: Vec<MacroDefinition>,
+    /// Literal definition bodies in walk order, for the
+    /// python family inputs a spec defines itself
+    /// (`pythons`, `primary_python`, `skip_<flavor>`):
+    /// name, body, and whether the definition is
+    /// conditional.
+    family_definitions: Vec<(String, String, bool)>,
+    /// A bare `%python_subpackages` statement: whether it
+    /// sits inside a conditional, and how many family
+    /// definitions preceded it.
+    python_subpackages: Option<(bool, usize)>,
     includes: usize,
     source_list: usize,
     patch_list: usize,
@@ -1100,6 +1113,18 @@ pub fn parse_spec_for_arch(
     parse_spec_for_arch_and_overrides(source, request_arch, &[])
 }
 
+/// Parse with explicit macro-family inputs (the python
+/// flavor build set) from the caller's macro environment.
+/// Without them `%python_subpackages` derives only from a
+/// literal `%pythons` definition in the spec itself, and
+/// otherwise refuses: the subpackage set is never guessed.
+pub fn parse_spec_with_macro_inputs(
+    source: &str,
+    inputs: &MacroFamilyInputs,
+) -> Result<SpecSummary, BackendError> {
+    parse_spec_inner(source, None, &[], inputs)
+}
+
 /// [`parse_spec_for_arch`] with the macro names the
 /// caller's environment defines or undefines, so an
 /// arch-family token in a conditional naming one is not
@@ -1108,6 +1133,29 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
     source: &str,
     request_arch: Option<&str>,
     overridden_names: &[String],
+) -> Result<SpecSummary, BackendError> {
+    parse_spec_inner(
+        source,
+        request_arch,
+        overridden_names,
+        &MacroFamilyInputs::default(),
+    )
+}
+
+pub(crate) fn parse_spec_for_arch_and_inputs(
+    source: &str,
+    request_arch: Option<&str>,
+    overridden_names: &[String],
+    inputs: &MacroFamilyInputs,
+) -> Result<SpecSummary, BackendError> {
+    parse_spec_inner(source, request_arch, overridden_names, inputs)
+}
+
+fn parse_spec_inner(
+    source: &str,
+    request_arch: Option<&str>,
+    overridden_names: &[String],
+    inputs: &MacroFamilyInputs,
 ) -> Result<SpecSummary, BackendError> {
     // Dependency atoms with non-ASCII characters panic
     // rpm-spec's byte-index slicing; refuse before it.
@@ -1147,7 +1195,34 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         ));
     }
     let normalized = normalize_legacy_dependency_spellings(source, &scan);
+    let (normalized, family_placeholders) =
+        project_family_dependencies(&normalized, &scan, overridden_names);
     let result = rpm_spec::parser::parse_str(&normalized);
+    // The parser cannot represent a conditional branch or
+    // closer inside a section body (`%else` after `%post`
+    // scriptlets): it reports the conditional unterminated
+    // at exactly those directive lines. The scan judges
+    // conditional structure over the whole file and the
+    // summary is the union over branches, so a projection
+    // blanking only those scan-proven directive lines
+    // (line count preserved) carries the same declaration.
+    // Any other parser error, or a projection that still
+    // errors, keeps the original refusal.
+    let result = match conditional_directive_projection(&normalized, &scan, &result) {
+        Some(projected) => {
+            let reparsed = rpm_spec::parser::parse_str(&projected);
+            if reparsed
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity != Severity::Warning)
+            {
+                result
+            } else {
+                reparsed
+            }
+        }
+        None => result,
+    };
     // A bare `%lua{...}` statement in declaration position is not
     // modelled by the parser AST: it surfaces as a line the parser
     // could not recognize at the top level or inside a `%package`
@@ -1195,7 +1270,27 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
     }
 
     let mut partial = Partial::default();
-    walk_items(&result.spec.items, &mut partial, &normalized)?;
+    walk_items(
+        &result.spec.items,
+        &mut partial,
+        &normalized,
+        overridden_names,
+    )?;
+    // Restore projected family invocations verbatim: the
+    // summary dependency is the written construct, the
+    // placeholder was only the parser-facing atom.
+    for dependency in partial
+        .build_requires
+        .iter_mut()
+        .chain(partial.build_conflicts.iter_mut())
+    {
+        for (placeholder, original) in &family_placeholders {
+            dependency.name = dependency.name.replace(placeholder, original);
+            if let Some(constraint) = &mut dependency.constraint {
+                *constraint = constraint.replace(placeholder, original);
+            }
+        }
+    }
     // OS restrictions accumulate across repeated tags;
     // membership is case-insensitive as rpm judges it.
     let names_linux = |values: &[String]| {
@@ -1226,7 +1321,13 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
                 .and_then(|line| normalized.lines().nth(line.saturating_sub(1)))
                 .and_then(bare_statement_from_line)
                 .is_some_and(|statement| {
-                    modelled_bare_statement(&mut partial, &normalized, &statement)
+                    modelled_bare_statement(
+                        &mut partial,
+                        &normalized,
+                        &statement,
+                        overridden_names,
+                        true,
+                    )
                 });
         if !modelled_package_statement {
             carried_warnings.push(warning);
@@ -1368,6 +1469,20 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         &partial.excluded_patches,
     )?;
 
+    if let Some((conditional, definitions_before)) = partial.python_subpackages {
+        derive_python_subpackages(
+            source,
+            &name,
+            &partial.family_definitions,
+            &partial.build_arch,
+            partial.build_arch_conditional,
+            &mut packages,
+            conditional,
+            definitions_before,
+            inputs,
+        )?;
+    }
+
     if let Some(hazard) = scan
         .lines
         .iter()
@@ -1422,6 +1537,169 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         include_present: scan.include_present,
         warnings,
     })
+}
+
+/// The parser projection for conditional branches inside
+/// section bodies: blank exactly the `%else`/`%elif`/
+/// `%endif` lines the parser reported unterminated
+/// (E0002), when the scan proves each is a conditional
+/// branch or closer inside a balanced conditional. Line
+/// count and endings are preserved, so positions still
+/// name the written line. Anything else is `None` and the
+/// original parser refusal stands.
+fn conditional_directive_projection(
+    normalized: &str,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+    result: &rpm_spec::parse_result::ParseResult,
+) -> Option<String> {
+    if scan.final_depth != 0 || scan.unmatched_endif {
+        return None;
+    }
+    let mut blank = Vec::new();
+    for diagnostic in &result.diagnostics {
+        if diagnostic.severity == Severity::Warning {
+            continue;
+        }
+        if diagnostic.code.as_deref() != Some(codes::E_UNTERMINATED_CONDITIONAL) {
+            return None;
+        }
+        let line = diagnostic.span.as_ref()?.start_line as usize;
+        let scanned = scan.lines.get(line.checked_sub(1)?)?;
+        let (directive, _) = scanned.directive?;
+        if !matches!(
+            directive,
+            "else" | "elif" | "elifarch" | "elifnarch" | "elifos" | "elifnos" | "endif"
+        ) || scanned.conditional_depth <= 0
+        {
+            return None;
+        }
+        blank.push(line);
+    }
+    if blank.is_empty() {
+        return None;
+    }
+    let mut projected = String::with_capacity(normalized.len());
+    for (index, line) in normalized.split_inclusive('\n').enumerate() {
+        if blank.contains(&(index + 1)) {
+            projected.push_str(if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            });
+        } else {
+            projected.push_str(line);
+        }
+    }
+    Some(projected)
+}
+
+/// Derive the subpackages a bare `%python_subpackages`
+/// generates, from explicit flavor inputs only: a literal
+/// `%pythons` definition in the spec before the statement
+/// wins over the caller's inputs, `%skip_<flavor>`
+/// definitions before the statement exclude flavors, and
+/// the primary flavor comes from the same two sources.
+/// No flavor list, a conditional or repeated or
+/// macro-bearing definition, a definition the walk did
+/// not surface, another literal `%package` (whose
+/// per-flavor duplication is outside the model), or a
+/// main name outside the flavor-prefix shape refuses
+/// naming the construct instead of guessing the set.
+#[allow(clippy::too_many_arguments)]
+fn derive_python_subpackages(
+    source: &str,
+    main_name: &str,
+    family_definitions: &[(String, String, bool)],
+    build_arch: &[String],
+    build_arch_conditional: bool,
+    packages: &mut Vec<SpecPackage>,
+    conditional: bool,
+    definitions_before: usize,
+    inputs: &MacroFamilyInputs,
+) -> Result<(), BackendError> {
+    let refuse = |reason: &str| {
+        BackendError::Unsupported(format!(
+            "unsupported construct: %python_subpackages {reason}; refusing"
+        ))
+    };
+    if !packages.is_empty() {
+        return Err(refuse(
+            "beside a literal %package, whose per-flavor duplication is not modelled",
+        ));
+    }
+    // Every definition construct naming a family input
+    // must be one the walk surfaced, in order.
+    for name in ["pythons", "primary_python"] {
+        let captured = family_definitions
+            .iter()
+            .filter(|(defined, _, _)| defined == name)
+            .count();
+        if source_definition_constructs(source, name).len() != captured {
+            return Err(refuse(
+                "with a pythons definition the summary cannot represent",
+            ));
+        }
+    }
+    let before = &family_definitions[..definitions_before];
+    let literal_define = |name: &str| -> Result<Option<String>, BackendError> {
+        let definitions: Vec<&(String, String, bool)> = before
+            .iter()
+            .filter(|(defined, _, _)| defined == name)
+            .collect();
+        match definitions.as_slice() {
+            [] => Ok(None),
+            [(_, body, false)] => Ok(Some(body.trim().to_owned())),
+            _ => Err(refuse("with a conditional or repeated pythons definition")),
+        }
+    };
+    let pythons = match literal_define("pythons")? {
+        Some(value) => parse_flavor_list(&value)
+            .ok_or_else(|| refuse("with a non-literal pythons definition"))?,
+        None => inputs
+            .pythons
+            .clone()
+            .ok_or_else(|| refuse("without explicit python flavor inputs"))?,
+    };
+    let primary = match literal_define("primary_python")? {
+        Some(value) => Some(value),
+        None => inputs.primary_python.clone(),
+    };
+    let mut skipped = Vec::new();
+    for (name, _, definition_conditional) in before {
+        if let Some(flavor) = name.strip_prefix("skip_") {
+            if *definition_conditional
+                || source_definition_constructs(source, name).len()
+                    != family_definitions
+                        .iter()
+                        .filter(|(defined, _, _)| defined == name)
+                        .count()
+            {
+                return Err(refuse(
+                    "with a skip definition the summary cannot represent",
+                ));
+            }
+            skipped.push(flavor.to_owned());
+        }
+    }
+    let generated = python_generated_packages(main_name, &pythons, primary.as_deref())
+        .ok_or_else(|| refuse("for a main package name outside the python flavor shape"))?;
+    for name in generated {
+        if skipped
+            .iter()
+            .any(|flavor| name.starts_with(&format!("{flavor}-")))
+        {
+            continue;
+        }
+        packages.push(SpecPackage {
+            name,
+            build_arch: build_arch.to_vec(),
+            build_arch_conditional,
+            conditional,
+        });
+    }
+    Ok(())
 }
 
 /// Split a trigger header at its standalone `--`
@@ -1584,6 +1862,123 @@ fn normalize_dependency_value(tag: DependencyTag, value: &str) -> Option<String>
         return None;
     }
     Some(rendered.join(", "))
+}
+
+/// Project modelled dependency-family invocations in
+/// declaration dependency values to placeholder atoms.
+/// The parser's dependency grammar splits a parametric
+/// invocation at its argument whitespace, mangling the
+/// capability and warning on the unclosed brace; the
+/// family model has already judged the invocation a
+/// single dependency text, so the parser sees one atom
+/// and the summary restores the written construct.
+/// Only declaration position is projected, mirroring the
+/// legacy-spelling pass; a spec-defined or
+/// caller-overridden name is never projected.
+fn project_family_dependencies(
+    source: &str,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+    overridden_names: &[String],
+) -> (String, Vec<(String, String)>) {
+    let physical: Vec<&str> = source.split_inclusive('\n').collect();
+    if physical.len() != scan.lines.len() {
+        return (source.to_owned(), Vec::new());
+    }
+    let mut placeholders: Vec<(String, String)> = Vec::new();
+    let mut out = String::with_capacity(source.len());
+    let mut declaration = true;
+    for (index, line) in physical.iter().enumerate() {
+        let scanned = &scan.lines[index];
+        if let Some(section) = scanned.section {
+            declaration = section == "package";
+        }
+        if !declaration || scanned.kind != LineKind::Normal {
+            out.push_str(line);
+            continue;
+        }
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        let projected = parse_tag_line(body).and_then(|tag| {
+            if tag.number != TagNumber::Bare || !is_dependency_tag(tag.name) {
+                return None;
+            }
+            let value =
+                project_family_value(tag.value, source, overridden_names, &mut placeholders)?;
+            let mut line = body[..tag.value_span.start].to_owned();
+            line.push_str(&value);
+            Some(line)
+        });
+        match projected {
+            Some(line) => {
+                out.push_str(&line);
+                out.push_str(ending);
+            }
+            None => out.push_str(line),
+        }
+    }
+    (out, placeholders)
+}
+
+/// One dependency value with each modelled family
+/// invocation replaced by its placeholder atom, or
+/// `None` when the value carries none.
+fn project_family_value(
+    value: &str,
+    source: &str,
+    overridden_names: &[String],
+    placeholders: &mut Vec<(String, String)>,
+) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut projected = false;
+    while let Some(start) = rest.find("%{") {
+        let tail = &rest[start + 2..];
+        let name_len = tail
+            .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+            .unwrap_or(tail.len());
+        let name = &tail[..name_len];
+        // Balanced-brace span of the whole construct.
+        let mut depth = 0usize;
+        let mut end = None;
+        for (offset, byte) in rest[start..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(start + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let construct = &rest[start..end];
+        let argument = construct[2 + name_len..construct.len() - 1].trim();
+        if crate::rpm::macro_families::is_dependency_family(name)
+            && !overridden_names.iter().any(|n| n == name)
+            && source_definition_constructs(source, name).is_empty()
+            && crate::rpm::macro_families::modelled_parametric(name, argument)
+        {
+            let mut placeholder = format!("%{{__buildcrab_family_{}}}", placeholders.len());
+            while source.contains(&placeholder) {
+                placeholder.insert(placeholder.len() - 1, '_');
+            }
+            out.push_str(&rest[..start]);
+            out.push_str(&placeholder);
+            placeholders.push((placeholder, construct.to_owned()));
+            projected = true;
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    if !projected {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// One parser diagnostic as code and position. The parser's
@@ -2506,7 +2901,13 @@ fn balanced_construct(line: &str) -> bool {
 /// Whether a bare statement is modelled, registering a
 /// definition it performs. Anything else fails closed at
 /// the caller naming the macro.
-fn modelled_bare_statement(partial: &mut Partial, source: &str, statement: &BareStatement) -> bool {
+fn modelled_bare_statement(
+    partial: &mut Partial,
+    source: &str,
+    statement: &BareStatement,
+    overridden_names: &[String],
+    in_package_body: bool,
+) -> bool {
     if statement.unmodelled_form {
         return false;
     }
@@ -2536,6 +2937,11 @@ fn modelled_bare_statement(partial: &mut Partial, source: &str, statement: &Bare
         let Some((name, body)) = parse_definition_text(text) else {
             return false;
         };
+        partial.family_definitions.push((
+            name.clone(),
+            body.clone(),
+            partial.conditional_depth > 0,
+        ));
         partial.macro_definitions.push(MacroDefinition {
             name,
             class: classify_macro_body(&body),
@@ -2594,6 +3000,41 @@ fn modelled_bare_statement(partial: &mut Partial, source: &str, statement: &Bare
             }
             _ => false,
         };
+    }
+    // Modelled macro families at the top level. A name the
+    // spec defines keeps its own expansion and falls
+    // through to the generic judgement below; a caller
+    // override of the family name refuses, since the
+    // expansion is then not the family's.
+    if !in_package_body
+        && statement.args.is_none()
+        && !partial
+            .macro_definitions
+            .iter()
+            .any(|definition| definition.name == statement.name)
+        && source_definition_constructs(source, &statement.name).is_empty()
+    {
+        if statement.name == "python_subpackages" && statement.conditional == ConditionalMacro::None
+        {
+            if overridden_names.iter().any(|name| name == &statement.name)
+                || partial.python_subpackages.is_some()
+            {
+                return false;
+            }
+            partial.python_subpackages = Some((
+                partial.conditional_depth > 0,
+                partial.family_definitions.len(),
+            ));
+            return true;
+        }
+        if STORED_DEFINITION_MACROS.contains(&statement.name.as_str())
+            && matches!(
+                statement.conditional,
+                ConditionalMacro::None | ConditionalMacro::IfDefined
+            )
+        {
+            return !overridden_names.iter().any(|name| name == &statement.name);
+        }
     }
     // A bare invocation. Arguments can land in the body, so a
     // parametric invocation is unmodelled.
@@ -2926,7 +3367,12 @@ fn refuse_declaration_grammar_gaps(
     Ok(())
 }
 
-fn walk_items(items: &[SpecItem], partial: &mut Partial, source: &str) -> Result<(), BackendError> {
+fn walk_items(
+    items: &[SpecItem],
+    partial: &mut Partial,
+    source: &str,
+    overridden_names: &[String],
+) -> Result<(), BackendError> {
     for item in items {
         match item {
             SpecItem::Preamble(preamble) => walk_preamble(preamble, None, partial)?,
@@ -2935,10 +3381,10 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial, source: &str) -> Result
                 partial.conditional_depth += 1;
                 let walked = (|| {
                     for branch in &block.branches {
-                        walk_items(&branch.body, partial, source)?;
+                        walk_items(&branch.body, partial, source, overridden_names)?;
                     }
                     if let Some(otherwise) = &block.otherwise {
-                        walk_items(otherwise, partial, source)?;
+                        walk_items(otherwise, partial, source, overridden_names)?;
                     }
                     Ok(())
                 })();
@@ -2950,10 +3396,16 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial, source: &str) -> Result
             // is registered so a bare invocation of the name
             // is judged against it. Build toggles likewise.
             SpecItem::MacroDef(definition) => {
+                let body = render_text(&definition.body)?;
+                if matches!(definition.kind, MacroDefKind::Define | MacroDefKind::Global) {
+                    partial.family_definitions.push((
+                        definition.name.clone(),
+                        body.clone(),
+                        partial.conditional_depth > 0,
+                    ));
+                }
                 let class = match definition.kind {
-                    MacroDefKind::Define | MacroDefKind::Global => {
-                        classify_macro_body(&render_text(&definition.body)?)
-                    }
+                    MacroDefKind::Define | MacroDefKind::Global => classify_macro_body(&body),
                     MacroDefKind::Undefine => MacroClass::Undefine,
                     _ => MacroClass::Other,
                 };
@@ -2972,8 +3424,13 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial, source: &str) -> Result
                 partial.inputs.push(SpecInput { label, value });
             }
             SpecItem::Statement(statement) => {
-                if !modelled_bare_statement(partial, source, &bare_statement_from_macro(statement))
-                {
+                if !modelled_bare_statement(
+                    partial,
+                    source,
+                    &bare_statement_from_macro(statement),
+                    overridden_names,
+                    false,
+                ) {
                     return Err(BackendError::Unsupported(format!(
                         "bare top-level macro statement not supported: %{}",
                         statement.name
@@ -5777,6 +6234,124 @@ echo gcc
         ))
         .unwrap();
         assert!(!summary.warnings.is_empty());
+    }
+
+    #[test]
+    fn macro_family_shapes_parse_and_exotic_refuse() {
+        // Systemd scriptlet, ruby and python dependency
+        // macros, and the stored-definition python build
+        // set statement expand to shell, dependency text,
+        // or a definition, never a package.
+        let ruby = parse_spec(&format!(
+            "{HEAD}BuildRequires: %{{ruby >= 2.0}}\nBuildRequires: %{{rubygem gem2rpm}}\n%description\nx\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            ruby.build_requires
+                .iter()
+                .map(|dep| dep.name.as_str())
+                .collect::<Vec<_>>(),
+            ["%{ruby >= 2.0}", "%{rubygem gem2rpm}"]
+        );
+        for spec in [
+            format!(
+                "{HEAD}%description\nx\n%preun\n%{{systemd_user_preun plasma-kwin_wayland.service}}\n"
+            ),
+            format!(
+                "{HEAD}BuildRequires: %{{ruby >= 2.0}}\nBuildRequires: %{{rubygem gem2rpm}}\n%description\nx\n"
+            ),
+            format!(
+                "{HEAD}BuildRequires: %{{python_module foo >= 1}}\n%description\nx\n"
+            ),
+            "%{?sle15_python_module_pythons}\nName: python-demo\nVersion: 1\nRelease: 1\nSummary: x\nLicense: MIT\nBuildRequires: %{python_module foo}\n%description\nx\n"
+                .to_string(),
+        ] {
+            let summary = parse_spec(&spec).unwrap();
+            assert!(summary.warnings.is_empty(), "{spec:?}: {:?}", summary.warnings);
+        }
+        // Exotic arguments and a spec-redefined family name
+        // keep the fail-closed refusal.
+        for spec in [
+            format!("{HEAD}BuildRequires: %{{ruby %package sub}}\n"),
+            format!("{HEAD}%description\nx\n%preun\n%{{systemd_user_preun $(echo x)}}\n"),
+            format!("%define ruby(x) %package sub \\\n%description sub\n{HEAD}%{{ruby >= 2.0}}\n"),
+            format!(
+                "%define sle15_python_module_pythons %package sub\n{HEAD}%{{?sle15_python_module_pythons}}\n"
+            ),
+        ] {
+            assert!(parse_spec(&spec).is_err(), "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn python_subpackages_derive_from_explicit_flavors() {
+        let inputs = MacroFamilyInputs::from_macro_values(
+            Some("python311 python312 python313"),
+            Some("python313"),
+        );
+        let spec = "Name: python-demo\nVersion: 1\nRelease: 1\nSummary: x\nLicense: MIT\nBuildArch: noarch\n%python_subpackages\n%description\nx\n";
+        let summary = parse_spec_with_macro_inputs(spec, &inputs).unwrap();
+        assert_eq!(
+            summary.package_names().collect::<Vec<_>>(),
+            [
+                "python-demo",
+                "python311-demo",
+                "python312-demo",
+                "python313-demo"
+            ]
+        );
+        assert!(
+            summary
+                .packages
+                .iter()
+                .all(|package| package.build_arch == ["noarch"] && !package.conditional)
+        );
+        // No flavor inputs and no spec definition: refuse,
+        // never guess the build set.
+        assert!(parse_spec(spec).is_err());
+        // A literal spec definition is an explicit input;
+        // skip definitions exclude flavors.
+        let summary = parse_spec(
+            "%define pythons python311 python313\n%define skip_python311 1\nName: python3-demo\nVersion: 1\nRelease: 1\nSummary: x\nLicense: MIT\n%python_subpackages\n%description\nx\n",
+        );
+        // python3- main name without a primary flavor
+        // refuses even with a build set.
+        assert!(summary.is_err());
+        let summary = parse_spec(
+            "%define pythons python311 python313\n%define primary_python python313\n%define skip_python311 1\nName: python3-demo\nVersion: 1\nRelease: 1\nSummary: x\nLicense: MIT\n%python_subpackages\n%description\nx\n",
+        )
+        .unwrap();
+        assert_eq!(
+            summary.package_names().collect::<Vec<_>>(),
+            ["python3-demo"]
+        );
+        // A literal subpackage beside the statement is
+        // outside the model.
+        assert!(
+            parse_spec_with_macro_inputs(
+                "Name: python-demo\nVersion: 1\nRelease: 1\nSummary: x\nLicense: MIT\n%python_subpackages\n%package devel\nSummary: d\n%description\nx\n",
+                &inputs,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn conditional_scriptlet_branches_parse() {
+        // The curl shape: scriptlet sections in one
+        // conditional branch, the ldconfig scriptlet macro
+        // in the other. The summary is the union and the
+        // literal package stands.
+        let summary = parse_spec(&format!(
+            "{HEAD}%package -n libdemo4\nSummary: l\n%description -n libdemo4\nl\n%if 0%{{?sle_version}} < 150400\n%post -n libdemo4 -p /sbin/ldconfig\n%postun -n libdemo4 -p /sbin/ldconfig\n%else\n%ldconfig_scriptlets -n libdemo%{{?psuffix}}4\n%endif\n%files -n libdemo4\n%{{_libdir}}/libdemo.so.4\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            summary.package_names().collect::<Vec<_>>(),
+            ["demo", "libdemo4"]
+        );
+        // An unmatched closer is not projected away.
+        assert!(parse_spec(&format!("{HEAD}%description\nx\n%post\necho x\n%endif\n")).is_err());
     }
 
     #[test]

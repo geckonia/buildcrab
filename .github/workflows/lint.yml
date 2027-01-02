@@ -44,6 +44,7 @@ jobs:
           narration-scan: both
           narration-base: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'HEAD^' }}
           narration-allowlist-file: .narration-allowlist
+          narration-comment-length: "true"
           dependency-review-fail-on-severity: low
           dependency-review-comment-summary-in-pr: never
           # Mirrors deny.toml.

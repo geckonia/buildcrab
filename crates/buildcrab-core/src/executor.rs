@@ -3253,6 +3253,18 @@ enum BindFlagsError {
         mountpoint: PathBuf,
         reason: &'static str,
     },
+    /// `statvfs` on the mount failed, so its flags are
+    /// unreadable rather than measured and missing.
+    Unreadable {
+        mountpoint: PathBuf,
+        error: rustix::io::Errno,
+    },
+    /// Enumerating the mount tree failed before any
+    /// mount could be measured; the cause is kept.
+    EnumerationFailed {
+        mountpoint: PathBuf,
+        error: String,
+    },
 }
 
 /// The restrictive mount flags this helper can verify,
@@ -3349,17 +3361,17 @@ fn remount_flags(
 }
 
 /// One mount in a bind tree, identified by mount id
-/// and mount point, with its measured flags (`None`
-/// for an unreadable mount). `top` marks the mount on
-/// the bind target itself, as opposed to a submount
-/// below it.
+/// and mount point, with its measured flags or the
+/// `statvfs` error that made them unreadable. `top`
+/// marks the mount on the bind target itself, as
+/// opposed to a submount below it.
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 struct MeasuredMount {
     id: u32,
     mountpoint: PathBuf,
     top: bool,
-    actual: Option<rustix::fs::StatVfsMountFlags>,
+    actual: Result<rustix::fs::StatVfsMountFlags, rustix::io::Errno>,
 }
 
 /// The mount tree rooted at `target` in mountinfo
@@ -3371,24 +3383,39 @@ struct MeasuredMount {
 /// a covered mount that merely shares the path prefix
 /// (planted under the target before the bind, now
 /// unreachable) is not measured through the covering
-/// mount. `None` when the table is malformed, mount
-/// ids repeat, `target` carries no mount or stacked
-/// mounts, a descendant's mount point lies outside
-/// `target`, or one mount point is stacked over
-/// another in the tree: a hidden lower mount cannot
-/// be measured through its path, so the tree cannot
-/// be verified whole.
+/// mount. A malformed table keeps its parse cause;
+/// repeated mount ids, no mount or stacked mounts
+/// on `target`, a descendant's mount point outside
+/// `target`, or one mount point stacked over another
+/// in the tree refuse as a failed verification: a
+/// hidden lower mount cannot be measured through its
+/// path, so the tree cannot be verified whole.
 #[cfg(target_os = "linux")]
-fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, PathBuf, bool)>> {
-    let entries = crate::fsutil::mountinfo_mounts(text).ok()?;
+fn mount_tree(
+    text: &str,
+    target: &Path,
+    recursive: bool,
+) -> Result<Vec<(u32, PathBuf, bool)>, BindFlagsError> {
+    let cannot_enumerate = || BindFlagsError::VerificationFailed {
+        mountpoint: target.to_path_buf(),
+        reason: "the mount tree cannot be enumerated",
+    };
+    let entries = crate::fsutil::mountinfo_mounts(text).map_err(|error| {
+        BindFlagsError::EnumerationFailed {
+            mountpoint: target.to_path_buf(),
+            error,
+        }
+    })?;
     let mut ids = std::collections::BTreeSet::new();
     if entries.iter().any(|entry| !ids.insert(entry.id)) {
-        return None;
+        return Err(cannot_enumerate());
     }
     let mut tops = entries.iter().filter(|entry| entry.mountpoint == target);
-    let top = tops.next()?;
+    let Some(top) = tops.next() else {
+        return Err(cannot_enumerate());
+    };
     if tops.next().is_some() {
-        return None;
+        return Err(cannot_enumerate());
     }
     let top_id = top.id;
     let mut tree = vec![top];
@@ -3398,10 +3425,10 @@ fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, Pa
         while let Some(parent) = frontier.pop() {
             for entry in entries.iter().filter(|entry| entry.parent_id == parent) {
                 if !seen.insert(entry.id) {
-                    return None;
+                    return Err(cannot_enumerate());
                 }
                 if !entry.mountpoint.starts_with(target) {
-                    return None;
+                    return Err(cannot_enumerate());
                 }
                 frontier.push(entry.id);
                 tree.push(entry);
@@ -3418,9 +3445,9 @@ fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, Pa
         .iter()
         .any(|(_, mountpoint, _)| !seen.insert(mountpoint))
     {
-        return None;
+        return Err(cannot_enumerate());
     }
-    Some(points)
+    Ok(points)
 }
 
 /// The mounts a bind on `target` must verify: the
@@ -3430,12 +3457,19 @@ fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, Pa
 /// target must be a mount point in both shapes, so a
 /// plain file or directory standing where the bind
 /// should be never passes on its parent mount's
-/// flags. `None` when the tree cannot be enumerated.
+/// flags. Enumeration failures keep their cause.
 #[cfg(target_os = "linux")]
-fn bind_mount_tree(target: &Path, recursive: bool) -> Option<Vec<(u32, PathBuf, bool)>> {
-    let target = target.canonicalize().ok()?;
-    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    mount_tree(&text, &target, recursive)
+fn bind_mount_tree(
+    target: &Path,
+    recursive: bool,
+) -> Result<Vec<(u32, PathBuf, bool)>, BindFlagsError> {
+    let enumeration_failed = |error: std::io::Error| BindFlagsError::EnumerationFailed {
+        mountpoint: target.to_path_buf(),
+        error: error.to_string(),
+    };
+    let canonical = target.canonicalize().map_err(enumeration_failed)?;
+    let text = std::fs::read_to_string("/proc/self/mountinfo").map_err(enumeration_failed)?;
+    mount_tree(&text, &canonical, recursive)
 }
 
 /// Whether a mount carrying `actual` satisfies
@@ -3476,7 +3510,9 @@ fn mount_acceptable(
 /// not satisfy `required`. Extra restrictive flags
 /// pass: a masked read-only submount under a
 /// read-write procfs requirement is stricter than
-/// required, not a failure.
+/// required, not a failure. An unreadable mount is
+/// not measured-but-missing; it is reported through
+/// [`unreadable_mount`] with its `statvfs` error.
 #[cfg(target_os = "linux")]
 fn unacceptable_mounts(
     mounts: &[MeasuredMount],
@@ -3487,10 +3523,24 @@ fn unacceptable_mounts(
         .filter(|mount| {
             mount
                 .actual
-                .is_none_or(|actual| !mount_acceptable(actual, required, mount.top))
+                .is_ok_and(|actual| !mount_acceptable(actual, required, mount.top))
         })
         .map(|mount| mount.mountpoint.clone())
         .collect()
+}
+
+/// The first unreadable mount in `mounts`, as the
+/// refusal naming it and preserving the `statvfs`
+/// error that made its flags unreadable.
+#[cfg(target_os = "linux")]
+fn unreadable_mount(mounts: &[MeasuredMount]) -> Option<BindFlagsError> {
+    mounts.iter().find_map(|mount| match mount.actual {
+        Ok(_) => None,
+        Err(error) => Some(BindFlagsError::Unreadable {
+            mountpoint: mount.mountpoint.clone(),
+            error,
+        }),
+    })
 }
 
 /// Whether two measurements name the same mounts:
@@ -3504,32 +3554,46 @@ fn unacceptable_mounts(
 /// mark at equal length names the same tree.
 #[cfg(target_os = "linux")]
 fn mount_tree_unchanged(first: &[MeasuredMount], second: &[MeasuredMount]) -> bool {
-    first.len() == second.len()
-        && first.iter().all(|a| {
-            second
-                .iter()
-                .any(|b| a.id == b.id && a.mountpoint == b.mountpoint && a.top == b.top)
-        })
+    if first.len() != second.len() {
+        return false;
+    }
+    // Mount ids are unique within a measurement, so
+    // index the second by id and compare each mount
+    // point and top mark once instead of rescanning.
+    let mut by_id = std::collections::BTreeMap::new();
+    for mount in second {
+        if by_id.insert(mount.id, mount).is_some() {
+            return false;
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    first.iter().all(|a| {
+        seen.insert(a.id)
+            && by_id
+                .get(&a.id)
+                .is_some_and(|b| a.mountpoint == b.mountpoint && a.top == b.top)
+    })
 }
 
 /// Measure every mount in the bind tree on `target`
 /// with `statvfs`.
 #[cfg(target_os = "linux")]
-fn measure_mount_tree(target: &Path, recursive: bool) -> Option<Vec<MeasuredMount>> {
-    Some(
-        bind_mount_tree(target, recursive)?
-            .into_iter()
-            .map(|(id, mountpoint, top)| {
-                let actual = rustix::fs::statvfs(&mountpoint).map(|vfs| vfs.f_flag).ok();
-                MeasuredMount {
-                    id,
-                    mountpoint,
-                    top,
-                    actual,
-                }
-            })
-            .collect(),
-    )
+fn measure_mount_tree(
+    target: &Path,
+    recursive: bool,
+) -> Result<Vec<MeasuredMount>, BindFlagsError> {
+    Ok(bind_mount_tree(target, recursive)?
+        .into_iter()
+        .map(|(id, mountpoint, top)| {
+            let actual = rustix::fs::statvfs(&mountpoint).map(|vfs| vfs.f_flag);
+            MeasuredMount {
+                id,
+                mountpoint,
+                top,
+                actual,
+            }
+        })
+        .collect())
 }
 
 /// Accept the bind on `target` only once every mount
@@ -3554,6 +3618,39 @@ fn ensure_bind_flags(
     recursive: bool,
 ) -> Result<(), BindFlagsError> {
     use nix::mount::{MsFlags, mount};
+    ensure_bind_flags_with(
+        target,
+        flags,
+        || measure_mount_tree(target, recursive),
+        |measured_mount, actual| {
+            mount(
+                None::<&str>,
+                &measured_mount.mountpoint,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | remount_flags(flags, actual),
+                None::<&str>,
+            )
+            .map_err(|error| BindFlagsError::Remount {
+                mountpoint: measured_mount.mountpoint.clone(),
+                error,
+            })
+        },
+    )
+}
+
+/// The verification sequence over injected
+/// measurement and remount steps, so a measurement
+/// failure on either pass is exercised directly: an
+/// unreadable mount refuses with its `statvfs`
+/// error on the first pass and the re-measurement
+/// alike, never as flags measured and missing.
+#[cfg(target_os = "linux")]
+fn ensure_bind_flags_with(
+    target: &Path,
+    flags: nix::mount::MsFlags,
+    mut measure: impl FnMut() -> Result<Vec<MeasuredMount>, BindFlagsError>,
+    mut remount: impl FnMut(&MeasuredMount, rustix::fs::StatVfsMountFlags) -> Result<(), BindFlagsError>,
+) -> Result<(), BindFlagsError> {
     let verification_failed =
         |mountpoint: &Path, reason: &'static str| BindFlagsError::VerificationFailed {
             mountpoint: mountpoint.to_path_buf(),
@@ -3565,46 +3662,26 @@ fn ensure_bind_flags(
             "the required flags cannot be verified",
         ));
     };
-    let Some(measured) = measure_mount_tree(target, recursive) else {
-        return Err(verification_failed(
-            target,
-            "the mount tree cannot be enumerated",
-        ));
-    };
-    if let Some(mount) = measured.iter().find(|mount| mount.actual.is_none()) {
-        return Err(verification_failed(
-            &mount.mountpoint,
-            "the mount flags cannot be read",
-        ));
+    let measured = measure()?;
+    if let Some(unreadable) = unreadable_mount(&measured) {
+        return Err(unreadable);
     }
     for (measured_mount, actual) in measured
         .iter()
-        .filter_map(|mount| mount.actual.map(|actual| (mount, actual)))
+        .filter_map(|mount| mount.actual.ok().map(|actual| (mount, actual)))
         .filter(|(mount, actual)| !mount_acceptable(*actual, required, mount.top))
     {
-        mount(
-            None::<&str>,
-            &measured_mount.mountpoint,
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | remount_flags(flags, actual),
-            None::<&str>,
-        )
-        .map_err(|error| BindFlagsError::Remount {
-            mountpoint: measured_mount.mountpoint.clone(),
-            error,
-        })?;
+        remount(measured_mount, actual)?;
     }
-    let Some(remeasured) = measure_mount_tree(target, recursive) else {
-        return Err(verification_failed(
-            target,
-            "the mount tree cannot be enumerated",
-        ));
-    };
+    let remeasured = measure()?;
     if !mount_tree_unchanged(&measured, &remeasured) {
         return Err(verification_failed(
             target,
             "the mount tree changed during verification",
         ));
+    }
+    if let Some(unreadable) = unreadable_mount(&remeasured) {
+        return Err(unreadable);
     }
     match unacceptable_mounts(&remeasured, required).first() {
         None => Ok(()),
@@ -3733,6 +3810,34 @@ fn mount_pseudo_fs(spec: &PseudoFsMount) -> Result<(), String> {
             "unsupported: mounting {} on {} denied: {error}; \
              bind-mounting {} there succeeded but {} could not be \
              verified to carry the restrictive flags: {reason}; \
+             refusing instead of running without {}",
+            spec.label,
+            spec.target.display(),
+            spec.source.display(),
+            mountpoint.display(),
+            spec.source.display()
+        ),
+        Some(BindFlagsError::Unreadable {
+            mountpoint,
+            error: read_error,
+        }) => format!(
+            "unsupported: mounting {} on {} denied: {error}; \
+             bind-mounting {} there succeeded but the flags on {} \
+             cannot be read: {read_error}; \
+             refusing instead of running without {}",
+            spec.label,
+            spec.target.display(),
+            spec.source.display(),
+            mountpoint.display(),
+            spec.source.display()
+        ),
+        Some(BindFlagsError::EnumerationFailed {
+            mountpoint,
+            error: enum_error,
+        }) => format!(
+            "unsupported: mounting {} on {} denied: {error}; \
+             bind-mounting {} there succeeded but the mount tree \
+             on {} cannot be enumerated: {enum_error}; \
              refusing instead of running without {}",
             spec.label,
             spec.target.display(),
@@ -3908,6 +4013,22 @@ fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
                 "unsupported: bind-mounting {} on {} succeeded but {} \
                  could not be verified to carry the restrictive \
                  flags: {reason}; refusing instead of a plain file",
+                source.display(),
+                target.display(),
+                mountpoint.display()
+            ),
+            BindFlagsError::Unreadable { mountpoint, error } => format!(
+                "unsupported: bind-mounting {} on {} succeeded but \
+                 the flags on {} cannot be read: {error}; \
+                 refusing instead of a plain file",
+                source.display(),
+                target.display(),
+                mountpoint.display()
+            ),
+            BindFlagsError::EnumerationFailed { mountpoint, error } => format!(
+                "unsupported: bind-mounting {} on {} succeeded but \
+                 the mount tree on {} cannot be enumerated: {error}; \
+                 refusing instead of a plain file",
                 source.display(),
                 target.display(),
                 mountpoint.display()
@@ -4896,7 +5017,7 @@ mod tests {
             | StatVfsMountFlags::NOSUID
             | StatVfsMountFlags::NODEV
             | StatVfsMountFlags::NOEXEC;
-        assert!(unacceptable_mounts(&[measured(Some(all))], required).is_empty());
+        assert!(unacceptable_mounts(&[measured(Ok(all))], required).is_empty());
         // The top mount is never masked: losing any
         // one flag, nodev and noexec included, is
         // unacceptable even in the read-only, nosuid
@@ -4908,13 +5029,13 @@ mod tests {
             StatVfsMountFlags::NOEXEC,
         ] {
             assert_eq!(
-                unacceptable_mounts(&[measured(Some(all - dropped))], required),
+                unacceptable_mounts(&[measured(Ok(all - dropped))], required),
                 vec![top.clone()]
             );
         }
         assert_eq!(
             unacceptable_mounts(
-                &[measured(Some(
+                &[measured(Ok(
                     StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOSUID
                 ))],
                 required
@@ -4932,7 +5053,7 @@ mod tests {
         };
         assert!(
             unacceptable_mounts(
-                &[submount(Some(
+                &[submount(Ok(
                     StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOSUID
                 ))],
                 required
@@ -4941,7 +5062,7 @@ mod tests {
         );
         for dropped in [StatVfsMountFlags::RDONLY, StatVfsMountFlags::NOSUID] {
             assert_eq!(
-                unacceptable_mounts(&[submount(Some(all - dropped))], required),
+                unacceptable_mounts(&[submount(Ok(all - dropped))], required),
                 vec![PathBuf::from("/root/sys/firmware")]
             );
         }
@@ -4957,26 +5078,88 @@ mod tests {
         ] {
             assert_eq!(remount_flags(MsFlags::empty(), vfs_flag), mount_flag);
         }
-        // An unreadable mount carries nothing.
-        assert_eq!(
-            unacceptable_mounts(&[measured(None)], required),
-            vec![top.clone()]
+        // An unreadable mount is not measured-but-
+        // missing: it keeps its statvfs error and is
+        // reported as unreadable, on either pass.
+        let unreadable = measured(Err(rustix::io::Errno::ACCESS));
+        assert!(
+            unacceptable_mounts(&[measured(Err(rustix::io::Errno::ACCESS))], required).is_empty()
         );
+        assert_eq!(
+            unreadable_mount(&[unreadable]),
+            Some(BindFlagsError::Unreadable {
+                mountpoint: top.clone(),
+                error: rustix::io::Errno::ACCESS,
+            })
+        );
+        assert_eq!(unreadable_mount(&[measured(Ok(all))]), None);
         assert_eq!(required_statvfs_flags(MsFlags::empty()), None);
         assert_eq!(
             required_statvfs_flags(MsFlags::MS_NOSUID | MsFlags::MS_BIND),
             None
         );
-        // The measurement failure itself: a verifiable
+        // The enumeration failure itself: a verifiable
         // requirement on a missing child of a real
-        // directory cannot be enumerated or measured.
+        // directory cannot be enumerated, and the
+        // underlying cause is kept, not flattened.
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
+        match ensure_bind_flags(&missing, MsFlags::MS_NOSUID, false) {
+            Err(BindFlagsError::EnumerationFailed { mountpoint, error }) => {
+                assert_eq!(mountpoint, missing);
+                assert!(!error.is_empty(), "enumeration cause kept");
+            }
+            other => panic!("expected enumeration failure, got {other:?}"),
+        }
+        // An injected measurement error on either
+        // pass refuses as unreadable with its error,
+        // distinct from flags measured and missing
+        // after remounting.
+        let measured_ok = |actual| {
+            vec![MeasuredMount {
+                id: 1,
+                mountpoint: top.clone(),
+                top: true,
+                actual,
+            }]
+        };
+        for pass in [0, 1] {
+            let mut calls = 0;
+            let result = ensure_bind_flags_with(
+                &top,
+                MsFlags::MS_NOSUID,
+                || {
+                    calls += 1;
+                    if calls - 1 == pass {
+                        Ok(measured_ok(Err(rustix::io::Errno::IO)))
+                    } else {
+                        Ok(measured_ok(Ok(StatVfsMountFlags::NOSUID)))
+                    }
+                },
+                |_, _| Ok(()),
+            );
+            assert_eq!(
+                result,
+                Err(BindFlagsError::Unreadable {
+                    mountpoint: top.clone(),
+                    error: rustix::io::Errno::IO,
+                }),
+                "pass {pass}"
+            );
+        }
+        // Measured but still missing after the
+        // remount is its own refusal.
+        let result = ensure_bind_flags_with(
+            &top,
+            MsFlags::MS_NOSUID,
+            || Ok(measured_ok(Ok(StatVfsMountFlags::empty()))),
+            |_, _| Ok(()),
+        );
         assert_eq!(
-            ensure_bind_flags(&missing, MsFlags::MS_NOSUID, false),
+            result,
             Err(BindFlagsError::VerificationFailed {
-                mountpoint: missing,
-                reason: "the mount tree cannot be enumerated",
+                mountpoint: top.clone(),
+                reason: "the restrictive flags are still missing after remounting",
             })
         );
         assert_eq!(
@@ -5041,7 +5224,7 @@ mod tests {
             id,
             mountpoint: PathBuf::from(mountpoint),
             top,
-            actual: Some(actual),
+            actual: Ok(actual),
         };
         let sys_measured = [
             measured(
@@ -5120,16 +5303,38 @@ mod tests {
         let stacked = "\
 1 0 0:1 / /root/sys ro - sysfs sysfs ro\n\
 2 1 0:2 / /root/sys rw - tmpfs tmpfs rw\n";
-        assert_eq!(mount_tree(stacked, Path::new("/root/sys"), true), None);
-        assert_eq!(mount_tree(text, Path::new("/root/missing"), true), None);
-        assert_eq!(mount_tree("garbage\n", Path::new("/root/sys"), true), None);
+        let cannot_enumerate = |target: &str| {
+            Err(BindFlagsError::VerificationFailed {
+                mountpoint: PathBuf::from(target),
+                reason: "the mount tree cannot be enumerated",
+            })
+        };
+        assert_eq!(
+            mount_tree(stacked, Path::new("/root/sys"), true),
+            cannot_enumerate("/root/sys")
+        );
+        assert_eq!(
+            mount_tree(text, Path::new("/root/missing"), true),
+            cannot_enumerate("/root/missing")
+        );
+        // A malformed table keeps its parse cause.
+        match mount_tree("garbage\n", Path::new("/root/sys"), true) {
+            Err(BindFlagsError::EnumerationFailed { mountpoint, error }) => {
+                assert_eq!(mountpoint, PathBuf::from("/root/sys"));
+                assert!(error.contains("garbage"), "{error}");
+            }
+            other => panic!("expected enumeration failure, got {other:?}"),
+        }
         // A descendant mount point outside the target
         // cannot be measured through its path as part
         // of this tree.
         let escaped = "\
 1 0 0:1 / /root/sys ro - sysfs sysfs ro\n\
 2 1 0:2 / /elsewhere rw - tmpfs tmpfs rw\n";
-        assert_eq!(mount_tree(escaped, Path::new("/root/sys"), true), None);
+        assert_eq!(
+            mount_tree(escaped, Path::new("/root/sys"), true),
+            cannot_enumerate("/root/sys")
+        );
     }
 
     #[cfg(target_os = "linux")]

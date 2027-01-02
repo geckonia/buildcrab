@@ -244,8 +244,17 @@ impl ApiJobCreator {
                 .trim()
                 .to_owned(),
         };
-        if namespace.is_empty() {
-            return Err("kubernetes namespace must not be empty".to_owned());
+        if namespace.is_empty()
+            || namespace.len() > 63
+            || !namespace
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            || namespace.starts_with('-')
+            || namespace.ends_with('-')
+        {
+            return Err(format!(
+                "kubernetes namespace {namespace:?} must be a DNS label"
+            ));
         }
         let mut tls = ureq::tls::TlsConfig::builder();
         if kubernetes.insecure_skip_tls_verify {
@@ -475,4 +484,3 @@ mod tests {
         );
     }
 }
-

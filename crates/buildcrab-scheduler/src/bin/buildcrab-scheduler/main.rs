@@ -173,10 +173,9 @@ impl DriverHooks for Hooks {
         // An absent candidate file is "nothing to publish
         // yet"; a present malformed one is an operator error
         // the step must not judge past.
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("publish candidate {}: {error}", path.display())),
+        let text = match read_bounded(path, "publish candidate")? {
+            Some(text) => text,
+            None => return Ok(None),
         };
         let set: PublishSet = serde_json::from_str(&text)
             .map_err(|error| format!("publish candidate {}: {error}", path.display()))?;
@@ -219,17 +218,56 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> 
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    // Create-new under a process-unique name: a pre-planted
+    // symlink at a predictable path must not redirect the
+    // publish write.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
     let temporary = parent.join(format!(
-        ".tmp-{}-{}",
+        ".tmp-{}-{nonce}-{}",
         std::process::id(),
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     ));
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("publish {}: {error}", temporary.display()))?;
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| format!("publish {}: {error}", temporary.display()))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("publish {}: {error}", temporary.display()))?;
+    }
     std::fs::rename(&temporary, path)
         .map_err(|error| format!("publish {}: {error}", path.display()))
+}
+
+/// Read an operator file with a size bound: absent means
+/// none yet, over the bound is named, never truncated into
+/// a parse of a prefix.
+fn read_bounded(path: &std::path::Path, what: &str) -> Result<Option<String>, String> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_BYTES => {
+            return Err(format!(
+                "{what} {} is {} bytes, over the {MAX_BYTES} bound",
+                path.display(),
+                metadata.len()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{what} {}: {error}", path.display())),
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{what} {}: {error}", path.display())),
+    }
 }
 
 /// Jobs from the jobs file: absent file means none yet, a
@@ -238,10 +276,8 @@ fn read_jobs(config: &Config) -> Result<Vec<JobSpec>, String> {
     let Some(path) = &config.jobs_path else {
         return Ok(Vec::new());
     };
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("jobs {}: {error}", path.display())),
+    let Some(text) = read_bounded(path, "jobs")? else {
+        return Ok(Vec::new());
     };
     serde_json::from_str(&text).map_err(|error| format!("jobs {}: {error}", path.display()))
 }

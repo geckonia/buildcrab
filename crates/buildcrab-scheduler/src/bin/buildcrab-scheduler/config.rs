@@ -318,8 +318,8 @@ impl Config {
     /// Refuse inconsistent configuration whole, naming the
     /// field, before any state or transport is touched.
     pub fn validate(&self) -> Result<(), String> {
-        if self.interval_ms == 0 {
-            return Err("interval_ms must not be zero".to_owned());
+        if self.interval_ms == 0 || self.interval_ms > 3_600_000 {
+            return Err("interval_ms must be between 1 and 3600000".to_owned());
         }
         if self.retry_max_attempts == 0 {
             return Err("retry_max_attempts must be at least 1".to_owned());
@@ -349,6 +349,12 @@ impl Config {
         }
         if self.kubernetes.is_none() && self.workers.is_empty() {
             return Err("no workers and no pools: nothing can take a job".to_owned());
+        }
+        let mut worker_ids = BTreeSet::new();
+        for worker in &self.workers {
+            if !worker_ids.insert(&worker.id) {
+                return Err(format!("worker {} is named twice", worker.id));
+            }
         }
         let mut pool_names = BTreeSet::new();
         for pool in &self.pools {
@@ -429,8 +435,10 @@ fn validate_pool(pool: &Pool) -> Result<(), String> {
     if pool.arch.trim().is_empty() {
         return Err(format!("pool {name}: arch must not be empty"));
     }
-    if pool.concurrency == 0 {
-        return Err(format!("pool {name}: concurrency must be at least 1"));
+    if pool.concurrency == 0 || pool.concurrency > 1024 {
+        return Err(format!(
+            "pool {name}: concurrency must be between 1 and 1024"
+        ));
     }
     if pool.image.trim().is_empty() {
         return Err(format!("pool {name}: image must not be empty"));
@@ -514,12 +522,34 @@ pub fn substitute_command(
     worker: &str,
     attempt: u32,
 ) -> Vec<String> {
+    // Single pass: a substituted value that itself spells a
+    // placeholder is data, never a second substitution.
     command
         .iter()
         .map(|arg| {
-            arg.replace("{job}", job)
-                .replace("{worker}", worker)
-                .replace("{attempt}", &attempt.to_string())
+            let mut out = String::with_capacity(arg.len());
+            let mut rest = arg.as_str();
+            while let Some(open) = rest.find('{') {
+                out.push_str(&rest[..open]);
+                let tail = &rest[open..];
+                if let Some(after) = tail.strip_prefix("{job}") {
+                    out.push_str(job);
+                    rest = after;
+                } else if let Some(after) = tail.strip_prefix("{worker}") {
+                    out.push_str(worker);
+                    rest = after;
+                } else if let Some(after) = tail.strip_prefix("{attempt}") {
+                    out.push_str(&attempt.to_string());
+                    rest = after;
+                } else {
+                    // Unreachable for a validated pool; keep the
+                    // byte rather than dropping input.
+                    out.push('{');
+                    rest = &tail[1..];
+                }
+            }
+            out.push_str(rest);
+            out
         })
         .collect()
 }

@@ -4327,13 +4327,13 @@ pub(crate) fn diagnostic(message: &str) {
 /// the help write itself fails.
 pub fn run(args: &[String]) -> i32 {
     let env = Env::from_process();
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = std::io::stdout();
     run_inner(args, None, &env, &mut stdout)
 }
 
 #[cfg(test)]
 fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = std::io::stdout();
     run_inner(args, Some(registry), env, &mut stdout)
 }
 

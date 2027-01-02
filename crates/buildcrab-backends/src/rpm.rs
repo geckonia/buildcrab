@@ -2477,6 +2477,33 @@ fn check_build_arch(
 }
 
 #[cfg(feature = "rpm")]
+/// Why modelled source-macro expansion failed. The file
+/// branch keeps an unmodelled filename as declared (its
+/// staging destination is the reported unresolved state),
+/// but a recognised macro whose value does not expand --
+/// a macro-bearing name or version, a non-literal define
+/// value -- is a failed modelled expansion and refuses,
+/// exactly as the URL branch refuses both.
+enum SourceMacroError {
+    Unmodelled,
+    Modelled(BackendError),
+}
+
+#[cfg(feature = "rpm")]
+impl SourceMacroError {
+    fn into_backend(self) -> BackendError {
+        match self {
+            SourceMacroError::Unmodelled => BackendError::Unsupported(
+                "macro source input is not supported; only %{name}, %{version}, \
+                 and modelled literal defines expand"
+                    .to_owned(),
+            ),
+            SourceMacroError::Modelled(error) => error,
+        }
+    }
+}
+
+#[cfg(feature = "rpm")]
 /// Expand exactly the modelled macro segments in a declared
 /// source value: `%{name}`/`%name` and `%{version}`/`%version`
 /// from the summary's literal name (modelled flavor included)
@@ -2503,29 +2530,30 @@ fn check_build_arch(
 fn expand_modelled_source_macros(
     summary: &SpecSummary,
     value: &str,
-) -> Result<String, BackendError> {
-    let unsupported = || {
-        BackendError::Unsupported(
+) -> Result<String, SourceMacroError> {
+    let unsupported = || SourceMacroError::Unmodelled;
+    let modelled = || {
+        SourceMacroError::Modelled(BackendError::Unsupported(
             "macro source input is not supported; only %{name}, %{version}, \
              and modelled literal defines expand"
                 .to_owned(),
-        )
+        ))
     };
     let name_value = |summary: &SpecSummary| {
         summary
             .expanded_package_name(&summary.name)
-            .map_err(|_| unsupported())
+            .map_err(|_| modelled())
     };
     let version_value = |summary: &SpecSummary| {
         if summary.version.contains('%') {
-            return Err(unsupported());
+            return Err(modelled());
         }
         spec::validate_literal_scalar("Version", &summary.version, spec::version_release_grammar())
-            .map_err(|_| unsupported())?;
+            .map_err(|_| modelled())?;
         Ok(summary.version.clone())
     };
     let define_value = |value: &str| {
-        spec::validate_flavor_literal(value).map_err(|_| unsupported())?;
+        spec::validate_flavor_literal(value).map_err(|_| modelled())?;
         Ok(value.to_owned())
     };
     let mut expanded = String::new();
@@ -2623,7 +2651,8 @@ pub(crate) fn input_source(
         return Err(unsupported("invalid source input"));
     }
     if value.contains("://") {
-        let value = &expand_modelled_source_macros(summary, value)?;
+        let value = &expand_modelled_source_macros(summary, value)
+            .map_err(SourceMacroError::into_backend)?;
         validate_declared_source_url("source", value, &["http", "https", "ftp"])?;
         let parsed =
             url::Url::parse(value).map_err(|_| unsupported("source URL does not parse"))?;
@@ -2641,14 +2670,18 @@ pub(crate) fn input_source(
     // `%{name}.service` and `%name-%version.tar.xz`. A value
     // carrying any unmodelled macro stays as declared and
     // the checks below judge it, so its staging destination
-    // is the reported unresolved state, never a guess.
+    // is the reported unresolved state, never a guess. A
+    // recognised macro whose value does not expand refuses
+    // instead: keeping the literal would swallow the
+    // failure the URL branch propagates.
     let expanded;
     let value = match expand_modelled_source_macros(summary, value) {
         Ok(text) => {
             expanded = text;
             &expanded
         }
-        Err(_) => value,
+        Err(SourceMacroError::Unmodelled) => value,
+        Err(SourceMacroError::Modelled(error)) => return Err(error),
     };
     // A macro in any directory component could expand to a scheme,
     // an absolute path, or `..` and escape the source tree, so the
@@ -4962,6 +4995,53 @@ stray prose
                 "{spec}"
             );
         }
+        // The file counterpart: a recognised macro whose
+        // value does not expand refuses in a file input
+        // exactly as in a URL input, braced and bare alike,
+        // instead of keeping the literal filename.
+        for spec in [
+            "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: %{version}.tar.gz\n",
+            "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: %version.tar.gz\n",
+            "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: %{name}.tar.gz\n",
+            "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: %name.tar.gz\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+            assert!(
+                error.to_string().contains("macro source"),
+                "{spec:?}: {error}"
+            );
+            assert!(
+                staging_plan(&RpmConfig::default(), &request(), &summary).is_err(),
+                "{spec:?}"
+            );
+        }
+        // A modelled define whose value is not a literal
+        // refuses the same way; the summary is public, so
+        // the value is rechecked at expansion.
+        let mut summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: %{flavor}.tar.gz\n").unwrap();
+        summary.defines = vec![("flavor".into(), "%{other}".into())];
+        let error = RpmBackend::new()
+            .declaration(&request(), &summary)
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("macro source"), "{error}");
+        // An unmodelled macro in a file input is not a
+        // failed modelled expansion: the filename stays as
+        // declared and its staging destination is the
+        // reported unresolved state.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: %{unknown}.tar.gz\n").unwrap();
+        RpmBackend::new().declaration(&request(), &summary).unwrap();
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        assert_eq!(plan.unresolved().len(), 1);
         // A %-bearing version never splices into the URL
         // unexpanded: the scalar grammar permits macro segments
         // in the tag (rpmbuild owns them there), so expansion

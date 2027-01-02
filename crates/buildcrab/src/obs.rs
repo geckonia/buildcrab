@@ -6511,8 +6511,11 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // instead of refusing a URL input with no materialized
     // file. A URL naming no present file stays unpaired and
     // the engine refuses it as before.
-    if let Ok(declaration) = selected.backend().declare(&request) {
-        request = engine::pair_source_tree_url_inputs(&request, &declaration, &view.path);
+    if let Ok(declaration) = selected.backend().declare(&request)
+        && let Some(paired) =
+            engine::pair_source_tree_url_inputs(&request, &declaration, &view.path)
+    {
+        request = paired;
     }
     if let Err(error) = validate_backend_init(&request, &selected) {
         return init_failure(

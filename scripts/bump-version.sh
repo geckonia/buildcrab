@@ -4,7 +4,8 @@
 # [workspace.package] is the single source; every member
 # inherits it. Surfaces: that line,
 # internal dep floors, member Cargo.lock entries, generated man
-# pages/completions. Stale check greps release surfaces only.
+# pages/completions, and the Helm chart version/appVersion.
+# Stale check greps release surfaces only.
 # Fails closed before editing on any shape it does not own;
 # surfaces must be tracked regular files in flat asset dirs.
 set -euo pipefail
@@ -24,7 +25,7 @@ cd "$(git rev-parse --show-toplevel)"
 # instead of respelling them (diff counts still differ per surface).
 member_manifests=(crates/buildcrab{,-core,-backends,-scheduler}/Cargo.toml)
 manifests=(Cargo.toml "${member_manifests[@]}")
-surfaces=("${manifests[@]}" Cargo.lock)
+surfaces=("${manifests[@]}" Cargo.lock charts/buildcrab/Chart.yaml)
 
 # The tree must be clean before the bump, so the restore on failure
 # below cannot discard unrelated work. Untracked files are forced
@@ -70,7 +71,7 @@ done
 # A symlinked release surface evades the stale check (git grep does
 # not follow it) and a symlinked asset directory component writes
 # through; refuse every tracked symlink on the release surfaces.
-symlinked_surfaces=$(git ls-files -s -- ':(glob)*.md' docs completions man scripts \
+symlinked_surfaces=$(git ls-files -s -- ':(glob)*.md' docs completions man scripts charts \
   | awk '$1 == "120000" { print $4 }')
 if [ -n "$symlinked_surfaces" ]; then
   echo "refusing to bump: symlinked release surfaces:" >&2
@@ -245,6 +246,15 @@ if [ "$dep_count" -ne 3 ] \
   echo "no single X.Y.Z internal dependency floors found (internal entries=$dep_count, expected 3) in Cargo.toml, crates/buildcrab/Cargo.toml, crates/buildcrab-core/Cargo.toml, crates/buildcrab-backends/Cargo.toml and crates/buildcrab-scheduler/Cargo.toml (got buildcrab-core='$floor_old' buildcrab-backends='$backends_floor_old' backends buildcrab-core='$core_floor_old')" >&2
   exit 1
 fi
+chart_old=$(sed -n 's/^version:[[:space:]]*\([0-9][0-9.]*\)[[:space:]]*$/\1/p' charts/buildcrab/Chart.yaml)
+chart_app_old=$(sed -n 's/^appVersion:[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' charts/buildcrab/Chart.yaml)
+if [ "$(printf '%s' "$chart_old" | grep -c . || true)" -ne 1 ] \
+  || ! [[ "$chart_old" =~ $semver ]] \
+  || [ "$(printf '%s' "$chart_app_old" | grep -c . || true)" -ne 1 ] \
+  || ! [[ "$chart_app_old" =~ $semver ]]; then
+  echo "no single X.Y.Z chart version/appVersion found in charts/buildcrab/Chart.yaml (got version='$chart_old' appVersion='$chart_app_old')" >&2
+  exit 1
+fi
 locked_old=$(lock_version buildcrab)
 core_locked_old=$(lock_version buildcrab-core)
 backends_locked_old=$(lock_version buildcrab-backends)
@@ -284,7 +294,9 @@ for surface in "crates/buildcrab/Cargo.toml buildcrab-core floor:$floor_old" \
   "crates/buildcrab-backends/Cargo.toml buildcrab-core floor:$core_floor_old" \
   "Cargo.lock buildcrab:$locked_old" "Cargo.lock buildcrab-core:$core_locked_old" \
   "Cargo.lock buildcrab-backends:$backends_locked_old" \
-  "Cargo.lock buildcrab-scheduler:$scheduler_locked_old"; do
+  "Cargo.lock buildcrab-scheduler:$scheduler_locked_old" \
+  "charts/buildcrab/Chart.yaml version:$chart_old" \
+  "charts/buildcrab/Chart.yaml appVersion:$chart_app_old"; do
   if version_gt "${surface##*:}" "$new"; then
     echo "refusing to downgrade ${surface%:*} from ${surface##*:} to $new" >&2
     exit 1
@@ -309,12 +321,16 @@ old_re=${old//./\\.}
 floor_old_re=${floor_old//./\\.}
 backends_floor_old_re=${backends_floor_old//./\\.}
 core_floor_old_re=${core_floor_old//./\\.}
+chart_old_re=${chart_old//./\\.}
+chart_app_old_re=${chart_app_old//./\\.}
 
 edited=1
 subst "/^\[workspace\.package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-backends[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$backends_floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$core_floor_old_re\"/\1\"$new\"/" crates/buildcrab-backends/Cargo.toml
+subst "s/^\(version:[[:space:]]*\)$chart_old_re[[:space:]]*$/\1$new/" charts/buildcrab/Chart.yaml
+subst "s/^\(appVersion:[[:space:]]*\)\"$chart_app_old_re\"[[:space:]]*$/\1\"$new\"/" charts/buildcrab/Chart.yaml
 
 # Updating only the workspace crates by name moves only their lock
 # entries; dependencies stay put. Anything more (a newer cargo
@@ -346,6 +362,10 @@ core_toml_diff=$(diff_lines crates/buildcrab-core/Cargo.toml)
 backends_toml_diff=$(diff_lines crates/buildcrab-backends/Cargo.toml)
 scheduler_toml_diff=$(diff_lines crates/buildcrab-scheduler/Cargo.toml)
 lock_diff=$(diff_lines Cargo.lock)
+expected_chart=0
+[ "$chart_old" != "$new" ] && expected_chart=$((expected_chart + 1))
+[ "$chart_app_old" != "$new" ] && expected_chart=$((expected_chart + 1))
+chart_diff=$(diff_lines charts/buildcrab/Chart.yaml)
 # The core manifest carries no version copy, so it must not move at
 # all; anything more is out of scope for a bump.
 if [ "$toml_diff" != "$(printf '1\t1')" ] \
@@ -353,8 +373,9 @@ if [ "$toml_diff" != "$(printf '1\t1')" ] \
   || [ "$core_toml_diff" != "$(printf '0\t0')" ] \
   || [ "$backends_toml_diff" != "$(printf '%s\t%s' "$expected_core_floor" "$expected_core_floor")" ] \
   || [ "$scheduler_toml_diff" != "$(printf '0\t0')" ] \
-  || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
-  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff):" >&2
+  || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ] \
+  || [ "$chart_diff" != "$(printf '%s\t%s' "$expected_chart" "$expected_chart")" ]; then
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-backends/Cargo.toml=$backends_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-scheduler/Cargo.toml=$scheduler_toml_diff Cargo.lock=$lock_diff charts/buildcrab/Chart.yaml=$chart_diff):" >&2
   git diff HEAD -- "${surfaces[@]}" >&2
   exit 1
 fi
@@ -395,12 +416,15 @@ locked=$(lock_version buildcrab)
 core_locked=$(lock_version buildcrab-core)
 backends_locked=$(lock_version buildcrab-backends)
 scheduler_locked=$(lock_version buildcrab-scheduler)
+chart=$(sed -n 's/^version:[[:space:]]*\([0-9][0-9.]*\)[[:space:]]*$/\1/p' charts/buildcrab/Chart.yaml)
+chart_app=$(sed -n 's/^appVersion:[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' charts/buildcrab/Chart.yaml)
 if [ "$manifest" != "$new" ] || [ "$floor" != "$new" ] \
   || [ "$backends_floor" != "$new" ] || [ "$core_floor" != "$new" ] \
   || [ "$locked" != "$new" ] || [ "$core_locked" != "$new" ] \
   || [ "$backends_locked" != "$new" ] \
-  || [ "$scheduler_locked" != "$new" ]; then
-  echo "version mismatch after bump: Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked/$scheduler_locked (expected $new)" >&2
+  || [ "$scheduler_locked" != "$new" ] \
+  || [ "$chart" != "$new" ] || [ "$chart_app" != "$new" ]; then
+  echo "version mismatch after bump: Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked/$scheduler_locked Chart.yaml=$chart/$chart_app (expected $new)" >&2
   exit 1
 fi
 for manifest_file in "${member_manifests[@]}"; do
@@ -421,7 +445,7 @@ fi
 # bump).
 #
 # The grep is scoped to the release surfaces (root markdown, docs/,
-# completions/, man/, scripts/): the places this repo publishes its
+# completions/, man/, scripts/, charts/): the places this repo publishes its
 # own version. It is deliberately not repo-wide. Source, tests and
 # .github/ carry unrelated version strings — a dependency pin, a
 # fixture, an action version — that can equal this repo's version by
@@ -447,7 +471,7 @@ check_stale_version() {
   # After it, a dot counts as a boundary only when no digit follows
   # the dot: a sentence-ending `vX.Y.Z.` is a stale copy, while
   # `X.Y.Z.1` is a longer version that merely contains the old one.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)" -- ':(glob)*.md' docs completions man scripts >"$stale_tmp" || stale_rc=$?
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)" -- ':(glob)*.md' docs completions man scripts charts >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -475,7 +499,7 @@ check_stale_version() {
   # content only, so the tracked filenames get the same whole-token
   # check. A filename the prune above already removed from the
   # worktree is gone, not stale, and is skipped.
-  git ls-files -z -- ':(glob)*.md' docs completions man scripts >"$stale_tmp"
+  git ls-files -z -- ':(glob)*.md' docs completions man scripts charts >"$stale_tmp"
   local filename filename_re stale_name=0
   filename_re="(^|[^0-9.])$check_old_re([^0-9.]|\.([^0-9]|$)|$)"
   while IFS= read -r -d '' filename; do
@@ -515,7 +539,8 @@ check_stale_version() {
 }
 seen_olds=" "
 for check_old in "$old" "$floor_old" "$backends_floor_old" "$core_floor_old" "$locked_old" \
-  "$core_locked_old" "$backends_locked_old" "$scheduler_locked_old"; do
+  "$core_locked_old" "$backends_locked_old" "$scheduler_locked_old" \
+  "$chart_old" "$chart_app_old"; do
   [ "$check_old" = "$new" ] && continue
   case "$seen_olds" in
     *" $check_old "*) continue ;;

@@ -1,0 +1,70 @@
+{{- if not .Values.pools }}
+{{- fail "pools must name at least one architecture worker pool" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "buildcrab.fullname" . }}-config
+  labels:
+    {{- include "buildcrab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+data:
+  # Re-read between scheduler steps: a ConfigMap update
+  # changes fleet shape and adds jobs without a restart.
+  # State, transport, retry policy, and the kubernetes
+  # section are fixed at scheduler start.
+  config.json: |
+    {{- $image := include "buildcrab.image" . }}
+    {{- $pools := list }}
+    {{- range .Values.pools }}
+    {{- $pool := dict
+      "name" .name
+      "arch" .arch
+      "concurrency" (.concurrency | int)
+      "capabilities" (.capabilities | default list)
+      "memory_mib" (.memoryMib | int)
+      "disk_mib" (.diskMib | int)
+      "image" $image
+      "command" .command
+      "node_selector" (.nodeSelector | default dict)
+      "tolerations" (.tolerations | default list)
+      "resources" (dict
+        "cpu" (.resources.cpu | toString)
+        "memory" (.resources.memory | toString)
+        "ephemeral_storage" (.resources.ephemeralStorage | toString))
+      "service_account" (include "buildcrab.workerServiceAccount" $)
+      "ttl_seconds_after_finished" (.ttlSecondsAfterFinished | int)
+      "cgroup_delegation" (.cgroupDelegation | default false)
+    }}
+    {{- if .activeDeadlineSeconds }}
+    {{- $_ := set $pool "active_deadline_seconds" (.activeDeadlineSeconds | int) }}
+    {{- end }}
+    {{- if .capabilitiesAdd }}
+    {{- $_ := set $pool "capabilities_add" .capabilitiesAdd }}
+    {{- end }}
+    {{- $pools = append $pools $pool }}
+    {{- end }}
+    {{- $config := dict
+      "state_path" "/spool/state.json"
+      "transport_root" "/spool/transport"
+      "jobs_path" "/etc/buildcrab-scheduler/jobs.json"
+      "interval_ms" (.Values.config.intervalMs | int)
+      "retry_max_attempts" (.Values.config.retryMaxAttempts | int)
+      "stop_when_complete" .Values.config.stopWhenComplete
+      "pools" $pools
+      "kubernetes" (dict
+        "namespace" .Release.Namespace
+        "spool_claim_name" (include "buildcrab.spoolClaim" .)
+        "spool_mount_path" "/spool")
+    }}
+    {{- if .Values.config.publishCandidate }}
+    {{- $_ := set $config "publish_candidate_path" "/etc/buildcrab-scheduler/candidate.json" }}
+    {{- $_ := set $config "publish_dir" "/spool/published" }}
+    {{- end }}
+    {{ $config | toPrettyJson | nindent 4 }}
+  jobs.json: |
+    {{ .Values.config.jobs | default list | toPrettyJson | nindent 4 }}
+  {{- if .Values.config.publishCandidate }}
+  candidate.json: |
+    {{ .Values.config.publishCandidate | toPrettyJson | nindent 4 }}
+  {{- end }}

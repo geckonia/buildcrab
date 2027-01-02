@@ -1,0 +1,33 @@
+{{- if .Values.scheduler.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "buildcrab.fullname" . }}-scheduler
+  labels:
+    {{- include "buildcrab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+rules:
+  # One Job per assignment. get judges an AlreadyExists
+  # collision against the standing Job's annotations.
+  # No list, watch, update, or delete: finished Jobs expire
+  # by their TTL, and the scheduler never edits a build.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "buildcrab.fullname" . }}-scheduler
+  labels:
+    {{- include "buildcrab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "buildcrab.fullname" . }}-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "buildcrab.schedulerServiceAccount" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

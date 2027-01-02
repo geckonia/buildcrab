@@ -1,0 +1,55 @@
+{{- if .Values.worker.networkPolicy.create }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "buildcrab.fullname" . }}-worker
+  labels:
+    {{- include "buildcrab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  # Worker Pods run untrusted source builds with no network:
+  # inputs and artifacts ride the spool claim only.
+  podSelector:
+    matchLabels:
+      buildcrab.geckonia.dev/worker: "true"
+  policyTypes:
+    - Ingress
+    - Egress
+{{- end }}
+{{- if .Values.scheduler.networkPolicy.create }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "buildcrab.fullname" . }}-scheduler
+  labels:
+    {{- include "buildcrab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "buildcrab.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: scheduler
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    # DNS for kubernetes.default.svc resolution.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The Kubernetes API. The API server address is
+    # cluster-specific, so this is port-scoped only;
+    # narrow it with a cluster-specific policy where the
+    # address is known.
+    - ports:
+        - protocol: TCP
+          port: 443
+{{- end }}

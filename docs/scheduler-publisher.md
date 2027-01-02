@@ -300,5 +300,10 @@ time and freshness remains consumer policy.
   emitted documents belong to the publishing caller.
 - One scheduler process owns one state file and transport root.
   The driver cadence and hooks are deployment configuration.
+  The `buildcrab-scheduler` binary is that deployment: `serve`
+  runs the driver from a JSON config (static directory workers,
+  or architecture pools creating one Kubernetes Job per
+  assignment) and `worker` runs one assignment's build command
+  and reports its outcome. See [`deployment.md`](deployment.md).
 - A failed job's dependents do not run. Retrying is the loop's
   bounded policy, not a caller decision per failure.

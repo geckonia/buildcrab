@@ -1,0 +1,22 @@
+{{- if .Values.spool.create }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "buildcrab.spoolClaim" . }}
+  labels:
+    {{- include "buildcrab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spool
+  {{- with .Values.spool.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.spool.accessModes | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ .Values.spool.size }}
+  {{- if .Values.spool.storageClassName }}
+  storageClassName: {{ .Values.spool.storageClassName }}
+  {{- end }}
+{{- end }}

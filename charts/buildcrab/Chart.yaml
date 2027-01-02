@@ -1,0 +1,11 @@
+apiVersion: v2
+name: buildcrab
+description: Scheduler service and Kubernetes worker fleet for the buildcrab build engine
+type: application
+version: 0.1.3
+appVersion: "0.1.3"
+home: https://github.com/geckonia/buildcrab
+sources:
+  - https://github.com/geckonia/buildcrab
+maintainers:
+  - name: geckonia

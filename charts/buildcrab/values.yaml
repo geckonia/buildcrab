@@ -1,0 +1,131 @@
+nameOverride: ""
+fullnameOverride: ""
+
+# One image serves the scheduler and the worker Pods, so
+# the fleet and the service cannot drift apart. The tag
+# defaults to the chart appVersion (v<appVersion>), matching
+# the published release image.
+image:
+  repository: ghcr.io/geckonia/buildcrab
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# The scheduler owns one state file and one transport root:
+# exactly one replica, replaced whole on upgrade.
+scheduler:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+  # Role granting Job create/get in the release namespace.
+  # The scheduler creates one Job per assignment and reads a
+  # Job back only to judge an AlreadyExists collision.
+  rbac:
+    create: true
+  # Optional egress policy for the scheduler Pod: DNS plus
+  # TCP 443 (the Kubernetes API). Off by default because
+  # the API server address is cluster-specific; the worker
+  # policy below is the isolation boundary and stays on.
+  networkPolicy:
+    create: false
+
+# The spool claim holds scheduler state, the directory
+# transport (assignments and outcomes), and per-job build
+# inputs under jobs/<job>/. Scheduler and worker Pods mount
+# it together, so it needs ReadWriteMany.
+spool:
+  create: true
+  existingClaim: ""
+  size: 50Gi
+  storageClassName: ""
+  accessModes:
+    - ReadWriteMany
+  annotations: {}
+
+# Service behaviour rendered into the scheduler config.
+# jobs is the initial job graph; the file is re-read between
+# steps, so a ConfigMap update adds new job ids without a
+# restart. publishCandidate is one publish set object, or
+# null for no publishing.
+config:
+  intervalMs: 1000
+  retryMaxAttempts: 3
+  stopWhenComplete: false
+  jobs: []
+  publishCandidate: null
+
+# Architecture worker pools. Each pool is concurrency
+# worker slots; an assignment becomes one Job whose Pod
+# lands on the pool's node selector, with resource requests
+# equal to limits, ephemeral scratch, no service-account
+# token, and no network (see worker.networkPolicy).
+# command is the build argv the worker mode runs, with
+# {job}, {worker}, and {attempt} substituted. The default
+# reads the geectl JSON request convention from the spool:
+# jobs/<job>/request.json in, jobs/<job>/verdict.json out.
+pools:
+  - name: x86-64
+    arch: x86_64
+    concurrency: 4
+    capabilities: []
+    memoryMib: 4096
+    diskMib: 20480
+    command:
+      - /usr/local/bin/buildcrab
+      - run
+      - /spool/jobs/{job}/request.json
+      - /spool/jobs/{job}/verdict.json
+    nodeSelector:
+      kubernetes.io/arch: amd64
+    tolerations: []
+    resources:
+      cpu: "2"
+      memory: 4Gi
+      ephemeralStorage: 20Gi
+    ttlSecondsAfterFinished: 3600
+    activeDeadlineSeconds: 7200
+    cgroupDelegation: false
+    # capabilitiesAdd: [SYS_ADMIN, CHOWN, DAC_OVERRIDE, FOWNER, MKNOD, SETGID, SETUID]
+  - name: aarch64
+    arch: aarch64
+    concurrency: 2
+    capabilities: []
+    memoryMib: 4096
+    diskMib: 20480
+    command:
+      - /usr/local/bin/buildcrab
+      - run
+      - /spool/jobs/{job}/request.json
+      - /spool/jobs/{job}/verdict.json
+    nodeSelector:
+      kubernetes.io/arch: arm64
+    tolerations: []
+    resources:
+      cpu: "2"
+      memory: 4Gi
+      ephemeralStorage: 20Gi
+    ttlSecondsAfterFinished: 3600
+    activeDeadlineSeconds: 7200
+    cgroupDelegation: false
+
+worker:
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+  # Deny all ingress and egress for worker Pods. Builds get
+  # their inputs from the spool claim and return artifacts
+  # there; nothing in a build needs the network.
+  networkPolicy:
+    create: true

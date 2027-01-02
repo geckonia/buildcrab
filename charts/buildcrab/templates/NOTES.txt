@@ -1,0 +1,16 @@
+buildcrab scheduler and worker fleet installed in {{ .Release.Namespace }}.
+
+The scheduler dispatches jobs from the chart config to the
+architecture pools; each assignment becomes one Job whose
+Pod runs the pool command with no network, resource limits,
+and ephemeral scratch. Build inputs ride the spool claim
+({{ include "buildcrab.spoolClaim" . }}) under jobs/<job>/,
+matching the default pool command convention
+jobs/<job>/request.json -> jobs/<job>/verdict.json.
+
+Watch the fleet:
+  kubectl -n {{ .Release.Namespace }} get pods,jobs -l app.kubernetes.io/name={{ include "buildcrab.name" . }}
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "buildcrab.fullname" . }}-scheduler
+
+See docs/deployment.md in the buildcrab repository for the
+config shape, spool layout, and operating boundaries.

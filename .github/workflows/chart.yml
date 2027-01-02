@@ -1,0 +1,80 @@
+# Lint and render the Helm chart, and judge the rendered
+# shape: scheduler Deployment, spool claim, worker
+# NetworkPolicy, and a scheduler config that parses as the
+# binary's config with both architecture pools.
+name: chart
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "charts/**"
+      - .github/workflows/chart.yml
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "charts/**"
+      - .github/workflows/chart.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}${{
+    !(github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/'))) &&
+    format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/')) }}
+
+jobs:
+  chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint and render
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/work" -w /work \
+            docker.io/alpine/helm:3.16.3 lint charts/buildcrab
+          docker run --rm -v "$PWD:/work" -w /work \
+            docker.io/alpine/helm:3.16.3 template buildcrab \
+            charts/buildcrab --namespace buildcrab > rendered.yaml
+          for kind in Deployment PersistentVolumeClaim NetworkPolicy \
+              Role RoleBinding ConfigMap ServiceAccount; do
+            grep -q "^kind: $kind\$" rendered.yaml || {
+              echo "rendered chart lacks $kind" >&2; exit 1; }
+          done
+          grep -q 'buildcrab.geckonia.dev/worker: "true"' rendered.yaml
+          grep -q 'strategy:' rendered.yaml
+          grep -q 'type: Recreate' rendered.yaml
+      - name: Judge the rendered scheduler config
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          text = open("rendered.yaml").read()
+          match = re.search(r"config\.json: \|\n((?:    .*\n)+)", text)
+          if not match:
+              sys.exit("rendered chart has no config.json")
+          body = "\n".join(
+              line[4:] for line in match.group(1).splitlines() if line.strip()
+          )
+          config = json.loads(body)
+          pools = {pool["arch"]: pool for pool in config["pools"]}
+          assert set(pools) == {"x86_64", "aarch64"}, pools.keys()
+          assert pools["x86_64"]["node_selector"] == {"kubernetes.io/arch": "amd64"}
+          assert pools["aarch64"]["node_selector"] == {"kubernetes.io/arch": "arm64"}
+          assert config["transport_root"] == "/spool/transport"
+          assert config["kubernetes"]["spool_claim_name"].endswith("-spool")
+          for pool in pools.values():
+              assert pool["image"].startswith("ghcr.io/geckonia/buildcrab:v")
+              assert "{job}" in " ".join(pool["command"])
+          print("rendered scheduler config OK")
+          PY

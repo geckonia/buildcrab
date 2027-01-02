@@ -1,0 +1,184 @@
+# Build the container image on both worker architectures,
+# and publish it on release tags.
+#
+# The Dockerfile is the only place the lockfile compiles
+# into the shipped binaries, so a lockfile change that
+# breaks the image build is invisible to the test suite.
+# Pull requests and main pushes build and smoke only. A
+# version tag publishes ghcr.io/geckonia/buildcrab:<tag> as
+# a multi-arch manifest over the per-arch images; no
+# :main or :latest tag is published. The publish and
+# manifest jobs alone carry packages: write.
+name: container-image
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+      - "!v*.*.*-*"
+      - "!v*.*.*.*"
+    # No paths filter on push: a tag push carries no changed
+    # files, so a paths filter would never match a release.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - "crates/**"
+      - .github/workflows/container-image.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}${{
+    !(github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/'))) &&
+    format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/')) }}
+
+jobs:
+  # A tag publishes only when it names the workspace
+  # version on main's tip, the same check release.yml runs.
+  validate:
+    # Runs on every event so build can need it; the steps
+    # only judge tag pushes.
+    if: github.ref_type == 'tag' || github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - uses: geckonia/shared-ci-actions/check-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+        if: github.ref_type == 'tag'
+        with:
+          version: ${{ steps.version.outputs.version }}
+          inherit-members: |
+            crates/buildcrab/Cargo.toml
+            crates/buildcrab-backends/Cargo.toml
+            crates/buildcrab-core/Cargo.toml
+            crates/buildcrab-scheduler/Cargo.toml
+
+  build:
+    name: build (${{ matrix.arch }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            platform: linux/arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: geckonia/shared-ci-actions/docker-build@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+        with:
+          context: .
+          tags: buildcrab:ci
+          platforms: ${{ matrix.platform }}
+          load: "true"
+          push: "false"
+          cache-scope: buildcrab-${{ matrix.arch }}
+          cache-restore: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+      - name: Smoke both binaries in the image
+        run: |
+          set -euo pipefail
+          docker run --rm buildcrab:ci --version
+          docker run --rm buildcrab:ci worker --help >/dev/null
+          docker run --rm --entrypoint /bin/sh buildcrab:ci -c \
+            'test -x /usr/local/bin/buildcrab && command -v rpmbuild tar >/dev/null'
+
+  publish:
+    name: publish (${{ matrix.arch }})
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'geckonia/buildcrab'
+    needs: [validate, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            platform: linux/arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+      # Tag runs restore no layer cache: the published image
+      # builds cold from the tagged tree.
+      - uses: geckonia/shared-ci-actions/docker-build@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+        with:
+          context: .
+          tags: ghcr.io/geckonia/buildcrab:${{ github.ref_name }}-${{ matrix.arch }}
+          platforms: ${{ matrix.platform }}
+          load: "false"
+          push: "true"
+          cache-scope: buildcrab-${{ matrix.arch }}
+          cache-restore: "false"
+          cache-write: "false"
+          provenance: "true"
+          build-args: |
+            VERSION=${{ github.ref_name }}
+
+  manifest:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'geckonia/buildcrab'
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+      - name: Publish the multi-arch manifest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "ghcr.io/geckonia/buildcrab:$TAG" \
+            "ghcr.io/geckonia/buildcrab:$TAG-amd64" \
+            "ghcr.io/geckonia/buildcrab:$TAG-arm64"
+          docker buildx imagetools inspect "ghcr.io/geckonia/buildcrab:$TAG"

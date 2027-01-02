@@ -73,24 +73,29 @@ jobs:
           version: ${{ needs.check-version.outputs.version }}
           version-prefix: v
           target: ${{ matrix.target }}
-          binaries: buildcrab
+          binaries: |
+            buildcrab
+            buildcrab-scheduler
           files: |
             README.md
             LICENSE
             man
             completions
-          build-command: cargo build --release --locked --target "$TARGET" --bin buildcrab
+            charts
+          build-command: cargo build --release --locked --target "$TARGET" --bin buildcrab --bin buildcrab-scheduler
       - if: matrix.os == 'windows-latest'
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin buildcrab
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin buildcrab --bin buildcrab-scheduler
       - if: matrix.os == 'windows-latest'
         name: Package
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/buildcrab.exe" dist/
+          cp "target/${{ matrix.target }}/release/buildcrab-scheduler.exe" dist/
           cp README.md LICENSE dist/
           cp -R man dist/man
           cp -R completions dist/completions
+          cp -R charts dist/charts
           asset="buildcrab-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
           tar -czf "$asset" -C dist .
           sha256sum "$asset" > "$asset.sha256"
@@ -214,6 +219,7 @@ jobs:
             Cargo.lock
             man
             completions
+            charts/buildcrab/Chart.yaml
           allowed: |
             ^Cargo\.toml$
             ^crates/buildcrab/Cargo\.toml$
@@ -221,3 +227,4 @@ jobs:
             ^Cargo\.lock$
             ^man/[^/]*\.1$
             ^completions/[^/]*$
+            ^charts/buildcrab/Chart\.yaml$

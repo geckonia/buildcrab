@@ -168,12 +168,42 @@ fn subcommand_help<W: std::io::Write>(name: &str, out: &mut W) -> i32 {
     }
 }
 
-fn usage(shape: &str) -> Surface {
-    diagnostic(&format!("usage: buildcrab {shape}"));
+/// The executable name a usage line leads with: argv0's
+/// file name, or a placeholder when argv0 names nothing.
+fn program_name(program: &OsStr) -> String {
+    let name = std::path::Path::new(program)
+        .file_name()
+        .unwrap_or(program)
+        .to_string_lossy();
+    if name.is_empty() {
+        "<program>".to_owned()
+    } else {
+        name.into_owned()
+    }
+}
+
+/// How the caller invoked this dispatch, as a usage line
+/// must spell it: the standalone binary by its own name,
+/// an embedder by its name plus the self-exec token it
+/// actually consumes.
+fn invocation(program: &OsStr, prefixed: bool) -> String {
+    if prefixed {
+        format!("{} {SELF_EXEC_TOKEN}", program_name(program))
+    } else {
+        program_name(program)
+    }
+}
+
+fn usage(shape: &str, invocation: &str, out: &mut dyn std::io::Write) -> Surface {
+    let _ = writeln!(out, "usage: {invocation} {shape}");
     Surface::Done(1)
 }
 
-fn dispatch(args: &[OsString]) -> Option<Surface> {
+fn dispatch(
+    args: &[OsString],
+    invocation: &str,
+    usage_out: &mut dyn std::io::Write,
+) -> Option<Surface> {
     match args.first().map(OsString::as_os_str) {
         Some(first) if first == "info" => {
             if args.len() == 2 && is_help(&args[1]) {
@@ -184,7 +214,7 @@ fn dispatch(args: &[OsString]) -> Option<Surface> {
             }
             Some(match path_args(&args[1..], 1) {
                 Some(paths) => Surface::Info(paths.into_iter().next().expect("count checked")),
-                None => usage("info <info.json>"),
+                None => usage("info <info.json>", invocation, usage_out),
             })
         }
         Some(first) if first == "run" => {
@@ -202,7 +232,7 @@ fn dispatch(args: &[OsString]) -> Option<Surface> {
                         verdict: paths.next().expect("count checked"),
                     }
                 }
-                None => usage("run <request.json> <verdict.json>"),
+                None => usage("run <request.json> <verdict.json>", invocation, usage_out),
             })
         }
         _ => None,
@@ -218,15 +248,24 @@ fn dispatch(args: &[OsString]) -> Option<Surface> {
 pub const SELF_EXEC_TOKEN: &str = "__buildcrab-engine";
 
 /// The engine surfaces a prefixed call may name, for the
-/// diagnostic when it names none of them.
-const ENGINE_USAGE: &str = "usage: buildcrab __buildcrab-engine info <info.json>\n       buildcrab __buildcrab-engine run <request.json> <verdict.json>";
+/// diagnostic when it names none of them. The embedder's
+/// own executable name leads both lines: the standalone
+/// binary does not consume the self-exec token, so naming
+/// it here would recommend an invocation that cannot work.
+fn engine_usage(program: &OsStr) -> String {
+    let invocation = invocation(program, true);
+    format!(
+        "usage: {invocation} info <info.json>\n       \
+         {invocation} run <request.json> <verdict.json>"
+    )
+}
 
 /// Embedder entry: own only the self-exec token, the
 /// identity-drop helper token and the bwrap shim shape.
 /// Bare `info`/`run` stays the embedder's own CLI surface,
 /// unlike [`run_dispatch_os`] for the standalone binary.
 pub fn run_embedder_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
-    run_embedder_dispatch_os_to(program, args, &mut std::io::stderr().lock())
+    run_embedder_dispatch_os_to(program, args, &mut std::io::stderr())
 }
 
 fn run_embedder_dispatch_os_to<W: std::io::Write>(
@@ -235,13 +274,13 @@ fn run_embedder_dispatch_os_to<W: std::io::Write>(
     usage_out: &mut W,
 ) -> Option<i32> {
     if args.first().is_some_and(|arg| arg == SELF_EXEC_TOKEN) {
-        return match run_dispatch_os(program, &args[1..]) {
+        return match run_dispatch_os_to(program, &args[1..], true, usage_out) {
             Some(code) => Some(code),
             None => {
                 // The prefixed call named no engine surface:
                 // say what it expects. Unprefixed argv stays
                 // the embedder's and is never diagnosed here.
-                let _ = writeln!(usage_out, "{ENGINE_USAGE}");
+                let _ = writeln!(usage_out, "{}", engine_usage(program));
                 Some(1)
             }
         };
@@ -258,6 +297,15 @@ fn run_embedder_dispatch_os_to<W: std::io::Write>(
 /// JSON surface. `None` leaves argv to the embedder. Paths on
 /// the JSON surface may be non-UTF-8.
 pub fn run_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
+    run_dispatch_os_to(program, args, false, &mut std::io::stderr())
+}
+
+fn run_dispatch_os_to(
+    program: &OsStr,
+    args: &[OsString],
+    prefixed: bool,
+    usage_out: &mut dyn std::io::Write,
+) -> Option<i32> {
     if let Some(code) = bwrap_shim::run_if_shim(program, args) {
         return Some(code);
     }
@@ -279,8 +327,10 @@ pub fn run_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
     // Dispatch and execution share one panic boundary: a
     // panic anywhere in either becomes a refusal verdict on
     // the promised surface and exit 1, never exit 101.
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(args).map(execute)));
+    let invocation = invocation(program, prefixed);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch(args, &invocation, usage_out).map(execute)
+    }));
     match result {
         Ok(code) => code,
         Err(_) => {
@@ -361,10 +411,14 @@ mod tests {
 
     #[test]
     fn prefixed_call_without_a_surface_refuses_with_usage() {
-        assert!(ENGINE_USAGE.contains("info <info.json>"), "{ENGINE_USAGE}");
+        let expected = engine_usage(OsStr::new("/usr/bin/geectl"));
         assert!(
-            ENGINE_USAGE.contains("run <request.json> <verdict.json>"),
-            "{ENGINE_USAGE}"
+            expected.contains("usage: geectl __buildcrab-engine info <info.json>"),
+            "{expected}"
+        );
+        assert!(
+            expected.contains("geectl __buildcrab-engine run <request.json> <verdict.json>"),
+            "{expected}"
         );
         for tokens in [vec![SELF_EXEC_TOKEN], vec![SELF_EXEC_TOKEN, "frobnicate"]] {
             let argv: Vec<OsString> = tokens.iter().map(OsString::from).collect();
@@ -375,12 +429,44 @@ mod tests {
                 "{tokens:?}"
             );
             let usage = String::from_utf8(usage).unwrap();
-            assert!(usage.contains("info <info.json>"), "{usage}");
             assert!(
-                usage.contains("run <request.json> <verdict.json>"),
+                usage.contains("usage: geectl __buildcrab-engine info <info.json>"),
                 "{usage}"
             );
+            assert!(
+                usage.contains("geectl __buildcrab-engine run <request.json> <verdict.json>"),
+                "{usage}"
+            );
+            assert!(!usage.contains("buildcrab __buildcrab-engine"), "{usage}");
         }
+        // Wrong arity on a named surface names the same
+        // embedder invocation, not the standalone binary.
+        for (tokens, shape) in [
+            (vec![SELF_EXEC_TOKEN, "info"], "info <info.json>"),
+            (
+                vec![SELF_EXEC_TOKEN, "run", "request.json"],
+                "run <request.json> <verdict.json>",
+            ),
+        ] {
+            let argv: Vec<OsString> = tokens.iter().map(OsString::from).collect();
+            let mut usage = Vec::new();
+            assert_eq!(
+                run_embedder_dispatch_os_to(OsStr::new("geectl"), &argv, &mut usage),
+                Some(1),
+                "{tokens:?}"
+            );
+            let usage = String::from_utf8(usage).unwrap();
+            assert!(
+                usage.contains(&format!("usage: geectl __buildcrab-engine {shape}")),
+                "{usage}"
+            );
+            assert!(!usage.contains("buildcrab __buildcrab-engine"), "{usage}");
+        }
+        assert!(
+            engine_usage(OsStr::new("")).contains("usage: <program> __buildcrab-engine"),
+            "{}",
+            engine_usage(OsStr::new(""))
+        );
         // Unprefixed embedder argv is not the engine's to
         // diagnose: it falls through untouched and silent.
         let argv = vec![OsString::from("frobnicate")];

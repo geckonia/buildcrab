@@ -1581,6 +1581,9 @@ fn dev_validate_command(args: &[String]) -> Result<u8, String> {
         Ok(diffs) => failures.extend(diffs.into_iter().map(|diff| format!("shell-gate: {diff}"))),
         Err(error) => failures.push(format!("shell-gate: {error}")),
     }
+    if let Err(error) = chart_version_check(&root) {
+        failures.push(format!("chart-version: {error}"));
+    }
     for handle in handles {
         match handle.join() {
             Ok(Ok(())) => {}
@@ -1606,9 +1609,65 @@ fn dev_validate_command(args: &[String]) -> Result<u8, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// chart-version: the Helm chart version and appVersion are
+// release surfaces. They must equal the workspace version,
+// so a version bump that forgets the chart fails here
+// instead of shipping a chart pointing at a stale image.
+
+fn chart_version_check(root: &Path) -> Result<(), String> {
+    let chart = read_text(&root.join("charts/buildcrab/Chart.yaml"))?;
+    chart_versions(&chart, env!("CARGO_PKG_VERSION"))
+}
+
+fn chart_versions(chart: &str, workspace_version: &str) -> Result<(), String> {
+    let mut version = None;
+    let mut app_version = None;
+    for line in chart.lines() {
+        if let Some(value) = line.strip_prefix("version:")
+            && version.replace(value.trim()).is_some()
+        {
+            return Err("Chart.yaml carries version twice".to_owned());
+        }
+        if let Some(value) = line.strip_prefix("appVersion:")
+            && app_version
+                .replace(value.trim().trim_matches('"'))
+                .is_some()
+        {
+            return Err("Chart.yaml carries appVersion twice".to_owned());
+        }
+    }
+    match (version, app_version) {
+        (Some(version), Some(app_version))
+            if version == workspace_version && app_version == workspace_version =>
+        {
+            Ok(())
+        }
+        (Some(version), Some(app_version)) => Err(format!(
+            "Chart.yaml version {version} / appVersion {app_version}              must equal the workspace version {workspace_version}"
+        )),
+        _ => Err("Chart.yaml must carry version and appVersion".to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_versions_must_match_the_workspace() {
+        let chart = "version: 1.2.3\nappVersion: \"1.2.3\"\n";
+        assert!(chart_versions(chart, "1.2.3").is_ok());
+        assert!(chart_versions(chart, "1.2.4").is_err());
+        assert!(chart_versions("version: 1.2.3\n", "1.2.3").is_err());
+        assert!(
+            chart_versions(
+                "version: 1.2.3\nversion: 1.2.3\nappVersion: \"1.2.3\"\n",
+                "1.2.3"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn concat_with_nested_macro_still_spells_shell() {

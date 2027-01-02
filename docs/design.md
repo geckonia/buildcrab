@@ -41,7 +41,7 @@ implemented set is in scope.
 
 | Layer | Mechanism |
 |---|---|
-| OBS services (API, scheduler, signer, publisher) | Helm-deployed; the scheduler and worker-fleet chart ships in `charts/buildcrab` ([`deployment.md`](deployment.md)), the API, signer, and publisher are separate deployments |
+| OBS services (API, scheduler, signer, publisher) | Helm-deployed |
 | Worker fleet | Kubernetes replaces VM fleet management: no VM images, no bespoke worker hosts |
 | Per build | One Pod: arch node pool, resource limits, no network, ephemeral storage, Pod security context isolating untrusted source builds |
 | Engine | The binary runs as root inside the Pod, unchanged from the design below: root prep, dep install, recipe tool in prepared root, artifact return. `RootExecutor` is the deployment executor; the per-step container executor is a library and test shape only |

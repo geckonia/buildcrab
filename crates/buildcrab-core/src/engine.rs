@@ -6564,6 +6564,17 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            // libtest exits 0 when `--exact` selects zero
+            // tests, so the exit status alone would let a
+            // rename silently skip the child assertions:
+            // the summary must report the one selected
+            // test ran.
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+                "child selected no test: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
             let written = fs::read_to_string(dir.path().join("build.log")).unwrap();
             assert!(written.contains("relative log"), "{written}");
             return;

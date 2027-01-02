@@ -141,17 +141,6 @@ pub(crate) fn macro_line_name(line: &str) -> Option<&str> {
         .then_some(name)
 }
 
-/// Buildconfig directives as distro settings: only what the
-/// engine consumes travels. Solver and publishing directives
-/// (Substitute, Prefer, Conflict, FileProvides, RepoURL, ...)
-/// are already reflected in the resolved rpmlist and dispatch
-/// the worker hands over; carrying them would refuse every
-/// real prjconf for data no layer here re-decides. Directives
-/// that change what the build produces and are not modelled
-/// (Target) refuse, and a Type or Binarytype naming a
-/// format other than the recipe's own refuses naming the
-/// mismatch: a buildconfig for another format is not this
-/// build's configuration.
 /// Scheduler project/identity macros a non-spec buildconfig
 /// may carry: consumed by the identity proof, never
 /// travelling to a backend with no macro environment. A
@@ -291,6 +280,17 @@ fn judged_solver_macro(line: &str, name: &str, arch: &str) -> bool {
     expected.contains(&value)
 }
 
+/// Buildconfig directives as distro settings: only what the
+/// engine consumes travels. Solver and publishing directives
+/// (Substitute, Prefer, Conflict, FileProvides, RepoURL, ...)
+/// are already reflected in the resolved rpmlist and dispatch
+/// the worker hands over; carrying them would refuse every
+/// real prjconf for data no layer here re-decides. Directives
+/// that change what the build produces and are not modelled
+/// (Target) refuse, and a Type or Binarytype naming a
+/// format other than the recipe's own refuses naming the
+/// mismatch: a buildconfig for another format is not this
+/// build's configuration.
 pub fn buildconfig_settings(
     config: &super::buildconfig::BuildConfig,
     arch: &str,
@@ -702,9 +702,15 @@ pub(crate) fn email_only_headings(
         && !nonzero("is_opensuse")?)
 }
 
-/// The converted `.changes` text for an rpm recipe under
-/// `--changelog`, or `None` when no `.changes` sits beside the
-/// recipe. Selection is stock `changelog2spec` selection
+/// The converted `.changes` stamp for an rpm recipe under
+/// `--changelog`, as a [`ChangelogOutcome`]: a converted
+/// `.changes` is `Ok` with `stamp: Some(..)` and
+/// `warning: None`; a missing or empty `.changes` is also
+/// `Ok` -- the stock no-changelog build -- with
+/// `stamp: None` and `warning: Some(..)`, and the caller
+/// must surface that warning instead of dropping it with
+/// the absent stamp. Selection is stock
+/// `changelog2spec` selection
 /// among the `.changes` files in the recipe directory: the
 /// recipe stem, then its stripped forms, then the shortest
 /// name. The distro macros decide the stock
@@ -719,7 +725,7 @@ pub fn changelog_from_changes(
 ) -> Result<ChangelogOutcome, String> {
     if changelog_full_timestamps(settings) {
         return Err(
-            "buildflag changelogfulltimestamps is not supported; refusing              instead of stamping a different changelog heading form"
+            "buildflag changelogfulltimestamps is not supported; refusing instead of stamping a different changelog heading form"
                 .to_owned(),
         );
     }
@@ -939,5 +945,21 @@ mod tests {
             vec![],
             vec!["changelogfulltimestamps:1", "changelogfulltimestamps:0"]
         )));
+    }
+
+    #[test]
+    fn changelog_full_timestamps_refusal_text_is_exact() {
+        // The public diagnostic, pinned whole: a stray run
+        // of spaces in it is a consumer-visible defect.
+        let error = changelog_from_changes(
+            Path::new("recipe-dir"),
+            "demo.spec",
+            &settings(vec![], vec!["changelogfulltimestamps:1"]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "buildflag changelogfulltimestamps is not supported; refusing instead of stamping a different changelog heading form"
+        );
     }
 }

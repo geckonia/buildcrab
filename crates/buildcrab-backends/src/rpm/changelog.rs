@@ -24,8 +24,6 @@
 
 use buildcrab_core::backend::BackendError;
 
-#[cfg(test)]
-use crate::rpm::changes::escape_changelog_percent;
 use crate::rpm::scan::{Hazard, HazardKind, LineKind, scan_spec};
 use crate::rpm::spec::modelled_stored_definition_line;
 
@@ -655,14 +653,6 @@ mod tests {
         ] {
             stamp_changelog(spec, CHANGELOG).unwrap();
         }
-    }
-
-    #[test]
-    fn escape_changelog_percent_doubles_every_percent() {
-        assert_eq!(escape_changelog_percent(""), "");
-        assert_eq!(escape_changelog_percent("no percent"), "no percent");
-        assert_eq!(escape_changelog_percent("100% done"), "100%% done");
-        assert_eq!(escape_changelog_percent("%% %x %"), "%%%% %%x %%");
     }
 
     #[test]

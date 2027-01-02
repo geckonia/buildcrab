@@ -1,237 +1,42 @@
 //! Docker backend: container recipe delegated to
-//! `podman build` and `podman save`/`podman push`
-//! (OCI archive) in the prepared root,
-//! offline.
+//! `podman build` and `podman save`/`podman push` (OCI
+//! archive) in the prepared root, offline.
 //!
-//! Narrow core: single-stage recipes with `#!BuildTag:`
-//! build tags, from `scratch` or from one base image
-//! (`FROM <image>`). The base image is declared as the
-//! one resolved dependency (name without tag, tag as the
-//! constraint) and loaded with `podman load` from the
-//! staged noinstall archive before the build; the build
-//! itself runs `--pull=never --network=none` with the
-//! stock format/squash defaults pinned (`--format
-//! docker`, `--layers=false`; `container-build-format:oci`
-//! and `#!NoSquash` judged whole instead of dropped, and
-//! a non-gzip `container-compression-format` saves the
-//! stock OCI archive), so a base
-//! archive whose manifest tag is not the `FROM` reference
-//! fails the build instead of pulling or silently
-//! building on another base; the archive architecture
-//! is judged the same way by the pinned `--platform`.
-//! Artifacts carry the stock stem (`docker_containerinfo::
-//! stock_file_stem`): `<stem>.tar` beside a
-//! `<stem>.containerinfo` sidecar rendered in stock
-//! shape from `#!BuildName:` / `#!BuildVersion:` /
-//! `#!Milestone:` / `#!BuildTag:` plus the scheduler
-//! release and metadata buildtime/disturl. Build
-//! arguments stamp as stock stamps them: each
-//! `dockerarg:NAME=value` buildflag as a `--build-arg`
-//! in config order, judged whole, then
-//! `BUILD_FLAVOR=<flavor>` for a `Dockerfile.<flavor>`
-//! recipe. Tag
-//! `<VERSION>`/`<RELEASE>` placeholders expand as stock
-//! expands them (BuildVersion; scheduler release, else
-//! `#!BuildRelease:`), and an unexpandable placeholder
-//! refuses instead of shipping literal.
-//!
-//! Refused by name instead of approximated: multi-stage
-//! recipes and `COPY --from=`, a digest or
-//! registry-with-port base, `%...%` placeholder
-//! expansion in `FROM`/tags, remote assets
-//! (`ADD https://...`, `#!RemoteAssetUrl:`), OBS
-//! repositories (`#!UseOBSRepositories:` and
-//! package-manager `RUN` reaching them, `obs_pkg_mgr`
-//! included), and every other `#!` directive except
+//! Narrow core: single-stage recipes with `#!BuildTag:` tags,
+//! from `scratch` or one base image. The base is the one
+//! resolved dependency, loaded from the staged noinstall
+//! archive; the build runs `--pull=never --network=none`
+//! with stock format/squash defaults pinned, so a wrong base
+//! tag or architecture fails instead of pulling. Artifacts
+//! are `<stem>.tar` plus a stock-shape `<stem>.containerinfo`
+//! sidecar; `dockerarg:` buildflags stamp as `--build-arg`
+//! in config order, then `BUILD_FLAVOR` for a flavour recipe,
+//! and tag placeholders expand or refuse. Refused by name:
+//! multi-stage and `COPY --from=`, digest or registry-port
+//! bases, `%...%` placeholders, remote assets, OBS
+//! repositories, and every other `#!` directive except
 //! `#!NoSquash` and `#!SbomNoFilesGeneration`.
-//! SBOM generation is
-//! modelled: each `sbom:<format>` buildflag
-//! (spdx/cyclonedx/spdx3, deduplicated and sorted as
-//! stock `sort -u`) generates `<stem>.spdx.json` /
-//! `<stem>.cdx.json` / `<stem>.spdx3.json` beside the
-//! archive through the stock `generate_sbom` tool,
-//! with the request's SBOM dist/configdir passed as
-//! stock `--dist`/`--configdir` beside `--arch`, the
-//! metadata vcs/disturl/buildtime stamps,
-//! `--container-docker-archive` or, beside a non-gzip
-//! compression's OCI archive as stock switches it,
-//! `--container-oci-archive`, and
-//! `--no-files-generation` from the directive; a
-//! requested format with no dist/configdir in the
-//! request refuses by name instead of generating
-//! against a guessed config, and a config with no
-//! requested format refuses instead of dropping. As
-//! stock, a generation failure fails the build. Stock
-//! removes an empty result and succeeds, shipping no
-//! SBOM for a requested format; that fail-open shape
-//! diverges fail-closed here: an empty result fails
-//! the step naming the format and the artifact is
-//! required, so a requested SBOM never drops
-//! silently. The sidecar carries the stock redirect
-//! mode (`0666 & ~umask`), not the temporary file's
-//! `0600`. Generation runs host-side, as stock
-//! runs it: the step declares host execution, so the
-//! tool and the named dist config are host inputs and
-//! a host-only buildconfig path resolves as given,
-//! while the archive and sidecars are root files.
-//! Config-driven
-//! defaults are the tool's, read from the named dist
-//! config; the `spdx-files-generation` buildflag
-//! itself still refuses in the shared policy. A judged
-//! `container-timestamp` buildflag (numeric epoch,
-//! `source_date_epoch` through the typed request field,
-//! or `scm` through the sources `_scmsync.obsinfo`
-//! mtime) stamps podman `--timestamp=<epoch>`; garbage
-//! and a missing named input refuse instead of stock
-//! warn-and-continue. A declared `source_date_epoch`
-//! arms the reproducible profile whether or not the
-//! flag travels: the timestamp stamps the declared
-//! epoch, every plan step (load, save/push, archive
-//! pin, packages, SBOM) carries the canonical build
-//! environment with the Go compression scheduler pinned
-//! to one processor (`GOMAXPROCS=1`; podman spells no
-//! compression thread option), and the containerinfo
-//! and SBOM buildtime stamps are the judged epoch
-//! instead of wall time or a differing metadata stamp.
-//! The build step environment drops
-//! `SOURCE_DATE_EPOCH`: podman refuses `--timestamp`
-//! beside an environment or build-arg epoch as
-//! ambiguous (probed), so the timestamp is that step's
-//! epoch carrier. The canonical profile also reaches
-//! the recipe `RUN` environment through podman
-//! `--env` stamps, the one carrier that reaches `RUN`
-//! and instruction expansion over base-image `ENV` and
-//! `ARG` defaults (probed; a `--build-arg` reaches only
-//! a declared `ARG`, and `SOURCE_DATE_EPOCH` beside
-//! `--timestamp` refuses); the final image config
-//! therefore carries the canonical profile in its
-//! `Env`, a deliberate divergence from the stock
-//! recipe/base-only shape, stated because the stock
-//! shape leaves `RUN` ambient-shaped. A declared
-//! carrier naming a canonical key with a non-profile
-//! value — recipe `ENV`, `ARG` default, or
-//! `dockerarg:` — refuses instead of being silently
-//! overridden by the stamp, an expansion-valued
-//! canonical carrier fails closed unjudged, and a
-//! `dockerarg:` naming `SOURCE_DATE_EPOCH` beside a
-//! stamped timestamp refuses as the podman ambiguity
-//! it is. After the save/push step the archive is
-//! pinned before the sidecars introspect it: a
-//! non-gzip OCI archive is writer-retarred with member
-//! order sorted, owners zeroed, modes pinned, and
-//! member mtimes stamped at the epoch, its member
-//! shape judged whole and GNU tar required, because
-//! the podman push stamps wrapper mtimes with wall
-//! time and ignores `SOURCE_DATE_EPOCH` (probed) — a
-//! writer-owned wrapper shape diverging from stock
-//! wrapper bytes, whose compressed blobs are already
-//! deterministic under the stamp; a gzip docker
-//! archive, whose save zeroes member mtimes, pins only
-//! the archive file mode and mtime, as the OCI archive
-//! file does beside its retar. A flag naming a
-//! different epoch than the declared one refuses
-//! instead of picking a winner. The bound is the
-//! recipe's own command shape (a valueless predefined
-//! proxy `ARG`, which takes the host value into `RUN`,
-//! refuses as an unjudged host transfer): a `RUN` line assigning
-//! its own environment, and identity/path defaults
-//! (`HOME`, `PATH`, the UTS hostname) the base image
-//! and executor declare, stay declared-input-shaped,
-//! detected by the perturbed-rerun gate only when the
-//! chosen perturbations trigger it in the compared
-//! outputs. An
-//! epoch-less build is stock exact and
-//! carries no profile. Build
-//! arguments are modelled: each
-//! `dockerarg:NAME=value` buildflag passes as a typed
-//! `--build-arg` in config order, then a flavour
-//! recipe stamps `--build-arg BUILD_FLAVOR=<flavor>`
-//! as stock appends it after the dockerargs (podman
-//! duplicate build-args resolve last-wins, probed, so
-//! the stamp overrides a dockerarg naming
-//! BUILD_FLAVOR), judged whole at the stock-passed
-//! shape: digit-start and dash/dot/colon names stamp
-//! as stock stamps them, and a shape stock silently
-//! ignores refuses by name instead — a deliberate
-//! fail-closed divergence from the stock silent drop.
-//! Recipe expansion in `FROM` judges
-//! as stock `Build::Docker::parse` does: a pre-`FROM`
-//! `ARG` takes the dockerarg value over its default
-//! (a flavour stamp overrides a dockerarg naming
-//! `BUILD_FLAVOR`, as the plan stamps it last), and
-//! `$NAME`/`${NAME}`/`${NAME:-word}`/`${NAME:+word}`
-//! expand from it. An undeclared, valueless, or
-//! empty-valued variable in a plain reference stock
-//! expands to empty, declaring a `:latest` base;
-//! that fail-open shape refuses naming the variable
-//! instead. A same-line `ARG` cross-reference
-//! (`ARG A=x B=$A`) stock pre-expands against prior
-//! variables only, declaring a different base than
-//! the sequential build; that shape refuses. Stock never expands
-//! `$` in `#!BuildTag:` (the tag stays literal), so
-//! a `$` tag refuses instead of shipping literal.
-//! Containerinfo `repos` carries the base-container
-//! annotation repositories (typed caller metadata, the
-//! stock `containers/annotation` input) with numeric
-//! priorities, and `base_registry_*` rides from the
-//! same annotation when the recipe has a base
-//! container; registry fields staged beside
-//! `FROM scratch` refuse instead of stock's silent
-//! drop. Recipe repositories stay refused above: the
-//! offline build cannot reach OBS repositories, so a
-//! recipe adding one refuses by name rather than
-//! rendering a `repos` entry for a repository the
-//! build never used.
-//! A metadata disturl stamps the image label stock
-//! appends to the recipe
-//! (`org.openbuildservice.disturl`), as a typed
-//! `--label` overriding any recipe label of the same
-//! key, beside the sidecar field. The stock
-//! `.packages` sidecar always generates beside the
-//! archive by introspecting the saved archive
-//! (skopeo through its transport -- `docker-archive`,
-//! or `oci-archive` beside a non-gzip compression as
-//! stock passes `--$archive_format` -- then umoci
-//! unpack, `rpm -qa` with the stock
-//! query format), `.basepackages` from the staged
-//! base archive with a base image, and
-//! `.pkgsummaries` when package-summaries enablement
-//! (the request field or the staged
-//! `repos/.pkgsummaries` marker) is on; the stock
-//! introspection script
-//! exits 0 with an empty sidecar when skopeo/umoci
-//! are missing (probed), so the modelled step fails
-//! closed on a missing tool or unreadable archive
-//! instead — a deliberate divergence, with an empty
-//! sidecar legitimate only when introspection ran
-//! over an image with no rpm packages. Stock
-//! introspects as root; the modelled step is a typed
-//! image operation the executor runs in the engine
-//! process, with its external tools spawned as the
-//! build user (`RunAs::BuildUser`) and its sidecars
-//! handed to that identity, and the operation unpacks
-//! rootless and chroots the image rpm inside a nested
-//! user namespace (both declared on the job), the
-//! output shape unchanged. A chroot that cannot execute the
-//! image rpm (a foreign-arch image) falls back to the
-//! host rpm over the unpacked rootfs, as the kiwi
-//! summaries introspection does, so a cross-platform
-//! build does not fail at the sidecar. The stock
-//! `repos/UPLOAD/packages` copy shape refuses by
-//! name: the `obs_pkg_mgr` shapes creating it refuse
-//! above. `Dockerfile.<flavor>` recipes
-//! detect as docker, with the flavour judged against the
-//! request variant at init.
 //!
-//! The recipe scan is bounded to instruction keywords at
-//! line start, judged on logical lines joined at the
-//! escape character as the builder joins them
-//! (comment and blank lines inside a continuation
-//! drop out; an `escape` parser directive at the top
-//! of the file selects the backtick). The `syntax`
-//! and `check` frontend directives and heredocs
-//! refuse instead of being approximated. Recipe
-//! semantics stay podman's.
+//! SBOM generation is modelled per `sbom:<format>` buildflag
+//! through the stock `generate_sbom` host-side; a missing
+//! dist/configdir, an empty result, or a generation failure
+//! fails closed, where stock drops silently. A judged
+//! `container-timestamp` or declared `source_date_epoch`
+//! arms the reproducible profile: `--timestamp` stamps the
+//! epoch (the build step drops `SOURCE_DATE_EPOCH`, which
+//! podman refuses beside it), canonical environment reaches
+//! `RUN` through `--env` stamps, a carrier naming a canonical
+//! key with a non-profile value refuses, and the saved
+//! archive pins (OCI retar sorted/zeroed/epoch-stamped, gzip
+//! docker archive mode/mtime) before sidecars introspect it.
+//! Recipe `FROM` expansion judges as stock, refusing shapes
+//! stock expands fail-open. The `.packages` sidecar always
+//! generates by introspecting the archive (skopeo, umoci,
+//! `rpm -qa`), `.basepackages` with a base image, and
+//! `.pkgsummaries` when enabled; a missing tool or unreadable
+//! archive fails closed. The recipe scan judges logical lines
+//! joined at the escape character; `syntax`/`check`
+//! directives and heredocs refuse. Semantics stay podman's.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, Input, InputSource,

@@ -1,110 +1,39 @@
 //! Debian backend: `debian/control`, `debian.control`, and
-//! `.dsc` declaration via
-//! the `deb822-lossless` parser, build delegated to
-//! `dpkg-source`/`dpkg-buildpackage` in the prepared root.
+//! `.dsc` declaration via the `deb822-lossless` parser, build
+//! delegated to `dpkg-source`/`dpkg-buildpackage` in the
+//! prepared root. Build dependencies declare raw; apt/dpkg
+//! resolve them and nothing evaluates substvars.
 //!
-//! Build dependencies are declared raw (alternatives, arch
-//! restrictions, and build profiles stay in the constraint
-//! string); apt/dpkg resolve them. Nothing here evaluates
-//! substvars or dependency relations. The `.dsc` form covers
-//! the `3.0 (native)` single tarball, the `3.0 (quilt)`
-//! orig/debian (component orig included) tarball set, the
-//! `1.0` orig-plus-diff and single-tarball sets, and the
-//! `3.0 (git)` bundle (with its optional `.gitshallow`)
-//! beside the `.dsc`, opaque to declaration, in the unsigned
-//! or the PGP-clearsigned spelling, and the debtransform
-//! form: a
-//! `.dsc` template (`1.0`, `3.0 (native)`, or `3.0 (quilt)`),
-//! unsigned or PGP-clearsigned (stock strips the armor and
-//! generates an unsigned `.dsc`), beside sibling `debian.*`
-//! files and/or `DEBTRANSFORM-TAR` /
-//! `DEBTRANSFORM-FILES-TAR` / `DEBTRANSFORM-FILES` /
-//! `DEBTRANSFORM-SERIES` / `DEBTRANSFORM-RELEASE` fields,
-//! whose file names may carry a relative path under the
-//! sources (series patches resolve beside the series file),
-//! modelled as a typed declaration plus an in-root transform
-//! step that generates the `1.0` diff or quilt
-//! debian-tarball source package stock debtransform
-//! generates, then extracts and builds it the native way.
-//! A stock quilt `DEBTRANSFORM-FILES` (the
-//! listed orig/debian set beside the `.dsc`, no other
-//! `debian.*` sibling) only adds `--include-binaries` to
-//! the source rebuild, as stock does. A sibling
-//! `debian.obscpio` beside a stock `.dsc` is the overlay
-//! archive: its listing is judged at declaration (newc/crc
-//! entries under `debian/` only, regular files and
-//! directories, no traversal, link, device, duplicate, or
-//! conflicting entries) and the plan unpacks it over the
-//! extracted `debian/` tree before the build; beside a
-//! template it is a judged debian archive the transform
-//! step unpacks into the staging `debian/` tree under the
-//! same conflict rules as a debian tarball. `3.0 (custom)`
-//! is not a source format a generated `.dsc` carries (the
-//! generated file names the target format), so it and every
-//! other unlisted format and unknown `DEBTRANSFORM*` fields
-//! fail closed naming the construct. Beside
-//! `debian/control` a sibling
-//! `debian.control` / `debian.changelog` is the stock overlay
-//! moved over `debian/` before the build, and every other
-//! `debian.*` sibling refuses except a judged
-//! `debian.obscpio`, which stock unpacks over the source
-//! root before recipe preparation: its `debian/` entries
-//! merge over the staged tree file by file, creating the
-//! tree where none is staged, and declaration reads the
-//! control that order leaves (the `debian.control` overlay
-//! still moves over the merged copy). The overlay itself is
-//! also a stock recipe name: a `debian.control` recipe
-//! beside the `debian/` tree builds the same control form,
-//! and without the tree or a `debian.obscpio` creating it
-//! refuses naming the missing tree instead of building the
-//! flat files stock leaves unbuilt.
+//! Modelled `.dsc` forms: `3.0 (native)`, `3.0 (quilt)`
+//! (component orig included), `1.0` orig-plus-diff and
+//! single-tarball, `3.0 (git)` with optional `.gitshallow`,
+//! unsigned or PGP-clearsigned, and the debtransform form
+//! (template plus sibling `debian.*` / `DEBTRANSFORM-*`
+//! fields) generating the stock source package in-root.
+//! A sibling `debian.obscpio` is a judged overlay archive
+//! (newc/crc, `debian/` only, no traversal, link, device,
+//! duplicate, or conflicting entries). `3.0 (custom)`, every
+//! other unlisted format, and unknown `DEBTRANSFORM*` fields
+//! fail closed naming the construct. Beside `debian/control`,
+//! `debian.control`/`debian.changelog` overlays move over
+//! `debian/` before the build and every other `debian.*`
+//! sibling refuses except a judged `debian.obscpio`.
 //!
 //! A scheduler `release` stamps only a `.dsc` carrying
-//! `OBS-DCH-RELEASE: 1`, as stock build-recipe-dsc does: the
-//! extracted changelog version gains `+<release>`, the source
-//! package is rebuilt so `.changes` lists the
-//! stamped `.dsc` and source tarball, and the declared
-//! artifact names carry the stamped version. An untagged
-//! `.dsc` and the `debian/control` form build at their recipe
-//! version. Debian version grammar and comparison come from
-//! the `debversion` crate; nothing here compares versions by
-//! hand. After a successful build, lintian runs over the
-//! `.changes` file when the root carries it, as stock does:
-//! its findings land as a machine JSON record and never
-//! fail the build, and post-build checks
-//! off skips it. A `build.script` beside a `.dsc` replaces
-//! the build command, as stock sources it in the extracted
-//! tree. The control form builds source-inclusive, as stock
-//! does, and a control-form `build.origtar` directory is
-//! exported beside the source root before the build: each
-//! tarball gzips to the artifact directory, or recreates
-//! through its pristine-tar delta when one is present
-//! (refusing naming the tool when the host cannot apply
-//! it), and the directory leaves the tree only after
-//! every declared export stands. A `baselibs-deb.conf`
-//! beside either form forces baselibs in stock: where no
-//! named output has a target it is the no-op stock makes of
-//! it, and a named `32bit`/`64bit` target generates the
-//! renamed package after the build, as stock `mkbaselibs`
-//! does for debs. A control-form `build.script`, which
-//! stock misses after moving the source tree, refuses
-//! naming the file instead of being silently ignored.
-//! Provider-owns-root delegates to `sbuild
-//! --chroot-mode=unshare` instead: sbuild creates the chroot
-//! from its tarball, resolves build dependencies from the
-//! distribution archive, and writes the binary artifacts to
-//! the layout other directory; the release stamp (which
-//! rewrites an extracted changelog engine-side), a
-//! `build.script`, a `debian.control` /
-//! `debian.changelog` overlay, a `debian.obscpio` overlay,
-//! a `build.origtar` export, and baselibs generation refuse
-//! in that mode, as sbuild honours none of them. The
-//! reproducible profile arms on every engine-root build:
-//! the epoch derives in the root from the final
-//! `debian/changelog` latest entry across every form, a
-//! declared epoch wins with any disagreement recorded, and the
-//! `.buildinfo` `Build-Date` pins to the epoch with the
-//! `.changes` checksums recomputed.
+//! `OBS-DCH-RELEASE: 1` (changelog `+<release>`, rebuilt
+//! source package, stamped artifact names). Version grammar
+//! is the `debversion` crate's. Lintian runs over `.changes`
+//! when present, records JSON, and never fails the build.
+//! A `build.script` beside a `.dsc` replaces the build
+//! command; beside the control form it refuses. Control-form
+//! `build.origtar` exports and `baselibs-deb.conf` generation
+//! model as stock. Provider-owns-root delegates to `sbuild
+//! --chroot-mode=unshare` and refuses the stamp, build
+//! script, overlays, origtar export, and baselibs. The
+//! reproducible profile arms on every engine-root build: the
+//! epoch derives from the final changelog (a declared epoch
+//! wins, disagreement recorded) and `.buildinfo` Build-Date
+//! pins to it with `.changes` checksums recomputed.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -11776,7 +11705,9 @@ mod tests {
             .iter()
             .filter(|spec| spec.kind() == "source-tarball")
             .count();
-        assert_eq!(source_tarballs, 4, "{patterns:?}"); // orig, stamped debian, optional shallow/signature companions
+        // Orig, stamped debian, optional shallow/signature
+        // companions.
+        assert_eq!(source_tarballs, 4, "{patterns:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

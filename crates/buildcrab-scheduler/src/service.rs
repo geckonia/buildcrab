@@ -2,53 +2,29 @@
 //!
 //! The loop composes [`solve`], [`dispatch`], and
 //! [`publish_decision`] with persisted state and a typed worker
-//! protocol. The deployment module provides the concrete file
-//! store, directory worker transport, and cadence driver; storage
-//! rides the [`StateStore`] trait and worker traffic the
-//! [`WorkerTransport`] trait, so other deployments implement the
-//! same seams.
+//! protocol. Deployment provides the concrete store, transport,
+//! and driver; storage rides [`StateStore`], worker traffic
+//! [`WorkerTransport`].
 //!
-//! Protocol contract: an assignment names a job, a worker, and an
-//! attempt number. Attempts for a job count from one and only ever
-//! increase. A worker that receives an assignment it has already
-//! accepted (same job and attempt) treats the repeat as the same
-//! assignment, because a crash between sending and persisting makes
-//! the loop send that attempt again after a restart. That resend may
-//! land on a different worker when the first holder is absent, so
-//! two workers can hold the same job and attempt; only the holder
-//! recorded in the persisted in-flight state is authoritative, and
-//! a predecessor holder's report is refused (`WrongWorker` while
-//! the successor is in flight, `Duplicate` or `ConflictingReplay`
-//! once the attempt is settled). Job execution must therefore
-//! tolerate running more than once for one attempt.
+//! An assignment names a job, worker, and attempt; attempts
+//! count from one and only increase. A repeated assignment is
+//! the same assignment, as a crash between sending and
+//! persisting resends it, possibly to a different worker; only
+//! the holder in persisted in-flight state is authoritative,
+//! and job execution must tolerate running more than once per
+//! attempt. An outcome records exactly once: exact replays
+//! deduplicate, conflicting or stale reports refuse unrecorded,
+//! and conflicting reports in one poll resolve `Failed` first.
+//! Delivery is at-least-once: reports retain until
+//! [`WorkerTransport::acknowledge_outcomes`], called only after
+//! durable persistence, so a crash redelivers as `Duplicate`.
+//! A refused report is final; recovery from a refused or
+//! missing report is [`ServiceLoop::abandon_in_flight`], the
+//! caller's lease-expiry action. The loop owns no clock.
 //!
-//! An outcome report names the job, worker, and attempt it answers;
-//! the loop records each attempt exactly once, deduplicates an
-//! exact replay, and refuses a conflicting or stale report without
-//! recording it. Conflicting reports for one job, attempt, and
-//! worker in a single poll resolve `Failed` first, so a success
-//! claim never wins over a failure claim for the same attempt.
-//! Delivery is at-least-once: the transport retains every report
-//! until the loop acknowledges it with
-//! [`WorkerTransport::acknowledge_outcomes`], which the loop does
-//! only after the intake judgement is durably persisted. A crash
-//! between polling and persisting therefore redelivers the report
-//! instead of losing it, and the recorded history makes the
-//! redelivery judge `Duplicate`. A refused report is a final
-//! judgement, not a retry request: once acknowledged it is not
-//! redelivered, and recovery from a refused or never-arriving
-//! report is [`ServiceLoop::abandon_in_flight`], the caller's
-//! lease-expiry action for a stuck assignment. The loop owns no
-//! clock; the caller judges when a worker is dead or its lease has
-//! expired and abandons the assignment, which settles that attempt
-//! as failed under the retry policy and frees the worker.
-//!
-//! The recorded history is retained whole, because exact replay
-//! judgement needs it, and intake scans it per report; state size
-//! and per-step intake cost therefore grow with the total attempts
-//! the loop has ever recorded. That bound suits a loop whose graph
-//! is one build round; a caller running unbounded rounds starts a
-//! fresh loop per round instead of growing one history forever.
+//! History retains whole for exact replay judgement, so state
+//! and intake cost grow with total attempts: one build round
+//! per loop, a fresh loop per round for unbounded rounds.
 
 use std::collections::{BTreeMap, BTreeSet};
 

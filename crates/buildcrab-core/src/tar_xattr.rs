@@ -1,61 +1,29 @@
-//! Executor-side ordering of pax extended-attribute
-//! records in a tar archive a step just wrote.
+//! Executor-side ordering of pax extended-attribute records
+//! in a tar archive a step just wrote.
 //!
-//! GNU tar archives a member's extended attributes in
-//! the root filesystem's `listxattr` order and spells
-//! no sort for them, so a member carrying more than one
-//! archived attribute can archive to different bytes on
-//! filesystems that list attributes in different
-//! orders. The reproducible profile therefore sorts
-//! the `SCHILY.xattr.*` records of each pax extended
-//! header after the tar step, in the executor, where
-//! the archive is a plain file under the root: the
-//! root closure carries no tool that can rewrite the
-//! archive, and re-setting the attributes themselves
-//! in a chosen order does not make `listxattr` return
-//! that order on every filesystem.
+//! GNU tar archives xattrs in `listxattr` order with no sort
+//! spelling, so a member with several attributes can archive
+//! to different bytes on different filesystems. The profile
+//! sorts each pax header's `SCHILY.xattr.*` records bytewise
+//! by keyword after the tar step, in the executor, where the
+//! archive is a plain file under the root.
 //!
-//! The rewrite is record order only. Every header
-//! block, member data block, padding block, and
-//! non-attribute pax record keeps its bytes and its
-//! relative order; the attribute records of one header
-//! gather, sorted bytewise by keyword, at the first
-//! attribute record's position. The archive size never
-//! changes, so the sorted header data overwrites the
-//! original in place and the archive keeps its inode,
-//! mode, and owner. A header whose attribute records
-//! are already sorted is not rewritten.
+//! The rewrite is record order only: every other block and
+//! record keeps its bytes and relative order, attribute
+//! records gather at the first attribute record's position,
+//! and the archive size, inode, mode, and owner never change.
+//! An already-sorted header is not rewritten.
 //!
-//! The framing judged here is the profile archive
-//! shape, fail-closed outside it: ustar/GNU-magic
-//! header blocks with a valid checksum, the member
-//! typeflags GNU tar writes for a root tree (regular,
-//! hard and symbolic link, character and block device,
-//! directory, fifo, contiguous, and the pax `x`/`g`
-//! headers), octal or base-256 size fields, a pax
-//! `size` record overriding the following member's
-//! header size, and length-prefixed pax records whose
-//! values are arbitrary bytes. Anything else — a
-//! truncated or concatenated archive, a malformed
-//! record, a duplicated attribute keyword in one
-//! header (sorting duplicates could change which
-//! value wins), an attribute or `size` record in a
-//! global header, two extended headers for one member,
-//! the `LIBARCHIVE.xattr.*` spelling the profile does
-//! not write, or a pax header over the size bound —
-//! refuses instead of guessing. The duplicate-keyword
-//! refusal also covers attribute names that differ
-//! only past an `=` in the name (`user.a` beside
-//! `user.a=b`): a pax record splits keyword from value
-//! at the first `=`, so both names spell the keyword
-//! `SCHILY.xattr.user.a` and sorting the pair could
-//! change which value an extractor keeps. A framing
-//! refusal after an earlier header was sorted leaves a
-//! valid archive whose later headers keep the tar
-//! step's order; a write failure part-way through
-//! overwriting a header can leave that header torn.
-//! Either way the step fails, so the archive is never
-//! published.
+//! Framing judges fail-closed outside the profile shape:
+//! ustar/GNU headers with valid checksum, modelled typeflags,
+//! octal or base-256 sizes, a pax `size` override, and
+//! length-prefixed pax records. A truncated or concatenated
+//! archive, malformed record, duplicated attribute keyword
+//! (including names differing only past an `=`), attribute or
+//! `size` record in a global header, two extended headers for
+//! one member, the `LIBARCHIVE.xattr.*` spelling, or an
+//! oversized pax header refuses instead of guessing. Either
+//! failure kind fails the step, so the archive never publishes.
 
 #[cfg(not(unix))]
 use std::fs::OpenOptions;

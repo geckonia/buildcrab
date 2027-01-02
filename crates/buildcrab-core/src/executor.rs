@@ -1,75 +1,38 @@
 //! In-root step executor: the canonical deployment executor,
 //! carried by `buildcrab-core` so an embedder binary linking
 //! the engine (geectl) self-executes the same executor and
-//! identity-drop helper the standalone binary runs.
+//! identity-drop helper the standalone binary runs. The
+//! per-step container executor is a library/test shape only.
 //!
-//! Deployment is the binary running as root inside the
-//! per-build container or Pod, with [`RootExecutor`] running
-//! plan steps against the prepared root in it. The per-step
-//! container executor in `buildcrab-core` is a library and
-//! test shape only.
+//! The caller owns isolation: the engine runs inside the
+//! per-build container or Pod and the prepared root is a
+//! directory in it. Steps run as direct processes with the
+//! root as working directory; no shell, no nested container.
+//! A step that must run as root or the build user refuses
+//! when the engine cannot assume that identity, never
+//! silently downgraded. Each step runs in its own process
+//! group and, where a writable cgroup v2 subtree is delegated,
+//! its own child cgroup, so a timeout or step finish kills
+//! every descendant, `setsid` included. Without delegation,
+//! containment is the process group alone: delegation is a
+//! deployment requirement for the stronger bound
+//! (`docs/design.md`). Output readers join with a deadline;
+//! reader failures and truncation record in the step output.
 //!
-//! The caller owns isolation: the engine already runs inside the
-//! per-build container or Pod, and the prepared root is a directory
-//! in it. Steps run as direct processes with the root as working
-//! directory; no shell, no nested container. A step that must run
-//! as root or as the build user is refused when the engine process
-//! cannot assume that identity, never silently downgraded.
+//! Identity: the engine owns the drop. A step at a differing
+//! identity runs through this binary re-executed as a helper
+//! (`--buildcrab-exec-as`), which clears supplementary groups,
+//! sets gid then uid, verifies both, then execs; step
+//! environment reaches it on an inherited descriptor and
+//! applies only after the drop. Any denied step refuses as
+//! [`crate::install::ExecutorErrorKind::Unsupported`]. A step
+//! already at the engine's exact identity runs directly.
+//! Identity switching is Linux-only; other platforms refuse
+//! a differing identity, non-Unix every step, as Unsupported.
 //!
-//! Each step runs in its own process group and, where the
-//! deployment delegates a writable cgroup v2 subtree to the
-//! engine, in its own child cgroup of the engine's cgroup.
-//! The helper places itself in the step cgroup before it
-//! drops identity or execs the step program, so every
-//! descendant inherits membership — including one that
-//! leaves the process group with `setsid`. A timeout kills
-//! the whole cgroup (`cgroup.kill`), and finishing a step
-//! kills any cgroup survivor before the outcome is
-//! recorded, so no descendant outlives the step to race
-//! later steps in the root. Where no subtree is delegated
-//! (creating the child cgroup is denied), containment is
-//! the process group alone and a `setsid` descendant is
-//! outside that kill: delegation is a deployment
-//! requirement for the stronger bound, stated in
-//! `docs/design.md`. Output readers are joined with a
-//! deadline, so a grandchild holding the pipes cannot hang
-//! the engine: reader failures and truncation are recorded
-//! in the step output, never discarded silently.
-//!
-//! Identity: the engine owns the drop, never the container
-//! runtime. A step whose identity differs from the engine's
-//! (real and effective uid/gid) runs through this binary
-//! re-executed as a helper (`--buildcrab-exec-as`), which runs
-//! `setgroups([])`, `setgid`, `setuid` through the `nix`
-//! library, verifies `getgroups` is empty and real/effective
-//! uid/gid are the target, then execs the step program. The
-//! standard library's `groups` setter is unstable and
-//! `unsafe_code` is forbidden in this workspace, so the helper
-//! process is the safe sequence point: step environment reaches
-//! it on an inherited descriptor, applied only after the
-//! drop, so no step environment (loader variables included)
-//! is ever live in a
-//! root helper. Any denied step of the sequence — including a
-//! rootless user namespace whose gid_map setup denies
-//! `setgroups` — refuses as
-//! [`crate::install::ExecutorErrorKind::Unsupported`] naming the construct;
-//! the step never runs with inherited supplementary groups or
-//! a downgraded identity. A step already at the engine's exact
-//! identity runs directly and keeps that identity's groups,
-//! which are the correct groups for it. Identity switching is
-//! Linux-only: on other Unix platforms a differing identity
-//! refuses as Unsupported, and on non-Unix platforms every
-//! step refuses as Unsupported.
-//!
-//! A step declaring `host` runs on the engine host,
-//! outside the prepared root and never chrooted (stock
-//! SBOM generation): literal argv names host paths,
-//! root-relative paths resolve against the root
-//! directory, the workdir is that directory, and the
-//! identity drop still applies. A host step carrying a
-//! root-bound declaration (install phase, login shell,
-//! nested user namespace, sys-chroot, tar xattr
-//! ordering) refuses instead of dropping one side.
+//! A `host` step runs on the engine host, never chrooted,
+//! with the identity drop still applying; a host step carrying
+//! a root-bound declaration refuses instead of dropping one.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

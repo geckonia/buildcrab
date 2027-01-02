@@ -1,250 +1,27 @@
 //! Arch backend: declaration from `.SRCINFO` via the official
-//! `alpm-srcinfo` crate when the recipe carries one, else
-//! from the literal PKGBUILD assignments; build delegated to
-//! `makepkg` in the prepared root.
+//! `alpm-srcinfo` crate when present, else from the literal
+//! PKGBUILD assignments; build delegated to `makepkg` in the
+//! prepared root. `PKGBUILD` is bash and is never evaluated
+//! here: the literal declaration judges metadata assignments
+//! with the dedicated bash parser and refuses a non-literal
+//! value, a duplicate, or an assignment outside the modelled
+//! top level and package bodies, naming the variable.
 //!
-//! `PKGBUILD` is bash and is never evaluated here. OBS
-//! rejects dotfile source names, so an OBS arch package
-//! carries no `.SRCINFO`: the literal declaration judges the
-//! metadata assignments with the dedicated bash parser and
-//! refuses a non-literal value, a duplicate, or an
-//! assignment outside the modelled top level and package
-//! bodies, naming the variable.
 //! The one recipe rewrite is the scheduler release stamp: a
 //! concrete `<CI_CNT>.<B_CNT>` pkgrel replaces the single
 //! literal top-level `pkgrel=` line in a staged copy makepkg
 //! reads through `-p`. Stamping is modelled only for the
-//! allowlist shape named in `stamp_pkgrel`: a recipe the
-//! dedicated bash parser parses without error, built from
-//! modelled node kinds, modelled builtins and shell modes,
-//! and identifier-validated name positions. Outside that
-//! shape stamping refuses naming the construct instead of
-//! guessing. The parser never evaluates the recipe. One
-//! residual class is modelled by that bound, not judged:
-//! arithmetic value evaluation, where a value carried in
-//! a variable (`x='pkgrel=2'; ((x))`, and the same value
-//! reached through a subscript, a `[[ -eq ]]` operand,
-//! `let`, an expansion offset, a declaration, `printf
-//! -v`, or `unset` subscript, or `OPTIND` before
-//! `getopts`) or computed as command output encoding an
-//! assignment (`a[$(printf 'pkgrel\x5b0\x5d=2')]=99`,
-//! where only `printf` interprets the format escapes) is
-//! arithmetic-evaluated by bash and can reassign pkgrel.
-//! Direct arithmetic text in those positions is judged,
-//! ANSI-C escapes in it decoded to the characters bash
-//! word-expands; a carried or computed value is not,
-//! because refusing every arithmetic variable read or
-//! command substitution would refuse ordinary recipes.
-//! A literal default, alternate, or assign-default word
-//! in judged text is judged as the literal value it
-//! can carry concatenated with the surrounding text
-//! (`${z:-pkg}rel[0]=2`), quoted, ANSI-C, translated,
-//! escaped, and nested literal fragments included,
-//! because that fragment is neither carried nor
-//! computed; a word carrying a carried or computed
-//! part, and the fragment an offset, pattern, trim,
-//! case-modification, or error word produces from a
-//! carried value, stay under the residual. An escaped
-//! name or operator fragment and a brace-expansion
-//! spelling in judged text refuse the same way: a word
-//! position expands them before the arithmetic, an
-//! arithmetic position rejects them, and the scan does
-//! not split those positions.
-//! A glob spelling inside a subscript is not expanded there and assigns
-//! nothing, but an unquoted glob pattern in a name position is
-//! pathname-expanded before the builtin sees it: a dynamic target,
-//! unset name, or declaration name word whose pattern can match
-//! `pkgrel` or a judged special name (`printf -v pkgre[l] 2` with a
-//! `pkgrel` file present, attached-option and char-class spellings
-//! included — equivalence, collating, and POSIX classes among
-//! them, an unrecognized POSIX class name matching nothing so
-//! its negation matches, and a multi-character or empty
-//! equivalence or collating class, a non-ASCII equivalence
-//! class, and a range with a non-ASCII or collating bound
-//! refusing fail-closed — judged as the union of exact matching
-//! (`nocaseglob` off in the C locale, where a negated class
-//! naming the other case matches and an equivalence class
-//! matches only its own character) and case-insensitive
-//! matching (`nocaseglob` on, an equivalence class matching
-//! its case equivalents in a non-C locale), POSIX classes
-//! exact in both) refuses, while a quoted or escaped bracket
-//! names the element, a pattern that cannot match in either
-//! mode (`pkgre[x]`, `pkgre[!l]`, `pkgre[[.].]]`, `other[0]`)
-//! stays modelled, a declaration name word the parser
-//! cannot parse (`declare pkgre[[.].]]`) refusing under the
-//! parse bound, and an assignment-like declaration or nameref
-//! value word is not pathname-expanded. An option word in `printf`, `wait`, `jobs`, or `test` whose pattern
-//! can match the assigning option form (`printf [-]vpkgrel 2`, `wait
-//! [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses the same way, because
-//! bash pathname-expands it before the builtin parses its options. Bash
-//! brace-expands a judged builtin's argument list before pathname
-//! expansion and option parsing, so the argument sequence is judged
-//! after brace expansion (`printf {-v,pkgrel} 2`, `read -p
-//! {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
-//! {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
-//! brace argument that cannot reach an assigning form, `printf {%s,x}
-//! hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C,
-//! translated, or literal default, alternate, or
-//! assign-default part merged into a brace or glob word is
-//! literal deterministic text, not a carried value, so the
-//! merged word is judged on its brace and pathname expansion
-//! the same way (`read -p $''{prompt,pkgrel}`,
-//! `read -p ${z:-}{prompt,pkgrel}`,
-//! `printf $''{-v,pkgrel} 2`, `test $''{-v,a[pkgrel=2]}`,
-//! `test ${z:-}{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`,
-//! `read -p ${z:-p}[a-z]* x`, and `printf $''[-]v pkgrel 2`
-//! refuse; `echo $''{pkgrel=2,x}`,
-//! `echo ${z:-}{pkgrel=2,x}`, and a
-//! `printf -- $''{-v,pkgrel} 2` format assign nothing and
-//! stay modelled).
-//! Bash brace-expands before parameter expansion, but
-//! then word-splits the concatenated result of every
-//! part of a word on IFS and pathname-expands it, so a
-//! literal default, alternate, or assign-default word
-//! in a consumed option-argument, `getopts` optstring,
-//! or `test` position is judged on one joined skeleton
-//! over all its literal fragments plus the literal,
-//! quoted, ANSI-C, and translated parts between and
-//! around them: unquoted IFS whitespace or a glob
-//! metacharacter in a fragment value, a glob
-//! metacharacter in literal text joined to a fragment
-//! value, or an assigning shape a non-default IFS
-//! could isolate across a part boundary (`pkgrel`, a
-//! judged special, or `-C` in a consumed position;
-//! `-v`, `-a`, or `-o` in a `test` position) refuses
-//! fail-closed (`read -p ${z:-*} x`,
-//! `read -p ${z:-prompt,}${w:-pkgrel}`,
-//! `read -p ${z:-prompt,}pkgrel`,
-//! `mapfile -c 1 -d ${z:-x,}${w:--C} typeset`,
-//! `getopts ${z:-a,}${w:-pkgrel} x -a`,
-//! `test x = ${z:-x,}${w:--a} -v a[pkgrel=2]`); a
-//! quoted fragment, quoted, escaped, or ANSI-C text, a
-//! literal separator outside a fragment value, and a
-//! plain multi-fragment word (`read -p
-//! ${z:-pro}${w:-mpt} x`) stay modelled, as do `echo`
-//! and `printf --` fragment values and carried or
-//! computed values under the residual.
-//! A brace expansion past the scan's word or depth bound refuses
-//! fail-closed in every judged position, consumed option-argument,
-//! `getopts` optstring, and `test` operator and operand included,
-//! because the expanded sequence is literal text the scan cannot
-//! judge whole; only a position whose expanded words assign
-//! nothing, `echo` arguments or a `printf --` format, models it.
-//! A glob pattern expands to one word per matching filename, so a pattern in an
-//! option, operator, consumed option-argument, `getopts` optstring, or
-//! shell-mode position that can match the assigning form and shift a
-//! judged name into the following position or supply the following
-//! words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test
-//! [-a]*`, `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`)
-//! refuses, with the `wait` cluster judged against its `-[nf]*p`
-//! grammar and the `jobs` cluster against its known-option
-//! grammar with `x` anywhere in the cluster.
-//! Supply and shift are judged by word shape, not by a list of
-//! assigning names: a `jobs` pattern that can match the `-x`
-//! cluster and a command word, a `mapfile` consumed pattern that
-//! can match `-C` with any identifier callback word after it or
-//! supplied by the same expansion, and a `read` consumed or
-//! `printf` separate-option pattern that can match an assigning
-//! element form refuse the same way.
-//! A pattern that cannot match the assigning form or matches
-//! exactly one filename stays modelled, and a pattern
-//! matching exactly one filename in a sequence position is
-//! judged as the one word it expands to there: a `test`
-//! conjunction pattern (`test x = x [-]a [-]v
-//! a[pkgrel=2]`, the operator in any spelling) puts the
-//! next word in operator position, a pattern that can
-//! supply the conjunction and `-v` judges the following
-//! operand (`test x = x [-][av] a[pkgrel=2]`), and a
-//! modelled-cluster pattern in `wait`, `jobs`, `set`, `shopt`,
-//! `read`, or `mapfile`, or a modelled prefix pattern in `command`,
-//! `builtin`, or `time`, in any spelling including one the parser
-//! splits into adjacent argument nodes (`wait [\-]n -p pkgrel`, `jobs
-//! [\-]xl printf -v pkgrel 2`, `set [\+]e -o posix`, `shopt [\-]s
-//! extglob lastpipe`, `read [\-]a pkgrel`, `command [\-]p set -o
-//! posix`) keeps option parsing and its state alive for the following
-//! words, so the sequence refuses where the expanded words assign and
-//! stays modelled where they assign nothing (`test x = x [-]a [-]v
-//! pkgrel`, `wait [\-]n %1`, `set [\+]e`, `command [\-]p set -o
-//! pipefail`). `PS4` is
-//! prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
-//! expansion text and an expansion there assigning `pkgrel` refuses;
-//! `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
-//! `BASH_ENV`, `ENV`, and a `read -p` prompt assign nothing in a non-
-//! interactive recipe and stay modelled. `RANDOM`, `SRANDOM`,
-//! `HISTCMD`, and `OPTIND` carry an implicit integer attribute, so a
-//! literal value assigned to one is judged as arithmetic text and an
-//! assignment spelling there refuses, ordinary seeding (`RANDOM=1`,
-//! `OPTIND=1`) staying modelled; the other special names (`SECONDS`,
-//! `LINENO`, `COLUMNS`, `LINES`, `HISTSIZE`, `HISTFILESIZE`,
-//! `MAILCHECK`, `TMOUT`, `OPTERR`, `SHLVL`, the `COMP_*`, array, and
-//! readonly specials) assign nothing through that path. A dynamic
-//! target, nameref target, loop variable, or fd allocation naming `PS4`
-//! or an integer special refuses outright, because its value source is
-//! not a literal assignment word the scan judges. The scan does not
-//! track whether xtrace is later enabled, a promptvars or noglob mode,
-//! an `unset`, a `declare +i`, or a local shadow of a judged special,
-//! so a direct literal assignment spelling there refuses in those
-//! shapes too; a carried or computed value assigned to a judged special
-//! stays under the named residual.
-//! The exact stamped artifact spec is the backstop for
-//! that residual: collection fails
-//! rather than shipping a wrong pkgrel. Expansion
-//! pattern, trim, case-modification, and error-word
-//! literal text assigns nothing and stays modelled,
-//! while a nested expansion there is evaluated to build
-//! the pattern and is judged on its evaluated parts. A
-//! comment, heredoc, or case construct inside a command
-//! substitution in judged arithmetic text or in one of
-//! those pattern parts is outside the span lexer's bound
-//! and refuses, whatever delimiter spelling the heredoc
-//! carries; the same constructs in a plain command
-//! substitution are the parser's nodes and stay modelled,
-//! as do a herestring and a shift inside an arithmetic
-//! expansion or command in such a substitution, while a
-//! shift spelled at shell level there refuses
-//! heredoc-shaped. A subscript is judged on its full
-//! source text split at the matching close bracket, not
-//! the parser's index node, which truncates a nested
-//! subscript assignment at the nested close bracket, so
-//! a herestring-bearing command substitution in a
-//! subscript is judged on the assignment operator after
-//! the nested subscript in every subscript position. A
-//! `#` directly against a herestring operator in judged
-//! text is scanned as the herestring word's text and
-//! stays modelled; a spaced `#` there is a comment and
-//! refuses. An escaped bracket in judged arithmetic
-//! text (`a[pkgrel\[0\]=2]=99`) is normalised to the
-//! bracket bash arithmetic-evaluates before judgement,
-//! in every judged position, pattern literal text
-//! excepted. A continuation in judged arithmetic text
-//! is removed entirely, joining the surrounding text
-//! as bash joins it, inside a quoted string or
-//! substitution span included. An array element
-//! subscript is judged from the array literal's source
-//! text, so a backquote or whitespace inside the
-//! subscript does not fragment the element the parser
-//! surfaces, and an element after a continuation is
-//! judged as the element bash evaluates. Words a
-//! redirect interleaves into a command are judged as
-//! that command's words in source order, declaration
-//! and builtin arguments included. An assignment word
-//! after the `time` keyword, redirect-interleaved or
-//! with a quoted value or subscript part, is judged
-//! on its subscript the same way a declaration
-//! assignment word is, unless a command follows it and
-//! it is only that command's environment prefix; a
-//! wholly quoted or escaped assignment-shaped word
-//! there is a command name and stays modelled. A valid
-//! indirect read in a pattern part, the indirect-prefix
-//! and special-name forms included, stays modelled; an
-//! indirect form bash rejects
-//! outright there refuses.
-//! Provider-owns-root delegates to devtools instead:
-//! `mkarchroot` creates the pristine chroot under the layout
-//! build directory and `makechrootpkg -c` builds in a clean
-//! copy of it, resolving dependencies with pacman from the
-//! host repositories; the release stamp, which stages a
-//! rewritten recipe copy engine-side, refuses in that mode.
+//! allowlist shape named in `stamp_pkgrel` (modelled node
+//! kinds, builtins, shell modes, and name positions; judged
+//! arithmetic, glob, brace, and special-name forms); outside
+//! it, stamping refuses naming the construct. The named
+//! residual is arithmetic value evaluation: a carried or
+//! computed value arithmetic-evaluated by bash can reassign
+//! pkgrel, and refusing every such read would refuse ordinary
+//! recipes. The exact stamped artifact spec is the backstop:
+//! collection fails rather than shipping a wrong pkgrel.
+//! Provider-owns-root delegates to devtools (`mkarchroot` /
+//! `makechrootpkg -c`) and refuses the release stamp.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1406,67 +1183,20 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
     false
 }
 
-/// `text` with structural quote characters removed and
-/// escaped brackets normalised: the quotes of a quoted
-/// string in the arithmetic text itself
-/// (`"pkgrel"=2`, `pkg"rel"=2`,
-/// `pkgrel"["b[0]"]"=2`), which bash strips before
-/// arithmetic evaluation, and a backslash-escaped
-/// bracket (`pkgrel\[0\]=2`), which bash
-/// arithmetic-evaluates as the bracket it escapes, in
-/// the text itself, inside a quoted string there
-/// (`"pkgrel\[0\]=2"`), and inside a substitution
-/// span whose output or decoded value carries into the
-/// arithmetic (`$(echo pkgrel\[0\]=2)`,
-/// `$'pkgrel\[0\]=2'` in an array subscript). A
-/// continuation is removed entirely, as bash removes
-/// it, joining the surrounding text: between the
-/// subscript and its operator
-/// (`[pkgrel[0] \\\n = 2]`, where the space already
-/// present stays) and inside a quoted string or
-/// substitution span splitting the name or operator
-/// (`"pkg\\\nrel[0]=2"`, `"pkgrel[0]+\\\n=2"`). An
-/// ANSI-C quoted part is decoded to the characters
-/// bash word-expands before arithmetic evaluation
-/// (`$'pkgrel\x5b0\x5d=2'` in an array subscript is
-/// `pkgrel[0]=2`), so an encoded assignment spelling
-/// is judged as the assignment it is. Encoding only
-/// a command interprets (a `printf` format escape) is
-/// computed command output, the residual named in
-/// `stamp_pkgrel`, and is not decoded here. A literal
-/// default, alternate, or assign-default word is
-/// normalised to the literal value it can carry into
-/// the arithmetic (`${z:-pkg}rel[0]=2` is judged as
-/// `pkgrel[0]=2`, a quoted, ANSI-C, translated,
-/// escaped, continuation-joined, or nested literal
-/// fragment in the word included), because that
-/// fragment is neither a carried variable value nor
-/// computed command output: a word carrying a carried
-/// or computed part (`${z:-$w}rel`, `${z:-$(echo
-/// pkg)}rel`) is not literal and stays under the
-/// residual, as do the carried fragments an offset,
-/// pattern, trim, case-modification, or error word
-/// produces. Judging the literal word over-refuses
-/// only where the variable in fact carries another
-/// value and the concatenated spelling assigns; a
-/// literal read (`${z:-0}`, `${z:-pkg}rel`) carries
-/// no operator and stays modelled. An escaped name or
-/// operator character is normalised to the character
-/// it escapes (`p\kgrel[0]=2` in an array element or
-/// a declaration word, where bash word expansion
-/// removes the escape before arithmetic evaluation),
-/// and an escaped dollar is judged as the expansion
-/// it spells into the arithmetic. Expansion pattern
-/// literal text is masked before this runs, so a
-/// pattern bracket spelling there stays masked.
-/// Quotes inside a substitution span stay, because
-/// they delimit that span's own text and removing them
-/// would break the span matching the subscript scan
-/// relies on; only the escaped brackets inside the
-/// span normalise.
-/// Nesting past the bound is copied verbatim; the
-/// nested-expansion judgement refuses that depth on
-/// its own.
+/// `text` normalised to what bash arithmetic-evaluates:
+/// structural quotes removed, escaped brackets and name or
+/// operator characters unescaped, continuations removed
+/// entirely, ANSI-C parts decoded, and a literal default,
+/// alternate, or assign-default word replaced by the literal
+/// value it can carry (`${z:-pkg}rel[0]=2` judges as
+/// `pkgrel[0]=2`). A word carrying a carried or computed part
+/// stays under the residual named in `stamp_pkgrel`, as does
+/// encoding only a command interprets (a `printf` format
+/// escape). Expansion pattern literal text is masked before
+/// this runs and stays masked. Quotes inside a substitution
+/// span stay, so span matching holds; only escaped brackets
+/// inside the span normalise. Nesting past the bound is copied
+/// verbatim; the nested-expansion judgement refuses it.
 fn normalise_arithmetic_text(text: &str) -> String {
     normalise_arithmetic_text_inner(text, 0, true)
 }
@@ -8273,262 +8003,38 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
     None
 }
 
-/// Rewrite the single literal top-level `pkgrel=` line to
-/// the stamped pkgrel. makepkg has no supported pkgrel
-/// override: a trailing `pkgrel=<stamp>` argument and a
-/// `pkgrel` environment value both lose to the recipe
-/// assignment, so the modelled mechanism is this one line
-/// replacement in a staged copy.
+/// Rewrite the single literal top-level `pkgrel=` line to the
+/// stamped pkgrel in a staged copy: makepkg has no supported
+/// pkgrel override, so this one line replacement is the
+/// modelled mechanism. Only the assignment token changes;
+/// quoting is dropped and a trailing semicolon or comment
+/// stays as written.
 ///
-/// The modelled shape is an allowlist, stated plainly:
-/// the recipe parses without error under the dedicated
-/// bash parser, from modelled node kinds, within a
-/// bounded nesting depth; exactly one literal `pkgrel=`
-/// assignment sits at column zero before any function
-/// definition, outside any conditional block, subshell,
-/// group, pipeline, or list, carrying the `.SRCINFO`
-/// pkgrel, alone on its line but for a trailing semicolon
-/// or comment; every name position (assignment,
-/// declaration, dynamic target, loop variable, unset,
-/// file descriptor allocation) carries an
-/// identifier-validated literal other than `pkgrel`,
-/// except the one literal assignment; every direct
-/// arithmetic-evaluating text position (an arithmetic
-/// command or expansion, `let`, a `[[ ... ]]` comparison
-/// operand, a test `-v` operand subscript in every
-/// spelling, an expansion subscript, offset, or length,
-/// an array or assignment subscript, a declaration
-/// assignment subscript, and a string
-/// literal inside an arithmetic context) is judged on
-/// its literal text and refuses a direct assignment to
-/// `pkgrel`, including through a nested expansion's
-/// evaluated parts inside a pattern, trim,
-/// case-modification, or error word, or an indirect
-/// expansion carrying a value into the arithmetic; a
-/// comment, heredoc, or case construct inside a command
-/// substitution in judged arithmetic text or in one of
-/// those pattern parts refuses as outside the span
-/// lexer's bound, whatever delimiter spelling the
-/// heredoc carries; a herestring and a shift inside an
-/// arithmetic expansion or command in such a
-/// substitution stay modelled, a shift spelled at shell
-/// level there refuses heredoc-shaped, a subscript is
-/// judged on its full source text split at the matching
-/// close bracket rather than the parser's truncated
-/// index node, so the assignment operator after a nested
-/// subscript is judged in every subscript position, a
-/// `#` directly against a herestring operator in judged
-/// text is scanned as the herestring word's text while
-/// a spaced `#` there is a comment and refuses, an
-/// escaped bracket in judged arithmetic text is
-/// normalised to the bracket bash arithmetic-evaluates
-/// before judgement in every judged position, pattern
-/// literal text excepted, a continuation in judged
-/// arithmetic text is removed entirely joining the
-/// surrounding text as bash joins it, an ANSI-C quoted
-/// part there is decoded to the characters bash
-/// word-expands, a literal default, alternate, or
-/// assign-default word there is judged as the literal
-/// value it can carry concatenated with the
-/// surrounding text, an escaped name or operator
-/// fragment and a brace-expansion spelling there
-/// refuse, an array element subscript is judged
-/// from the array literal's source text so a backquote
-/// or whitespace inside it does not fragment the
-/// element and an element after a continuation is
-/// judged as the element bash evaluates, words a
-/// redirect interleaves into a command are judged as
-/// that command's words in source order, an assignment
-/// word after the `time` keyword, redirect-interleaved
-/// or with a quoted value or subscript part, is judged
-/// on its subscript the same way a declaration
-/// assignment word is unless a command follows it and
-/// it is only that command's environment prefix, a
-/// wholly quoted or escaped assignment-shaped word
-/// there is a command name and stays modelled, and a
-/// valid indirect read in a pattern part, the
-/// indirect-prefix and special-name forms included,
-/// stays modelled while an indirect form bash rejects
-/// outright there refuses.
-/// A glob spelling inside a subscript is not expanded there and assigns
-/// nothing, but an unquoted glob pattern in a name position is
-/// pathname-expanded before the builtin sees it: a dynamic target,
-/// unset name, or declaration name word whose pattern can match
-/// `pkgrel` or a judged special name (`printf -v pkgre[l] 2` with a
-/// `pkgrel` file present, attached-option and char-class spellings
-/// included — equivalence, collating, and POSIX classes among
-/// them, an unrecognized POSIX class name matching nothing so
-/// its negation matches, and a multi-character or empty
-/// equivalence or collating class, a non-ASCII equivalence
-/// class, and a range with a non-ASCII or collating bound
-/// refusing fail-closed — judged as the union of exact matching
-/// (`nocaseglob` off in the C locale, where a negated class
-/// naming the other case matches and an equivalence class
-/// matches only its own character) and case-insensitive
-/// matching (`nocaseglob` on, an equivalence class matching
-/// its case equivalents in a non-C locale), POSIX classes
-/// exact in both) refuses, while a quoted or escaped bracket
-/// names the element, a pattern that cannot match in either
-/// mode (`pkgre[x]`, `pkgre[!l]`, `pkgre[[.].]]`, `other[0]`)
-/// stays modelled, a declaration name word the parser
-/// cannot parse (`declare pkgre[[.].]]`) refusing under the
-/// parse bound, and an assignment-like declaration or nameref
-/// value word is not pathname-expanded. An option word in `printf`, `wait`, `jobs`, or `test` whose pattern
-/// can match the assigning option form (`printf [-]vpkgrel 2`, `wait
-/// [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses the same way, because
-/// bash pathname-expands it before the builtin parses its options. Bash
-/// brace-expands a judged builtin's argument list before pathname
-/// expansion and option parsing, so the argument sequence is judged
-/// after brace expansion (`printf {-v,pkgrel} 2`, `read -p
-/// {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
-/// {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
-/// brace argument that cannot reach an assigning form, `printf {%s,x}
-/// hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C,
-/// translated, or literal default, alternate, or
-/// assign-default part merged into a brace or glob word is
-/// literal deterministic text, not a carried value, so the
-/// merged word is judged on its brace and pathname expansion
-/// the same way (`read -p $''{prompt,pkgrel}`,
-/// `read -p ${z:-}{prompt,pkgrel}`,
-/// `printf $''{-v,pkgrel} 2`, `test $''{-v,a[pkgrel=2]}`,
-/// `test ${z:-}{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`,
-/// `read -p ${z:-p}[a-z]* x`, and `printf $''[-]v pkgrel 2`
-/// refuse; `echo $''{pkgrel=2,x}`,
-/// `echo ${z:-}{pkgrel=2,x}`, and a
-/// `printf -- $''{-v,pkgrel} 2` format assign nothing and
-/// stay modelled).
-/// Bash brace-expands before parameter expansion, but
-/// then word-splits the concatenated result of every
-/// part of a word on IFS and pathname-expands it, so a
-/// literal default, alternate, or assign-default word
-/// in a consumed option-argument, `getopts` optstring,
-/// or `test` position is judged on one joined skeleton
-/// over all its literal fragments plus the literal,
-/// quoted, ANSI-C, and translated parts between and
-/// around them: unquoted IFS whitespace or a glob
-/// metacharacter in a fragment value, a glob
-/// metacharacter in literal text joined to a fragment
-/// value, or an assigning shape a non-default IFS
-/// could isolate across a part boundary (`pkgrel`, a
-/// judged special, or `-C` in a consumed position;
-/// `-v`, `-a`, or `-o` in a `test` position) refuses
-/// fail-closed (`read -p ${z:-*} x`,
-/// `read -p ${z:-prompt,}${w:-pkgrel}`,
-/// `read -p ${z:-prompt,}pkgrel`,
-/// `mapfile -c 1 -d ${z:-x,}${w:--C} typeset`,
-/// `getopts ${z:-a,}${w:-pkgrel} x -a`,
-/// `test x = ${z:-x,}${w:--a} -v a[pkgrel=2]`); a
-/// quoted fragment, quoted, escaped, or ANSI-C text, a
-/// literal separator outside a fragment value, and a
-/// plain multi-fragment word (`read -p
-/// ${z:-pro}${w:-mpt} x`) stay modelled, as do `echo`
-/// and `printf --` fragment values and carried or
-/// computed values under the residual.
-/// A brace expansion past the scan's word or depth bound refuses
-/// fail-closed in every judged position, consumed option-argument,
-/// `getopts` optstring, and `test` operator and operand included,
-/// because the expanded sequence is literal text the scan cannot
-/// judge whole; only a position whose expanded words assign
-/// nothing, `echo` arguments or a `printf --` format, models it.
-/// A glob pattern expands to one word per matching filename, so a pattern in an
-/// option, operator, consumed option-argument, `getopts` optstring, or
-/// shell-mode position that can match the assigning form and shift a
-/// judged name into the following position or supply the following
-/// words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test
-/// [-a]*`, `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`)
-/// refuses, with the `wait` cluster judged against its `-[nf]*p`
-/// grammar and the `jobs` cluster against its known-option
-/// grammar with `x` anywhere in the cluster.
-/// Supply and shift are judged by word shape, not by a list of
-/// assigning names: a `jobs` pattern that can match the `-x`
-/// cluster and a command word, a `mapfile` consumed pattern that
-/// can match `-C` with any identifier callback word after it or
-/// supplied by the same expansion, and a `read` consumed or
-/// `printf` separate-option pattern that can match an assigning
-/// element form refuse the same way.
-/// A pattern that cannot match the assigning form or matches
-/// exactly one filename stays modelled, and a pattern
-/// matching exactly one filename in a sequence position is
-/// judged as the one word it expands to there: a `test`
-/// conjunction pattern (`test x = x [-]a [-]v
-/// a[pkgrel=2]`, the operator in any spelling) puts the
-/// next word in operator position, a pattern that can
-/// supply the conjunction and `-v` judges the following
-/// operand (`test x = x [-][av] a[pkgrel=2]`), and a
-/// modelled-cluster pattern in `wait`, `jobs`, `set`, `shopt`,
-/// `read`, or `mapfile`, or a modelled prefix pattern in `command`,
-/// `builtin`, or `time`, in any spelling including one the parser
-/// splits into adjacent argument nodes (`wait [\-]n -p pkgrel`, `jobs
-/// [\-]xl printf -v pkgrel 2`, `set [\+]e -o posix`, `shopt [\-]s
-/// extglob lastpipe`, `read [\-]a pkgrel`, `command [\-]p set -o
-/// posix`) keeps option parsing and its state alive for the following
-/// words, so the sequence refuses where the expanded words assign and
-/// stays modelled where they assign nothing (`test x = x [-]a [-]v
-/// pkgrel`, `wait [\-]n %1`, `set [\+]e`, `command [\-]p set -o
-/// pipefail`). `PS4` is
-/// prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
-/// expansion text and an expansion there assigning `pkgrel` refuses;
-/// `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
-/// `BASH_ENV`, `ENV`, and a `read -p` prompt assign nothing in a non-
-/// interactive recipe and stay modelled. `RANDOM`, `SRANDOM`,
-/// `HISTCMD`, and `OPTIND` carry an implicit integer attribute, so a
-/// literal value assigned to one is judged as arithmetic text and an
-/// assignment spelling there refuses, ordinary seeding (`RANDOM=1`,
-/// `OPTIND=1`) staying modelled; the other special names (`SECONDS`,
-/// `LINENO`, `COLUMNS`, `LINES`, `HISTSIZE`, `HISTFILESIZE`,
-/// `MAILCHECK`, `TMOUT`, `OPTERR`, `SHLVL`, the `COMP_*`, array, and
-/// readonly specials) assign nothing through that path. A dynamic
-/// target, nameref target, loop variable, or fd allocation naming `PS4`
-/// or an integer special refuses outright, because its value source is
-/// not a literal assignment word the scan judges. The scan does not
-/// track whether xtrace is later enabled, a promptvars or noglob mode,
-/// an `unset`, a `declare +i`, or a local shadow of a judged special,
-/// so a direct literal assignment spelling there refuses in those
-/// shapes too; a carried or computed value assigned to a judged special
-/// stays under the named residual.
-/// Every command word
-/// is a modelled literal external command, path, recipe
-/// function, or builtin in the modelled set, with
-/// modelled options and shell modes only; and no
-/// continuation splits a word anywhere. Prefixes
-/// (`command -p`, `time -p`, `builtin --`, redirects,
-/// assignment prefixes, and their pattern spellings
-/// `command [\-]p`, `time [\-]p`, `builtin [\-]-`) are
-/// unwrapped to the command that actually runs before
-/// judging it. A builtin
-/// outside the modelled set, an unmodelled mode or
-/// option, an indirect, escape-quoted, glob, or
-/// other expansion word form in a name, command, or
-/// option position, a direct dynamic assignment to
-/// `pkgrel`, or `return`/`exit` in the header refuses
-/// naming the construct instead of guessing which value
-/// makepkg would honour. Inside the shape, comments,
-/// quoted strings including multiline, heredoc bodies,
-/// argument and value words (ANSI-C, translated, and
-/// indirect forms included, in the header as in a
-/// function body), brace and glob arguments, ordinary
-/// arithmetic and test reads, and a conditional block
-/// opened and closed on one line carry no assignments
-/// and stay modelled. Arithmetic value evaluation is
-/// the named residual outside that judgement: a value
-/// carried in a variable and arithmetic-evaluated
-/// (`x='pkgrel=2'; ((x))`, and the same value reached
-/// through `$((x))`, `let x`, `[[ x -eq 2 ]]`, an
-/// expansion offset, a subscript in an assignment,
-/// declaration, `printf -v`, `unset`, or test `-v`
-/// operand, or `OPTIND` before `getopts`) or computed
-/// as command output encoding an assignment
-/// (`a[$(printf 'pkgrel\x5b0\x5d=2')]=99`, where only
-/// `printf` interprets the format escapes) can reassign
-/// `pkgrel` when makepkg sources the recipe, and the
-/// scan does not evaluate carried or computed values,
-/// because refusing every arithmetic variable read or
-/// command substitution would refuse ordinary recipes.
-/// Only the assignment token changes;
-/// quoting is dropped and a trailing semicolon or
-/// comment stays as written. The exact stamped artifact
-/// spec is the backstop for that residual: it fails
-/// collection rather than shipping a wrong pkgrel.
+/// The modelled shape is an allowlist: the recipe parses
+/// without error under the dedicated bash parser, from
+/// modelled node kinds within bounded nesting; exactly one
+/// literal `pkgrel=` assignment sits at column zero before any
+/// function definition, outside any conditional, subshell,
+/// group, pipeline, or list, carrying the `.SRCINFO` pkgrel;
+/// every name position carries an identifier-validated literal
+/// other than `pkgrel`; every direct arithmetic-evaluating
+/// text position is judged on its literal text (nested
+/// expansions, pattern parts, subscripts, continuations,
+/// ANSI-C and literal-default fragments included) and refuses
+/// a direct assignment to `pkgrel`; glob, brace, IFS-skeleton,
+/// and special-name (`PS4`, integer specials) forms that can
+/// reach an assigning shape refuse, while forms that assign
+/// nothing stay modelled; every command word is a modelled
+/// literal, builtin, or recipe function with modelled options
+/// and shell modes, prefixes unwrapped to the command that
+/// runs. Anything outside refuses naming the construct.
+///
+/// Arithmetic value evaluation is the named residual: a value
+/// carried in a variable or computed as command output and
+/// arithmetic-evaluated can reassign `pkgrel`, and the scan
+/// does not evaluate carried or computed values. The exact
+/// stamped artifact spec is the backstop: it fails collection
+/// rather than shipping a wrong pkgrel.
 fn stamp_pkgrel(
     source: &str,
     stamp: &PackageRelease,

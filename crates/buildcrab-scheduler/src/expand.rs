@@ -1,86 +1,33 @@
-//! Dependency expansion: typed recipe and buildconfig inputs to
-//! the job graph plus per-job buildinfo.
+//! Dependency expansion: typed recipe and buildconfig inputs
+//! to the job graph plus per-job buildinfo. Expansion parses
+//! neither recipe nor buildconfig text. One dependency text
+//! converts through [`DependencyExpr::parse`] or a parsed
+//! rich dependency through `TryFrom`, judging the shared
+//! grammar's canonical boolean text; spellings expansion does
+//! not judge refuse whole, never token-filtered. Capability
+//! names, EVR spellings, and ordering are
+//! `opensuse-spec-model`'s and refuse rather than widen.
 //!
-//! The caller parses recipe text and buildconfig text into the
-//! typed inputs here; expansion itself parses neither. One
-//! dependency text converts through [`DependencyExpr::parse`],
-//! or a parsed `opensuse_spec_model::capability::RichDependency`
-//! through `TryFrom`, both judging the canonical boolean text
-//! the shared grammar records, the old `=>` and `=<` bounds
-//! normalised to `>=` and `<=` by that grammar. Spellings
-//! expansion does not judge -- `!foo`
-//! removal, a `-foo` leaf -- are refused whole, never
-//! token-filtered into a judged shape here. Capability names, EVR spellings,
-//! and EVR ordering are `opensuse-spec-model`'s: a name or
-//! bound that grammar refuses is refused here, never widened.
-//! Non-RPM version orderings are refused by the EVR grammar
-//! instead of guessed.
+//! Requirements are plain capabilities or rich boolean
+//! expressions (`and`, `or`, `not`, `with`, `without`,
+//! `if`/`else`, `unless`/`else`) judged as truth values over
+//! the selected set, nesting as written. Provides are plain
+//! capabilities; rich conflicts must be false. Selecting a
+//! package pulls its requirements in transitively; a recipe's
+//! `requires` are its output's install requirements, distinct
+//! from its own job's `build_requires`. Cycles close over
+//! already-selected packages.
 //!
-//! Requirements are plain capabilities or typed rich (boolean)
-//! dependency expressions over capabilities: `and`, `or`, `not`,
-//! `with`, `without`, `if`/`else`, and `unless`/`else`, judged
-//! as truth values over the selected set. `and` and `or` need
-//! every or one operand true; `not` needs its operand false;
-//! `with` needs one selected package satisfying every operand
-//! on its own; `without` needs one selected package satisfying
-//! its left operand and not its right; `then if condition` is
-//! true when the condition is false or `then` is true, and with
-//! `else` the else operand must be true when the condition is
-//! false; `then unless condition` is true when the condition
-//! is true or `then` is true, so `then` is required only when
-//! the condition is absent, and with `else` the else operand
-//! must be true when the condition is true instead. Nesting is
-//! evaluated as written. Provides are plain capabilities,
-//! never rich expressions. Rich conflicts must be false over
-//! the selected set.
-//!
-//! Selecting a package pulls its own requirements into the
-//! selected set, transitively, whether it is a repository
-//! package or a recipe in the input set: a recipe's `requires`
-//! are the install requirements of its output, distinct from
-//! the `build_requires` of its own job, which never enter its
-//! own selected set. Cycles in the closure close over packages
-//! already selected. The selected set is the job's build
-//! dependencies in buildinfo, and selected recipes are job
-//! dependencies. A requirement the selected set already
-//! satisfies adds no further package.
-//!
-//! Choice is deterministic and backtracking: plain
-//! requirements are considered in rendered order before rich
-//! requirements in rendered order, at the top level and in
-//! transitive closure alike, so unconditional selections are
-//! in the set when a conditional is judged. `or` operands
-//! are tried with an already-true operand first, then a
-//! branch a `Prefer` package can satisfy, then a neutral
-//! branch, then a branch only a depreffered package can
-//! satisfy, written order inside each class. Candidates
-//! are in ranked order (buildconfig
-//! `Prefer`, then neither preferred nor depreffered, then
-//! depreffered -- the stock `Prefer: -foo` spelling, typed
-//! here as its own list -- then a recipe in the input set
-//! over a repository package, then highest satisfying
-//! provide EVR, then highest package EVR, then name, exact
-//! arch over `noarch`, then identity; `with` and `without`
-//! candidates rank the same without a provide EVR). A name
-//! both preferred and depreffered ranks as preferred. A
-//! conditional whose condition is not already true tries the
-//! branch that does not require the condition first. The
-//! first complete selected set with no conflict wins. Input
-//! order never changes the output; `Prefer` order,
-//! depreffered order, and `or` operand order are the orders
-//! that carry meaning. `Substitute` rewrites requirement
-//! leaves, rich and transitive included, never provides or
-//! conflicts: a bare replacement strips the original bound,
-//! a copying replacement carries it, no replacements remove
-//! the requirement, and a repeated substitute for one
-//! package replaces the earlier one whole, as layered
-//! prjconf does. A package name is judged by the capability
-//! grammar, with one scheduler rule beside it: a leading
-//! `-` is refused, because `-foo` is the prjconf depreffered
-//! spelling, not a package name here. Spec-model exposes no
-//! public package-name predicate, so any other
-//! capability-shaped name that is not a package name
-//! (`/usr/bin/foo`, `pkgconfig(foo)`) is the caller's to
+//! Choice is deterministic and backtracking: plain before rich
+//! requirements, both in rendered order; `or` branches rank
+//! already-true, `Prefer`-satisfiable, neutral, then
+//! depreffered-only, written order inside each class;
+//! candidates rank by preference, recipe over repository,
+//! provide EVR, package EVR, name, exact arch, then identity.
+//! The first complete conflict-free set wins; input order never
+//! changes the output. `Substitute` rewrites requirement
+//! leaves only. A leading `-` package name refuses; other
+//! capability-shaped non-package names are the caller's to
 //! refuse, never a charset hand-rolled here.
 
 use std::cmp::Ordering;

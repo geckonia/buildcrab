@@ -1,131 +1,38 @@
 //! Flatpak recipe backend: manifest declaration plus delegated
-//! `flatpak-builder` / `flatpak build-bundle` argv construction.
+//! `flatpak-builder` / `flatpak build-bundle` argv. It never
+//! builds itself: runtime and SDK declare as dependencies,
+//! manifest and sources as inputs, one unsigned `.flatpak`
+//! bundle as the only output. No signing argument is built.
 //!
-//! The backend never builds anything itself. It declares the
-//! runtime and SDK as build dependencies, the manifest and its
-//! archive/local sources as inputs, and one unsigned `.flatpak`
-//! bundle under the root layout other directory as the only
-//! output. Signing is not supported: no `--gpg-sign` or
-//! `--gpg-keys` argument is ever constructed, and the bundle is
-//! unsigned.
+//! The builder runs `--disable-download` offline. An active
+//! archive/file URL source declares for host materialization
+//! and stages beside a rewritten manifest naming it as a
+//! local `path`, every other source key preserved; inactive
+//! URL sources stage nothing. Resolved runtime/SDK bundles
+//! install offline into the root's flatpak system directory
+//! with every installation directory pinned inside the root;
+//! the OBS rpm-closure shape installs the cumulated closure
+//! and unpacks the runtime/SDK tarballs the same way. Any
+//! other resolved shape refuses naming the construct. With
+//! no resolved dependencies the root must already hold the
+//! refs. Provider-owns-root runs the same steps with no root
+//! preparation; the rpm-closure shape refuses there.
 //!
-//! The build command passes `--disable-download` and needs the
-//! manifest sources as local files. A plan therefore binds the
-//! manifest runtime, SDK, and runtime version to the request
-//! distro and release. An active archive/file URL source is
-//! declared for host-side materialization and plans offline:
-//! the materialized file stages beside the manifest and the
-//! builder runs over a staged copy of the manifest naming it
-//! as a local `path` instead of the URL, every other source
-//! key (`sha256`, `dest`, `dest-filename`, ...) preserved.
-//! Inactive URL sources are not built and stage nothing.
-//! Resolved runtime/SDK dependencies staged as `.flatpak`
-//! bundles install offline
-//! into the prepared root's flatpak system directory
-//! (`var/lib/flatpak`); the install and builder steps pin
-//! every flatpak installation directory inside the root
-//! (`FLATPAK_SYSTEM_DIR`, `FLATPAK_USER_DIR`,
-//! `FLATPAK_CONFIG_DIR`), so no pre-held copy in a user or
-//! extra system installation shadows the staged refs. The
-//! OBS closure shape (every dependency an `.rpm`) installs
-//! the cumulated closure and unpacks the runtime/SDK
-//! tarballs with typed tar extraction (see
-//! `tar_extract_step`), pinning the same
-//! installation directories and cleaning pre-held refs
-//! first. Any other resolved
-//! dependency — an undeclared name, a missing runtime or
-//! SDK, a tarball location, a mixed shape — refuses naming
-//! the construct. With no
-//! resolved dependencies the prepared root must already hold
-//! the refs, as before.
-//!
-//! The build plan carries both build steps in order: the
-//! `flatpak-builder` invocation, then `flatpak build-bundle`.
-//! No shell chaining is constructed here.
-//!
-//! `flatpak-builder` sandboxes modules with bubblewrap, which
-//! creates a nested user namespace inside the engine container.
-//! The builder step declares that (`Step::nested_userns`); the
-//! container executor disables the SELinux label and unmasks
-//! /proc for that invocation alone, which an enforcing host
-//! requires for bwrap's devpts/proc mounts. No sandbox-
-//! disabling argument is ever passed to flatpak-builder
-//! itself. The OBS shape resolves the whole base-system
-//! rpm closure
-//! (flatpak-builder plus the runtime/SDK tarball packages),
-//! installs it cumulated like the rpm backend, and unpacks
-//! the runtime/SDK tarballs into `var/lib/flatpak/runtime`,
-//! the stock `call-flatpak-builder` shape. The staged-bundle
-//! pair shape stays for callers that resolve only the pair;
-//! it and the no-dependency shape stay modelled. Provider-owns-root runs the same
-//! `flatpak-builder` and bundle steps with no engine root
-//! preparation: the no-dependency shape reads the runtime
-//! and SDK refs from the host flatpak installation, the
-//! staged-bundle pair installs from bundle files under the
-//! root layout into the pinned installation directories as
-//! build steps, and the rpm-closure shape refuses, as
-//! flatpak-builder cannot install an rpm closure.
-//!
-//! A declared `source_date_epoch` arms the reproducible
-//! profile in both modes: the builder argv carries
-//! `--override-source-date-epoch=<epoch>` (replacing the
-//! builder default epoch: the manifest file's
-//! modification time before flatpak-builder 1.5, the
-//! fixed epoch 1321009871 since) and `--disable-cache`,
-//! so no cached module result from an earlier build is
-//! reused; clean steps remove the OSTree repository and
-//! the builder state directory before the builder runs,
-//! so the export carries no parent commit from a reused
-//! root and no earlier builder state is read back. The
-//! clean steps run as the builder does, as root in the
-//! rpm-closure shape. Jobs pin to one when the request
-//! declares none, and the builder and bundle steps
-//! carry the canonical build environment, as do the
-//! rpm-closure install steps in the OBS closure shape
-//! (under the canonical umask), so closure install
-//! scriptlets see the declared epoch instead of ambient values. AppStream
-//! composition is not pinned to the epoch, so a manifest
-//! that does not set `appstream-compose: false` refuses
-//! under the profile, as does an active module setting
-//! `no-python-timestamp-fix`. A manifest
-//! `build-options` env entry naming a canonical
-//! profile key with a non-profile value refuses naming
-//! the key, at top level and per module, in the flat
-//! mapping and in the `arch` entry for the request arch,
-//! as does a canonical `secret-env` host transfer (in
-//! `build-options` or directly on a module) and a
-//! canonical `--env=` / `--unset-env=` carrier in
-//! `build-args`, whose `--env-fd=` contents cannot be
-//! judged and fail closed; other-arch and inactive
-//! entries never reach the build and pass. The step
-//! environment fixes the builder and bundle processes,
-//! and the canonical profile reaches the module sandbox
-//! through the manifest: flatpak-builder spells no CLI
-//! env carrier, so an engine-root plan under a declared
-//! epoch always stages a rewritten manifest injecting
-//! the canonical profile into every active
-//! `build-options.env` scope itself -- top level, its
-//! existing request-arch entry, every active module
-//! (nested included), and each module's existing
-//! request-arch entry -- merged over the entries
-//! already there (a consistent canonical entry stays
-//! as written), every other key carried whole through
-//! a generic value rewrite that refuses a shape it
-//! cannot carry whole. The carrier does not rest on
-//! the builder merging env across scopes. The same
-//! staged manifest localises active URL sources when
-//! any exist; one rewrite carries both.
-//! Provider-owns-root stages nothing, so under a
-//! declared epoch it refuses naming the sandbox env
-//! carrier and the missing scope unless the manifest
-//! already carries every canonical key in every
-//! active scope, in which case no carrier is needed
-//! and the recipe delegates as written.
-//! `test-args` affect tests only, and `config-opts`,
-//! `secret-opts`, and `build-commands` are the recipe's
-//! own configure/build arguments, not judged env
-//! carriers. An epoch-less plan is the stock
-//! shape exactly; no epoch is invented.
+//! The builder step declares nested user namespace
+//! (`Step::nested_userns`) for bwrap module sandboxes; no
+//! sandbox-disabling argument is passed. A declared
+//! `source_date_epoch` arms the reproducible profile in both
+//! modes: `--override-source-date-epoch`, `--disable-cache`,
+//! clean OSTree/builder state, jobs pinned to one when
+//! undeclared, canonical environment on builder, bundle, and
+//! closure install steps, and a staged manifest injecting the
+//! canonical profile into every active `build-options.env`
+//! scope. A manifest without `appstream-compose: false`, an
+//! active `no-python-timestamp-fix`, or a canonical env
+//! carrier with a non-profile value refuses. Provider-owns-
+//! root stages nothing, so under an epoch it refuses unless
+//! the manifest already carries every canonical key in every
+//! active scope. An epoch-less plan is the stock shape.
 
 pub mod manifest;
 

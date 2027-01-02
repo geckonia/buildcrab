@@ -1,229 +1,42 @@
-//! Kiwi backend: image build delegated to `kiwi-ng` in
-//! the prepared root over the caller-resolved rpm closure.
+//! Kiwi backend: image build delegated to `kiwi-ng` in the
+//! prepared root over the caller-resolved rpm closure.
 //!
-//! Modelled core: one appliance type (or several types
-//! with exactly one `primary`), the stock virtuals for
-//! that chosen type (`kiwi-image:<type>` from schema
-//! 5.6, `kiwi-filesystem:<filesystem>`,
-//! `kiwi-packagemanager:<packagemanager>`) as
-//! dependencies, `bootstrap`/`image` and
-//! matching build-type package sets as dependencies,
-//! `delete`/`uninstall` sets as removals that are not
-//! dependencies, and `arch` filters on `preferences`
-//! blocks and `package` entries judged against the
-//! target arch, as stock `Build::Kiwi` judges package
-//! filters against the wanted platform and the plan
-//! pins that arch for `kiwi-ng --target-arch`.
-//! Stock collects every type's virtuals and ignores
-//! build-type sets; the engine builds one `--type`, so
-//! unbuilt types contribute no virtuals and the matching
-//! build-type set is a dependency. Description,
-//! certificates, users, drivers, and strip
-//! sections delegate to kiwi-ng over the staged
-//! description. The one modelled repository shape is
-//! `obsrepositories:/`: the scheduler expands it to the
-//! project repository search path, so the caller-resolved
-//! closure is exactly what it names, and the plan passes
-//! `--ignore-repos-used-for-build` so kiwi-ng never tries
-//! to fetch the pseudo-url. Without that element the
-//! scheduler image pool is empty and every image package
-//! is unresolvable, however the project path is provisioned.
-//! The scheduler `--kiwi-parameter` repository wiring
-//! travels as the `kiwi-parameters` distro setting and is
-//! judged whole: `--ignore-repos` plus
-//! `--add-repo`/`--add-repotype rpm-md`/`--add-repoprio`
-//! triples naming staged offline repositories
-//! (`dir:///./repos/...`) in priority order. The plan
-//! emits the stock `build-recipe-kiwi` translation of
-//! that kiwi8 shape, never verbatim: the ignore flag as
-//! `--ignore-repos-used-for-build` (once, beside any
-//! `obsrepositories:/` element) and each triple as one
-//! `--add-repo <source>,rpm-md,,<priority>` after
-//! `--target-dir`. Any other kiwi
-//! parameter, a repository outside the staged tree, a
-//! non-rpm-md type, or priorities out of sequence refuse
-//! by name instead of changing where kiwi-ng resolves
-//! packages unmodelled.
-//! Product type, every other repository shape, instsource
-//! elements, profiles anywhere, containerconfig,
-//! derived containers, include (the included description
-//! is not a declared input), and containers (registry
-//! fetch) refuse by name. SBOM generation is modelled: each
-//! `sbom:<format>` buildflag (spdx/cyclonedx/spdx3,
-//! sorted unique as stock) generates its sidecar from
-//! the built image root through the stock
-//! `generate_sbom` host-side, as stock runs it, with metadata
-//! vcs/disturl/buildtime stamps; stock copies the
-//! result beside each bundle `.packages` file under
-//! that file's stem and silently drops it when the
-//! bundle carries none; the modelled bundle step
-//! (`kiwi-ng result bundle` with the scheduler release
-//! stamp, unbundled result files replaced, the bundle
-//! changes.xz stock does not export dropped) runs
-//! before it, and the SBOM step writes beside the
-//! bundle `.packages` stem, failing closed on a
-//! missing `.packages` or an empty or failed
-//! generation instead.
-//! Container image types (docker/oci) generate theirs
-//! from the saved container archive in the container
-//! postprocess below, as stock does. A declared
-//! `source_date_epoch` arms the reproducible profile on
-//! the offline archive types (`docker`, `oci`, `wsl`,
-//! `appx`, `tbz`): the closure install steps and the
-//! kiwi-ng step run under the canonical umask, and they
-//! and every writer step beside them carry the canonical
-//! build environment (epoch, timezone, locale, hostname,
-//! hash seeds), and the containerinfo/SBOM buildtime
-//! stamps are the judged epoch. Under the
-//! profile the archive-internal bytes and the
-//! writer-owned output shape pin after kiwi-ng,
-//! pin-or-refuse: a docker/oci archive pins its
-//! image config `created`/history stamps at the
-//! epoch, its layer tar members (order preserved,
-//! mtimes clamped to the epoch, owners and modes
-//! preserved, owner names empty, gzip headers at
-//! the epoch), and every digest naming them
-//! (diff_ids, config/manifest digests, blob names,
-//! descriptor sizes; a hybrid archive carrying
-//! both the docker and oci graphs pins both), then
-//! retars the wrapper
-//! sorted with zeroed owners, pinned modes, and
-//! epoch member mtimes; a `tbz` root archive pins
-//! its tar members the same way under a fixed
-//! bzip2 recompress; an `appx`/`wsl` zip package
-//! sorts its members bytewise, pins DOS and
-//! UT/NTFS member timestamps at the epoch, and
-//! pins a nested root archive member inside (an
-//! unmodelled nested compression refuses by name or
-//! by content magic), and a `wsl` root tar.gz pins
-//! as a layer does. Travelling checksum sidecars
-//! regenerate over the pinned bytes in their
-//! modelled shape and SBOM generation reads the
-//! pinned archive; a signature sidecar, an
-//! archive-name variant beside the modelled
-//! archive, and a duplicate JSON key in a
-//! canonicalised document refuse. A shape the pin
-//! does not model (an unmodelled member, media type,
-//! compression, or signed appx shape; a digest or
-//! diff_id naming other bytes; a symlinked,
-//! non-regular, or hardlinked archive) refuses by
-//! name with the original bytes standing instead of
-//! pinning as found. After every writer step every
-//! top-level regular artifact file, dotfiles
-//! included, pins mode 0644 and the epoch mtime, a
-//! top-level symlink or directory pins its own
-//! mtime, and a top-level special or hardlinked
-//! file, an empty target, and a missing or empty
-//! beside directory refuse by name; a
-//! non-container archive type pins its top-level
-//! regular artifact files and the SBOM sidecar the
-//! same way. A declared
-//! epoch beside a mount-populated filesystem or disk
-//! type (`oem`, `iso`, `kis`, `pxe`, a filesystem type,
-//! or an unmodelled type) refuses by name: an epoch alone
-//! does not make a mounted filesystem image bit-identical;
-//! that shape is a gap to fix, not a bound. A judged
-//! `container-timestamp` buildflag (numeric epoch, `source_date_epoch`
-//! through the typed request field, or `scm` through
-//! the sources `_scmsync.obsinfo` mtime) stamps the
-//! same environment, closure install steps included,
-//! for the docker/oci container types
-//! stock stamps (docker only in stock; oci is the same
-//! container build); garbage and a missing named input
-//! refuse instead of stock warn-and-continue, a flag
-//! naming a different epoch than the declared one
-//! refuses instead of picking a winner, and a
-//! non-container type passes a numeric/`scm` flag
-//! unstamped as stock does; the `source_date_epoch`
-//! flag beside a mount-populated type is the same stock
-//! no-op, unstamped and unrefused, where a typed epoch
-//! alone there refuses. The modelled archive-internal
-//! shapes pin as above and the unmodelled ones refuse
-//! by name; payload content a recipe embeds (a
-//! wall-clock string in a file or an unknown config
-//! field) stays declared content the perturbed-rerun
-//! gate detects only when its perturbations trigger
-//! it in the compared outputs.
-//! Product type, repository and
-//! instsource elements, profiles anywhere,
-//! containerconfig, derived containers, include (the
-//! included description is not a declared input),
-//! containers (registry fetch), extension content,
-//! patternType/bootstrap_package package-set attributes
-//! and collection/product/archive/ignore/file package
-//! entries in an active set,
-//! package-set types naming no modelled or declared
-//! type, and unknown top-level elements
-//! refuse by name instead of building a different image
-//! than the recipe describes. Package-summaries
-//! enablement (the `package_summaries` request field or
-//! the staged stock `repos/.pkgsummaries` marker stock
-//! judges with `test -e`) generates
-//! `<stem>.pkgsummaries` for the docker/oci container
-//! types: a step after kiwi-ng introspects the saved
-//! container archive beside each `.packages` in stock
-//! `create_container_package_list --summaries` shape;
-//! a marker escaping the source tree refuses instead of
-//! being followed. Enablement on a non-container type
-//! writes no sidecar, as stock judges the marker by
-//! type. Container postprocess is modelled for the
-//! docker/oci types in stock
-//! `postprocess_kiwi_containers` shape: a step after
-//! kiwi-ng uncompresses each bundle container archive
-//! (`.docker.tar.xz`/`.oci.tar.xz` to `.docker.tar`/
-//! `.oci.tar`, regenerating the `.sha256` beside the
-//! uncompressed name when the compressed sidecar
-//! exists, removing the compressed pair) and writes
-//! `<stem>.docker.containerinfo`/
-//! `<stem>.oci.containerinfo` in stock
-//! `Build::Kiwi::showcontainerinfo` shape (image name,
-//! first-preferences version, scheduler release,
-//! `OBS-Milestone`/`OBS-Imagerepo` comment fields,
-//! disturl/buildtime stamps, archive file name; tags
-//! ride only from containerconfig and the profile
-//! append only from profiles, both refused, and an
-//! `OBS-Profiles` comment on a container type refuses
-//! by name). Deliberate divergences, stock fail-open:
-//! stock silently removes an empty/failed containerinfo
-//! and succeeds, and succeeds with no container
-//! archive at all; the modelled step fails closed on
-//! a missing, empty, duplicated, or unmodelled-name
-//! archive, a pre-existing containerinfo, and any
-//! uncompress/sha256/containerinfo write failure, and
-//! writes no sidecar it did not generate. The same
-//! step then generates each requested SBOM format
-//! (sorted unique) from each named archive beside it
-//! (`<stem>.docker.spdx.json` / `<stem>.oci.cdx.json`
-//! and kin, the stock `${archive%.tar}.<format>.json`
-//! naming with cyclonedx shortened to cdx) through
-//! `generate_sbom --dist/--configdir/--arch` with the
-//! judged-epoch buildtime and metadata vcs/disturl stamps and
-//! `--container-docker-archive` or
-//! `--container-oci-archive` by archive suffix, as
-//! stock `postprocess_kiwi_containers` passes them;
-//! the dist/configdir travel as the typed `sbom`
-//! request field, required for a container SBOM
-//! request and refused where no container generation
-//! consumes it (the non-container generation passes
-//! none, as stock passes none there). Stock deletes
-//! an empty container SBOM result and succeeds, and
-//! ignores a failed generation the same way; here an
-//! empty or failed generation, a missing tool, or a
-//! pre-existing SBOM sidecar fails the step naming
-//! the format, removes the containerinfo and SBOM
-//! sidecars this run already wrote, and leaves any
-//! pre-existing sidecar untouched — a deliberate
-//! fail-closed divergence. Artifacts the step writes
-//! carry the stock redirect mode (`0666 & ~umask`),
-//! not the temporary file's `0600`.
-//! Deliberate
-//! divergence: stock ignores the introspection exit
-//! status and the shell redirection leaves an empty
-//! sidecar on failure; the modelled step fails closed
-//! and writes no sidecar it did not introspect. The
-//! engine never fetches: a repository element naming
-//! anything but `obsrepositories:/` would make kiwi-ng
-//! resolve outside the offline closure, so it refuses.
+//! Modelled core: one appliance type (or several with exactly
+//! one `primary`), its stock virtuals and matching
+//! bootstrap/image/build-type package sets as dependencies,
+//! `delete`/`uninstall` sets as removals, and `arch` filters
+//! judged against the target arch pinned for
+//! `kiwi-ng --target-arch`. Unbuilt types contribute no
+//! virtuals. The one modelled repository shape is
+//! `obsrepositories:/`, passed as
+//! `--ignore-repos-used-for-build`; the scheduler
+//! `--kiwi-parameter` wiring is judged whole and emitted in
+//! stock translation, never verbatim. Product type, other
+//! repository shapes, instsource, profiles, containerconfig,
+//! derived containers, include, containers, extension
+//! content, and unknown top-level elements refuse by name:
+//! the engine never fetches outside the offline closure.
+//!
+//! SBOM generation is modelled per `sbom:<format>` buildflag
+//! through stock `generate_sbom` host-side, written beside
+//! the bundle `.packages` stem and failing closed on a
+//! missing `.packages` or empty/failed generation, where
+//! stock drops silently. Container types generate theirs in
+//! the container postprocess, which also uncompresses bundle
+//! archives and writes stock-shape containerinfo, failing
+//! closed on missing, empty, duplicated, or unmodelled
+//! archives. Package summaries generate for docker/oci types
+//! when enabled. A declared `source_date_epoch` arms the
+//! reproducible profile on the offline archive types
+//! (`docker`, `oci`, `wsl`, `appx`, `tbz`): canonical
+//! environment and umask on install and writer steps, and
+//! pin-or-refuse pinning of archive-internal bytes (config
+//! and history stamps, layer members, digests, zip members,
+//! nested archives, checksum sidecars) plus top-level
+//! artifact mode/mtime. An epoch beside a mount-populated
+//! type refuses by name. A judged `container-timestamp`
+//! stamps the same profile for container types; garbage, a
+//! missing input, or a differing epoch refuses.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Claimed, Declaration, Dependency, Input, InputSource,

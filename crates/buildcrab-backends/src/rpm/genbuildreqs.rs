@@ -1,59 +1,28 @@
 //! Dynamic build-requires (`%generate_buildrequires`) contract.
 //!
-//! Stock obs-build runs `rpmbuild -br`, diffs the generated
-//! requires against the static ones with `sort | uniq -u`, and
-//! exits 9 when the build then fails for missing generated
-//! dependencies. The symmetric difference drops a generated
-//! requirement that duplicates a static name regardless of its
-//! version constraint, and exit 9/11 are undocumented. Here the
-//! baseline is the rpm-expanded, target-applicable static set
-//! (`rpmspec --requires` in the root), the difference is exact
-//! name-plus-constraint equality, and the outcome is a typed
-//! verdict error kind; only the OBS adapter renders it as the
-//! stock exit 9 bs_worker expects. The generated-buildreqs
-//! artifact carries canonical metadata like the modulemd
-//! stamp: mode 0644 regardless of ambient umask, and under
-//! a declared epoch (the probe inherits the rpmbuild step
-//! environment) the mtime clamp instead of wall time, on
-//! both the diffed and empty-set paths. The epoch
-//! environment validates (both variables when present,
-//! leading zeros decimal, never octal) before the probe
-//! runs or the output is touched. Publication is bound
-//! to the validated output directory: a parent swapped
-//! while the static or probe command runs refuses
-//! instead of redirecting the output, the static set
-//! files are checked regular and non-symlink before
-//! each read across a tool invocation, and the static
-//! baseline's identity and content are verified across
-//! the probe (dev:inode alone can be reused by a
-//! remove-and-recreate replacement).
-//! A grep filter's output creation is checked separately
-//! from grep's own status, so a failed redirection
-//! (status 1, like a no-match grep) never reads as an
-//! empty result, and the zero-status empty set is
-//! created after the probe succeeds, never published
-//! from a temp file the probe could have replaced.
+//! The baseline is the rpm-expanded, target-applicable static
+//! set (`rpmspec --requires` in the root) and the difference
+//! is exact name-plus-constraint equality, where stock's
+//! symmetric difference drops a generated requirement that
+//! duplicates a static name. The outcome is a typed verdict;
+//! only the OBS adapter renders stock exit 9. The artifact
+//! carries canonical metadata (mode 0644, epoch mtime clamp)
+//! on both paths, the epoch environment validates before the
+//! probe runs, and publication binds to the validated output
+//! directory: a swapped parent, a non-regular static file, or
+//! a replaced baseline refuses instead of redirecting output.
+//!
 
-/// Probe script run in the prepared root before the build.
-/// Arguments: output path, SRPMS directory, static-command
-/// count, probe-command count, static command argv, probe
-/// command argv. Every stage writes a temp file and its exit
-/// status is checked; no pipeline masks a failure into an
-/// empty generated set. Probe output is captured to a temp
-/// log, never the build log: `rpmbuild -br` prints the
-/// %generate_buildrequires section and a Wrote line for the
-/// temporary buildreqs nosrc rpm, and the build that
-/// follows repeats the section, so a leaked probe breaks
-/// the log contract (duplicated section, unmodelled Wrote).
-/// On failure the captured diagnostics replay to stderr.
-/// A failure of a stage the probe itself owns — its temp
-/// files, its grep/sort diff, a `-br` exit 11 with no
-/// buildreqs package, an unreadable probe package — is a
-/// tool-contract failure, never the recipe's: the script
-/// ends the replay with the [`PROBE_CONTRACT_PREFIX`]
+/// Probe script run in the prepared root before the build:
+/// output path, SRPMS directory, static/probe command counts
+/// and argv. Every stage writes a temp file with its status
+/// checked; no pipeline masks a failure into an empty set.
+/// Probe output captures to a temp log, never the build log,
+/// and replays to stderr on failure. A failure of a stage the
+/// probe owns ends with the [`PROBE_CONTRACT_PREFIX`]
 /// diagnostic, which classification maps to the engine
-/// verdict kind. The static and probe commands keep their
-/// own diagnostics: they judge the recipe.
+/// verdict kind; the static and probe commands keep their own
+/// diagnostics, as they judge the recipe.
 pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4; \
     outdir=$(dirname \"$out\"); outleaf=$(basename \"$out\"); \
     run_slice() { skip=$1; n=$2; extra=$3; shift 3; i=0; \

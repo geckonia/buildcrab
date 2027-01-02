@@ -1,70 +1,31 @@
-//! Concrete, algorithm-agile key custody for publisher signing,
-//! including legacy OpenPGP RSA/DSA keys held by system GnuPG so
-//! updates for old distributions can be signed in the format
-//! those distributions already trust.
+//! Concrete, algorithm-agile key custody for publisher
+//! signing, including legacy OpenPGP RSA/DSA keys held by
+//! system GnuPG for old distributions.
 //!
-//! This is the production counterpart of the trait layer in
-//! `signer`: a [`KeyFileSigner`] holds one private key loaded
-//! from a permission-restricted key file, and a [`PublicKeyring`]
-//! holds the public side of every key a consumer trusts, current
-//! and rotated-out alike. Signing goes through the keyring's
-//! current key; verification looks the record's key id up in the
-//! keyring, so records signed by an older key keep verifying after
-//! rotation.
+//! [`KeyFileSigner`] holds one private key from a
+//! permission-restricted key file; [`PublicKeyring`] holds the
+//! public side of every trusted key, current and rotated-out.
+//! Signing uses the current key; verification looks the
+//! record's key id up, so older records keep verifying.
+//! Algorithms are a code-side allowlist,
+//! [`SUPPORTED_KEY_ALGORITHMS`]: an unlisted algorithm fails
+//! closed in validation, verification, and key-file loading.
+//! Adding one is an allowlist entry plus dispatch arms.
 //!
-//! Which algorithms exist is a code-side allowlist,
-//! [`SUPPORTED_KEY_ALGORITHMS`]: validation, verification, and
-//! key-file loading all dispatch per algorithm through it, and an
-//! algorithm the allowlist does not name fails closed everywhere —
-//! an entry naming one does not validate, a record naming one does
-//! not verify, and a key file carrying its PKCS#8 OID does not
-//! load. Adding an algorithm is an allowlist entry plus its
-//! dispatch arms; nothing in the stored formats changes shape.
+//! Stored `public_key` is lowercase hex decoded per algorithm
+//! (Ed25519 raw key; legacy OpenPGP binary certificate), not
+//! SPKI DER: the algorithm is already bound in the entry and
+//! every signed payload. A future algorithm defines its own
+//! hex encoding under its own name in the same v1 text.
 //!
-//! The stored `public_key` is lowercase hex whose decoding the
-//! entry's `algorithm` selects, defined per algorithm (Ed25519:
-//! the raw 32-byte public key; legacy OpenPGP: the binary
-//! certificate). It is deliberately not SPKI DER:
-//! the algorithm is already bound in the entry and in every signed
-//! payload, so an SPKI wrapper would only duplicate that binding
-//! in a second place that must then be cross-checked against the
-//! first, add an ASN.1 parser to the trust path, and break every
-//! existing v1 keyring entry. A future algorithm whose public key
-//! has no fixed raw form defines its own hex encoding (for
-//! example a DER structure) under its own algorithm name, inside
-//! the same v1 text; the decoder is chosen by the algorithm tag
-//! and refuses anything that is not exactly that algorithm's
-//! encoding.
-//!
-//! The key file is the PKCS#8 DER encoding of the private key
-//! (ed25519-dalek `pkcs8` feature), never a hand-rolled seed
-//! format. The file is opened once, non-blocking and without
-//! following a symbolic link on Unix and Windows, and
-//! judged on the opened handle — regular file, size, and on Unix
-//! no group, other, or execute permission bits (`0600` as
-//! written by [`generate_ed25519_key_file`], or read-only `0400`
-//! for a mounted secret) — before any seed byte is read, so a
-//! FIFO or a swapped-in link can neither hang the load nor
-//! redirect it. On other platforms there is no mode to judge and
-//! the caller restricts the directory instead. The seed is never
-//! serialized, never appears in `Debug` output, and never appears
-//! in an error: errors name paths, key ids, lengths, and modes,
-//! never key material.
-//!
-//! Validity and revocation are both judged against the record's
-//! claimed `signed_at`, matching the trait layer: a key expiring
-//! or being revoked after signing does not invalidate a record,
-//! and a record claiming a signing time at or after the key's
-//! revocation time is refused. The binding does not prove when
-//! signing happened — a holder who keeps a revoked key can still
-//! sign a payload claiming an earlier `signed_at` — so revocation
-//! here stops honest signers and records dated after the
-//! revocation (set the revocation time to the compromise time to
-//! refuse everything from then on); freshness and acceptance
-//! policy stay with the consumer, as in `signer`. The same
-//! public key material under two key ids is refused outright:
-//! a twin id would let records keep verifying under the twin
-//! after the original is revoked, defeating revocation.
+//! The key file is PKCS#8 DER, opened once, non-blocking,
+//! without following a symlink, and judged on the opened
+//! handle (regular, size, Unix mode `0600`/`0400`) before any
+//! seed byte reads. The seed never serializes, debugs, or
+//! errors. Validity and revocation judge against the record's
+//! claimed `signed_at`; revocation stops honest signers and
+//! records dated after it, freshness stays with the consumer.
+//! The same public key under two ids refuses outright.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};

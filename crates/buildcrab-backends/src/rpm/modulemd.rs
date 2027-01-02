@@ -1,83 +1,33 @@
 //! Module (modulemd) sidecar handling for rpm builds.
 //!
-//! Stock obs-build reads a non-empty `_modulemd.yml`,
-//! `_modulemd.yaml`, or `_modulemd.pst` beside the recipe
-//! (later names win) and, after packaging, stamps the built
-//! RPMs into `OTHER/_modulemd.yaml`: `artifacts.rpms` carries
-//! every built NEVRA, `license.content` the sorted unique
-//! package licenses, and the source component's `ref` the
-//! disturl. This module models that shape: the YAML document
-//! is parsed and validated host-side, the parts only the
-//! built packages decide travel as sentinel lines in a
-//! rendered template, and [`MODULEMD_STAMP_SCRIPT`] fills
-//! them in the root from the RPMs actually written, after
-//! baselibs generation and the post-build checks, so the
-//! stamped list is the final artifact list.
+//! Stock reads a non-empty `_modulemd.yml`/`.yaml`/`.pst`
+//! beside the recipe (later names win) and stamps the built
+//! RPMs into `OTHER/_modulemd.yaml`. This module parses and
+//! validates the YAML host-side, renders a template with
+//! sentinel lines for what only built packages decide, and
+//! [`MODULEMD_STAMP_SCRIPT`] fills them in the root from the
+//! RPMs actually written, after baselibs and post-build
+//! checks. Rendering follows stock `writemodulemd` shape
+//! byte-exact apart from the NEVRA slot; shapes stock would
+//! mangle or this module cannot render faithfully refuse
+//! naming the construct.
 //!
-//! The template renders in stock `writemodulemd` shape
-//! (`Build::Modulemd` template over `Build::SimpleYAML`):
-//! `---`/`...` document markers, template key order with
-//! unknown keys sorted after the ordered ones, inline
-//! dependency/arch/profile lists, folded `description`,
-//! literal buildopts macros, and stock scalar quoting. The
-//! dual-run comparator compares `_modulemd.yaml` bytes exact
-//! apart from the NEVRA stamp slot, so a rendering drift is
-//! a corpus difference, not a cosmetic one. Shapes the
-//! stock renderer would mangle or this module cannot render
-//! faithfully (non-mapping structural sections, non-string
-//! dependency entries or mapping keys, reserved
-//! `_order`/`_type`/`_start`/`_end` keys stock drops,
-//! sentinel collisions) refuse naming the construct
-//! instead of being dropped or approximated.
+//! The `.pst` refusal is a recorded scope decision: it is the
+//! production OBS input (Perl Storable), so refusing it
+//! refuses OBS-server module-stream builds until a typed
+//! Storable reader safe on package-controlled input exists.
+//! The only Rust candidate, `chrysalis`, is unmaintained and
+//! aborts on crafted nesting and counts; a hand-rolled parser
+//! and Perl `Storable::retrieve` are both worse. Revisit when
+//! a maintained reader appears.
 //!
-//! The `.pst` refusal is a recorded scope decision, not
-//! an unmodelled gap: the `.pst` sidecar is the
-//! production OBS input (`bs_worker` writes it with
-//! `Storable::nstore`, highest precedence), so refusing
-//! it refuses OBS-server module-stream builds and only
-//! local YAML-sidecar module builds are modelled. That
-//! cost stands until a typed Storable reader exists
-//! that is safe on package-controlled input. The only
-//! Rust candidate, `chrysalis`, is unmaintained
-//! since publish and its Storable parser aborts the
-//! process on crafted nesting and counts (no depth
-//! limit, unclamped capacity from the stream); a
-//! hand-rolled parser and shelling to Perl
-//! `Storable::retrieve` (blessed-hook execution on
-//! package input) are both worse than refusing by
-//! name. Revisit when `chrysalis` ships fixed
-//! depth/count/trailing-byte handling or another
-//! maintained reader appears; the reader then feeds
-//! the validation and stamp pipeline here unchanged.
-//!
-//! Fail closed: a `.pst` sidecar (Perl Storable; the
-//! scope decision above), a document that is not exactly
-//! one `modulemd`
-//! v2 document plus optional `modulemd-defaults` v1
-//! documents, a sidecar that is not a regular file, and a
-//! sidecar that cannot be read refuse naming the file
-//! instead of building without the module artifact stock
-//! would write. The stream identity and structural
-//! sections refuse by field on exotic shapes: stock
-//! `writemodulemd` stamps a missing name/stream/version,
-//! a punctuated stream or context, an implausible arch,
-//! and non-mapping profiles/api/filter/
-//! buildopts sections verbatim, publishing a module
-//! document no repository metadata can select on. That
-//! fail-open stamp is a deliberate divergence: the
-//! NSVCA identity (name, stream, version, context, arch)
-//! plus summary must name a plausible stream and the
-//! modelled sections must carry their modulemd v2
-//! shapes, or the build
-//! refuses naming the field. The stream arch must also
-//! name the request arch, or a modelled baselibs target
-//! arch the request actually generates: stock stamps
-//! `data.arch` verbatim, so a sidecar naming another
-//! arch would publish a stream for an architecture no
-//! built artifact carries. Cross/qemu builds name the
-//! target arch as the request arch, so they need no
-//! exception. Unknown keys still render
-//! sorted after the ordered ones, as stock renders them.
+//! Fail closed: a `.pst` sidecar, a document that is not
+//! exactly one modulemd v2 plus optional defaults v1, a
+//! non-regular or unreadable sidecar, an implausible NSVCA
+//! identity or summary, unmodelled structural sections, and
+//! a stream arch naming neither the request arch nor a
+//! generated baselibs target refuse naming the field. Unknown
+//! keys render sorted after the ordered ones, as stock does.
 
 use std::path::PathBuf;
 

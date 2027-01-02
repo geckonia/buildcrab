@@ -1,47 +1,27 @@
 //! Preinstall-image extraction into the fresh root.
 //!
-//! The caller-side archive is the stock preinstall image: a
-//! tar of an installed root, zstd- or gzip-compressed (or
-//! plain), carrying the `.preinstall_image/` records the
-//! dependency closure judges. The engine extracts it during
-//! root preparation, before sources, staging, and config
-//! files land, so staged content wins over image content
-//! and dependency installation then runs over the extracted
-//! root like stock.
+//! The archive is the stock preinstall image: a tar of an
+//! installed root, zstd- or gzip-compressed (or plain),
+//! carrying `.preinstall_image/` records. It extracts during
+//! root preparation, before sources, staging, and config, so
+//! staged content wins and dependency installation then runs
+//! over the extracted root like stock.
 //!
-//! Members are judged before any extraction (the archive
-//! validates whole at init, so a refused image deletes and
-//! writes nothing) and again while extracting, so a file
-//! replaced between validation and extraction cannot smuggle
-//! an escaping member in: paths are component-clean relative
-//! names, hard-link targets resolve inside the root to a
-//! member the archive already planted, parent components in
-//! the member sequence are plain directories (never a
-//! symlink or file an earlier member planted), a directory
-//! never lands over a non-directory nor the reverse, and
-//! sparse or unmodelled member types refuse instead of
-//! extracting as something else. Symlink targets are root
-//! content and may be absolute or escaping in spelling:
-//! inside the root they resolve against the root, and
-//! extraction never follows them. Multi-member gzip and
-//! concatenated zstd frames decompress whole, as stock
-//! decompressors read them, and a zstd frame carrying a
-//! content checksum verifies against it; trailing bytes after the tar
-//! end or the compression stream refuse instead of
-//! extracting a partial root as success. Modes, mtimes, and
-//! extended attributes are preserved (directory mode,
-//! ownership, and mtime land in a fixup pass after the
-//! members, so a read-only directory still receives its
-//! children and child creation does not move its mtime);
-//! ownership is preserved when the engine runs as root and
-//! otherwise extracted as the engine user, the stock tar
-//! rule for a non-root extraction. Blank numeric header
-//! fields judge as zero and extraction applies the judged
-//! values, never the tar extractor's defaults (blank
-//! ownership on a file or symlink refuses for a root
-//! engine, whose extractor would error on it
-//! mid-extraction); pax uid/gid/mtime overrides refuse
-//! instead of extracting header values in their place.
+//! Members judge before any extraction and again while
+//! extracting, so a replaced file cannot smuggle an escaping
+//! member in: component-clean relative paths, hard-link
+//! targets inside the root to an already-planted member,
+//! parent components plain directories, no directory over a
+//! non-directory or the reverse, sparse or unmodelled types
+//! refusing. Symlink targets are root content, may spell
+//! absolute or escaping, and are never followed. Multi-member
+//! gzip and concatenated zstd frames decompress whole, a
+//! zstd content checksum verifies, and trailing bytes refuse.
+//! Modes, mtimes, and xattrs preserve, directory metadata in
+//! a fixup pass; ownership preserves as root, else extracts
+//! as the engine user. Blank numeric fields judge as zero and
+//! apply as judged, never as extractor defaults; pax
+//! uid/gid/mtime overrides refuse.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};

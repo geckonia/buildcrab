@@ -1,44 +1,23 @@
-//! Repository-format metadata writers beyond rpmmd: zypp (the
-//! YaST2/susetags repository `content` index), susetags (the
-//! `packages` and `packages.DU` description files the content
-//! index points at), debrepo (`Packages` plus the `Release`
-//! indexing it), archrepo (per-package `desc` and `files`
-//! database entries), apkrepo (`APKINDEX`), and modulemd (the
-//! `modules.yaml` document stream).
+//! Repository-format metadata writers beyond rpmmd: zypp,
+//! susetags, debrepo, archrepo, apkrepo, and modulemd.
 //!
-//! Every writer follows the rpmmd pattern: a [`PublishSet`] plus
-//! the format's own typed inputs, bound to artifacts by file
-//! name. Artifact identity, size, and checksum come from the
-//! publish set and are never restated in a typed input, except
-//! where a format's checksum is not the artifact checksum at
-//! all: the APKINDEX `C:` field is the control-segment checksum,
-//! so the apk input carries that one value explicitly. A typed
-//! input naming no artifact, an artifact with no typed input, a
-//! duplicated file name or package identity, an artifact of the
-//! wrong kind or file-name suffix, and a package arch outside
-//! the publish target (other than the format's arch-independent
-//! spelling: `noarch`, `all`, or `any`) are all refused, so the
-//! metadata can never describe a different set than the one
-//! being published. The identity fields must also spell the
-//! canonical file name of the artifact they locate
-//! (`name-version-release.arch.rpm`, `name_version_arch.deb`,
-//! `name-version-arch.pkg.tar.*`, `name-version.apk`, with the
-//! epoch omitted where the format omits it from file names):
-//! the file name is the locator a client downloads by, so an
-//! identity that spells a different file would describe a
-//! different package than the one located. That agreement is
-//! judged in every writer, not only where the index carries
-//! no file name of its own.
+//! Every writer follows the rpmmd pattern: a [`PublishSet`]
+//! plus the format's typed inputs, bound to artifacts by file
+//! name. Identity, size, and checksum come from the publish
+//! set, except the APKINDEX `C:` control-segment checksum,
+//! which the apk input carries explicitly. An input naming no
+//! artifact, an artifact with no input, a duplicated name or
+//! identity, a wrong kind or suffix, an arch outside the
+//! publish target (arch-independent spellings aside), and an
+//! identity not spelling the artifact's canonical file name
+//! all refuse, so metadata never describes a different set
+//! than the one published.
 //!
-//! Output is uncompressed and deterministic: packages sorted by
-//! file name, dependency and file lists sorted and deduplicated,
-//! fixed field order, no clock reads. Where a format carries a
-//! date or timestamp the caller supplies it. The caller owns
-//! placement, compression, tar packing, and signing;
-//! compressing a document after the fact would invalidate any
-//! checksum an index document carries over it, so a compressed
-//! variant is a writer change, not a caller step. Placement
-//! expectations are stated on each writer.
+//! Output is uncompressed and deterministic: sorted by file
+//! name, lists sorted and deduplicated, fixed field order, no
+//! clock reads; a format timestamp is caller-supplied. The
+//! caller owns placement, compression, tar packing, and
+//! signing. Placement expectations state on each writer.
 
 use std::collections::{BTreeMap, BTreeSet};
 

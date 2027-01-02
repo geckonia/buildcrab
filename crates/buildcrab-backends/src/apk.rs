@@ -1,48 +1,25 @@
 //! Alpine backend: build delegated to `abuild -m` in the
 //! prepared root, the obs-build shape.
 //!
-//! `APKBUILD` is shell and Alpine has no static declaration
-//! form (no `.SRCINFO` equivalent, no maintained parser
-//! crate), so declaration is unsupported rather than a
-//! hand-rolled shell scan: this is the declaration-less
-//! execution mode. The caller resolves the dependency closure
-//! (the OBS scheduler parses `APKBUILD` server-side), the
-//! engine unpacks the bootstrap set (preinstall and
-//! vminstall) into the root with judged host tar
-//! extraction (the host has no apk; see
-//! `tar_extract_step`), initialises the apk
-//! database, installs the caller-resolved closure in one
-//! chroot `apk add --allow-untrusted` transaction, and
-//! `abuild -m`
-//! sources the recipe inside the root, builds, and indexes. `abuild -r`
-//! is never used: it installs through the setuid
-//! `abuild-sudo` helper, which the runner's
-//! `no-new-privileges` and empty supplementary groups block,
-//! and obs-build does not use it either. The engine stages
-//! the source tree, sets `REPODEST` to the layout other
-//! directory under the root, and collects the packages and
-//! index there. A declared `source_date_epoch` arms the
-//! reproducible profile on the abuild step and inserts a
-//! record step before it: stock abuild reads its
-//! configuration files after the step environment and
-//! prefers `pigz` over `gzip`, so the typed op judges
-//! configuration assignments against the profile values
-//! and refuses a disagreeing assignment, an unjudged
-//! configuration, or any pigz in the root before abuild
-//! runs. `PACKAGER` needs no
-//! recording: stock
-//! `readconfig` restores the environment value after
-//! the configuration sequence. Signing uses an ephemeral
-//! per-build key: a keygen step generates it in the root
-//! before `abuild`, `APK` points `apk index` at its public half, the public
-//! key returns with the artifacts, and real signing is after
-//! return. Provider-owns-root delegates to `abuild rootbld`
-//! instead: bubblewrap owns the clean chroot, abuild
-//! resolves dependencies from the host Alpine repositories,
-//! and the same ephemeral key signs the packages and index
-//! in the layout other directory. A distro release refuses
-//! in that mode: rootbld has no release selection, so the
-//! host repositories would decide it silently.
+//! `APKBUILD` is shell with no static declaration form, so
+//! declaration is unsupported rather than a hand-rolled shell
+//! scan: the caller resolves the dependency closure. The
+//! engine unpacks the bootstrap set with judged host tar
+//! extraction, initialises the apk database, installs the
+//! closure in one chroot `apk add --allow-untrusted`
+//! transaction, and `abuild -m` builds and indexes. Never
+//! `abuild -r`: its setuid helper is blocked by the runner's
+//! `no-new-privileges`. Sources stage in the root,
+//! `REPODEST` is the layout other directory, and packages
+//! plus index collect there. A declared `source_date_epoch`
+//! arms the reproducible profile: a record step judges abuild
+//! configuration assignments against the profile and refuses
+//! a disagreeing or unjudged configuration, or any `pigz`,
+//! before abuild runs. Signing uses an ephemeral per-build
+//! key generated in the root; its public half returns with
+//! the artifacts and real signing is after return.
+//! Provider-owns-root delegates to `abuild rootbld` instead
+//! and refuses a distro release, which rootbld cannot select.
 
 use std::collections::BTreeMap;
 

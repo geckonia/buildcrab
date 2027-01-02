@@ -1,43 +1,28 @@
 //! Artifact collection from a finished build root.
 //!
-//! A backend declares output globs relative to the root; collection
-//! walks only directories a glob can match under, hashes every matched
-//! regular file, and returns a manifest sorted by path. Collection
-//! assumes a quiescent root: the build has finished and nothing
-//! mutates the tree while it is collected.
+//! A backend declares output globs relative to the root;
+//! collection walks only directories a glob can match under,
+//! hashes every matched regular file, and returns a manifest
+//! sorted by path. Collection assumes a quiescent root.
 //!
-//! A reused root can hold a previous run's artifacts matching the
-//! same globs. The engine snapshots matching files before the
-//! build steps and collects fresh: a file unchanged since the
-//! snapshot (same path, size, hash, mtime, inode, and inode
-//! change time) is stale and neither enters the manifest nor
-//! satisfies a required spec, for glob and exact-path specs
-//! alike. A build that rewrites an artifact, even
-//! byte-identically with the mtime clamped back for
-//! reproducibility, moves the inode change time and counts as
-//! produced; only a file the build never touched is stale.
-//! The marker is the inode change time, so the bound is
-//! exact: a metadata-only touch by a build step (chmod,
-//! chown, xattr, hardlink) counts as produced, a rewrite
-//! inside one change-time tick of a coarse-granularity
-//! filesystem still judges stale, and off Unix, where no
-//! inode or change time is available, identity is path,
-//! size, hash, and mtime, so a byte-identical rewrite with
-//! the mtime clamped back judges stale there. The engine
-//! snapshots after its own pre-build preparation (the
-//! executor's ownership hand-over and payload perturbation),
-//! so engine touches never resurrect a stale artifact. A
-//! snapshot whose walk failed partway is incomplete — a
-//! pre-existing artifact it never reached would count as fresh —
-//! so fresh collection against it refuses instead. A root that
-//! does not exist yet snapshots empty.
+//! A reused root can hold a previous run's artifacts. The
+//! engine snapshots matching files before the build steps and
+//! collects fresh: a file unchanged since the snapshot (path,
+//! size, hash, mtime, inode, inode change time) is stale and
+//! neither enters the manifest nor satisfies a required spec.
+//! A rewrite, even byte-identical with mtime clamped back,
+//! moves the change time and counts as produced; a
+//! metadata-only touch counts too, a rewrite inside one
+//! coarse change-time tick judges stale, and off Unix identity
+//! is path, size, hash, and mtime. The snapshot is taken after
+//! engine preparation, so engine touches never resurrect a
+//! stale artifact; an incomplete snapshot refuses fresh
+//! collection. A missing root snapshots empty.
 //!
 //! Symlinked directories are never traversed. An unmatched
-//! symlink only fails collection when a declared artifact could
-//! match below it and that match would not also be collected
-//! through the link target's real path; ordinary root links
-//! (`usr/lib64` to `lib` under a recursive spec, dangling or
-//! absolute file links) are ignored.
+//! symlink fails collection only when a declared artifact
+//! could match below it and would not also collect through
+//! the target's real path; ordinary root links are ignored.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;

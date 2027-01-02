@@ -1,117 +1,37 @@
-//! Preinstallimage backend: tar the installed root and
-//! write `preinstallimage.info` from the solver-recorded
-//! header digests.
+//! Preinstallimage backend: tar the installed root and write
+//! `preinstallimage.info` from solver-recorded header digests.
 //!
-//! Narrow core: the spec-like `_preinstallimage` recipe
-//! carrying an optional `Name:` (the Factory
-//! preinstallimage-base/minimal recipes carry none, the
-//! OBS package name supplying the identity upstream, and
-//! stock builds them as-is), `BuildRequires:`, and
-//! `#!BuildIgnore:` lines, parsed as stock `Build::Rpm`
-//! parses them: the keyword is case-insensitive, the
-//! dependency list splits on commas and whitespace, and
-//! the `BuildPrereq:`/`#!BuildRequires:` aliases add
-//! dependencies while `BuildConflicts:` and
-//! `#!BuildConflicts:` drop them like `#!BuildIgnore:`.
-//! Stock anchors the keyword at the line start, so an
-//! indented tag or directive line carries nothing. A
-//! version constraint declares as the dependency's
-//! opaque constraint (stock `=>`/`=<` spellings
-//! normalised as stock normalises them) and a rich
-//! dependency declares verbatim, as the rpm backend
-//! declares both. An arch/project qualifier refuses:
-//! stock drops a dependency whose positive qualifier
-//! matches the target and keeps a non-matching one,
-//! keeps every positively qualified dependency when no
-//! target is recorded, and inverts both for a negated
-//! qualifier, so no qualifier reading declares the set
-//! stock's scheduler would resolve. A comma beside
-//! a rich entry or a constraint operator, or inside a
-//! capability name refuses likewise: stock tokenises
-//! those shapes into bogus dependencies. A `!=` constraint refuses
-//! likewise: stock tokenises it into three bogus
-//! dependencies. Scheduler/dispatch directives
-//! (`#!AlsoNative:`/`#!OnlyNative:`, `#!BuildConstraint:`,
-//! `#!BuildTarget:`, `#!RemoteAsset:`, bare
-//! `#!ForceMultiVersion`/`#!NativeBuild`/`#!NoUseForBuild`)
-//! refuse by name: the declaration contract carries no
-//! native-dependency, dispatch-constraint, target, or
-//! remote-asset field, so declaring the recipe without
-//! them would declare a different build. Any other tag
-//! or `#!` directive, a conditional (`%if`), or a macro
-//! construct refuses instead of being approximated. The caller-resolved rpm
-//! closure installs into the prepared root; the build
-//! steps then write the stock `.preinstall_image/`
-//! records (one `<hdrmd5> <name>-<evr> <buildtime>-<arch>`
-//! file per installed package, the set downstream
-//! preinstall consumption reads back), tar the root
-//! uncompressed over the stock
-//! top-level set, write `preinstallimage.info` as
-//! `<hdrmd5>  <package>` lines from the solver-recorded
-//! header digests (the worker `.build.meta` values, or
-//! rpmlist `rpmid:` entries, for the files stock
-//! computes the digest from while installing), and
-//! compress the tar the stock way: `zstd -19` when
-//! zstd is present, gzip otherwise, so the publisher
-//! sees `preinstallimage.tar.zst` or
-//! `preinstallimage.tar.gz` beside
-//! `preinstallimage.info` under the layout other
-//! directory. Stock chooses on the host; the modelled
-//! core chooses in the root closure, the only tool
-//! surface it runs on. A closure with neither tool
-//! fails the compression step, and exactly one
+//! Narrow core: the `_preinstallimage` recipe with optional
+//! `Name:`, `BuildRequires:`, and `#!BuildIgnore:` lines,
+//! parsed as stock `Build::Rpm` parses them (case-insensitive
+//! keyword at line start, comma/whitespace split, aliases,
+//! conflicts dropping like ignore). Constraints and rich
+//! dependencies declare as the rpm backend declares them. An
+//! arch/project qualifier, a comma beside a rich entry or
+//! operator or inside a name, a `!=` constraint, scheduler
+//! directives with no declaration field, any other tag or
+//! directive, a conditional, or a macro construct refuses by
+//! name instead of declaring a different build. The closure
+//! installs into the root; steps write `.preinstall_image/`
+//! records, tar the root over the stock top-level set, write
+//! `preinstallimage.info`, and compress with `zstd -19` when
+//! the root closure carries zstd, else gzip: exactly one
 //! archive name is produced.
 //!
 //! A declared `source_date_epoch` arms the reproducible
-//! profile: the canonical build environment travels on
-//! the closure install steps and the records, tar, info,
-//! and compression steps, tar member mtimes clamp to the
-//! epoch (older intentional mtimes preserved) with
-//! numeric owners, zstd compression pins to one thread
-//! instead of every core and gzip drops its header
-//! name/mtime, and the writer-owned artifacts
-//! pin mode 0644 and the epoch mtime. The profile tar
-//! spelling is GNU tar only (bytewise member sort, pax
-//! atime/ctime deleted, POSIX ACLs and the `user.*` and
-//! `security.capability` extended attributes archived;
-//! host-label attribute namespaces are not archived): a
-//! root without GNU tar refuses instead of falling back
-//! to a spelling whose pax headers and member order carry
-//! ambient values. The closure install steps also run
-//! under the canonical umask, so scriptlet-created modes
-//! follow the profile. GNU tar archives a member's
-//! extended attributes in the root filesystem's
-//! listxattr order and spells no sort for them, so the
-//! tar step declares the executor-side ordering of the
-//! archive's pax extended-attribute records: after the
-//! tar command succeeds the executor sorts each
-//! header's attribute records bytewise by keyword, and
-//! a member carrying more than one archived attribute
-//! archives to the same bytes on filesystems that list
-//! attributes in different orders. Attribute names
-//! that differ only past an `=` in the name spell the
-//! same pax keyword and refuse instead of sorting. An
-//! epoch-less plan is the stock shape exactly; no
-//! epoch is invented.
+//! profile: canonical environment and umask, tar mtimes
+//! clamped to the epoch with numeric owners, zstd pinned to
+//! one thread, gzip header dropped, artifacts pinned mode
+//! 0644 at the epoch. The profile tar spelling is GNU tar
+//! only; a root without it refuses. Pax extended-attribute
+//! records sort bytewise executor-side after the tar step.
+//! An epoch-less plan is the stock shape.
 //!
-//! The four build steps are embedded shell by
-//! justification, counted in the shell allowlist: each
-//! is a root step declaring sys-chroot, and each judges
-//! the root closure's own tools in the root namespace
-//! -- the records step queries the installed rpmdb
-//! with the root's `rpm`, the tar step enumerates the
-//! root top level and picks the root's GNU tar or
-//! bsdtar spelling, the compression step picks the
-//! closure's zstd or gzip by presence, and the info
-//! step publishes exclusively in the root. A typed op
-//! or image operation runs in the engine process on
-//! the host side of the root, so flipping these would
-//! judge host tools and a host rpmdb, or none, in
-//! place of the closure's -- a different build, not a
-//! typed spelling of this one. They flip when a typed
-//! in-root operation mechanism exists; until then the
-//! scripts stay fixed text with values as positional
-//! parameters, never interpolated.
+//! The four build steps are embedded shell by justification,
+//! counted in the shell allowlist: each judges the root
+//! closure's own tools in the root namespace, which a typed
+//! host-side op cannot. Scripts stay fixed text with values
+//! as positional parameters, never interpolated.
 
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,

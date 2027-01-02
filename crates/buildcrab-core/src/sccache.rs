@@ -1,46 +1,26 @@
 //! sccache compiler-cache capability.
 //!
-//! One shared model for every backend that declares the
-//! `sccache` capability (rpm, deb, arch — the recipe types
-//! stock obs-build enables it for): the request must require
-//! the capability, the declaration gains the `sccache`
-//! dependency, and the plan gains the stock environment,
-//! profile script, cache directory, and archive
-//! unpack/pack steps. The wrapup step is always-run: stock
-//! obs-build still packs the cache archive after a failed
-//! build, so a failed build keeps its cache for the retry.
-//! Setup and wrapup both stop the sccache server and verify
-//! no server responds before touching the cache: a daemon
-//! left by an earlier build, or started by this one, must
-//! not mutate the cache while it is unpacked or packed, and
-//! must not outlive the build.
-//! Shapes outside the model — a store or create-archive flag
-//! without the capability, a URL/redis store (the engine
-//! never fetches and builds have no network), a build step
-//! already setting a cache variable to another value, a
-//! plan or layout path colliding with the reserved cache
-//! paths, a store archive whose entries are not plain
-//! files/directories under component-clean relative names —
-//! refuse as [`BackendError::Unsupported`] naming the
-//! construct.
+//! One shared model for every backend declaring `sccache`
+//! (rpm, deb, arch): the request must require the capability,
+//! the declaration gains the `sccache` dependency, and the
+//! plan gains the stock environment, profile script, cache
+//! directory, and archive unpack/pack steps. Wrapup is
+//! always-run, as stock packs the cache after a failed build.
+//! Setup and wrapup stop the sccache server and verify none
+//! responds before touching the cache, so no daemon mutates
+//! it during unpack/pack or outlives the build. Shapes
+//! outside the model (flags without the capability, URL/redis
+//! stores, a step setting a cache variable otherwise, reserved
+//! path collisions, unclean store entries) refuse as
+//! [`BackendError::Unsupported`] naming the construct.
 //!
-//! The setup and wrapup steps are embedded shell by
-//! justification, counted in the shell allowlist: the
-//! sccache daemon, its socket, and the cache directory
-//! live inside the prepared root under the build user,
-//! in the chroot or container namespace the build ran
-//! in, and stopping the daemon, verifying it gone,
-//! unpacking and packing the cache with the root's
-//! `tar`/`find`, and reading its statistics are
-//! in-root acts. A typed op runs in the engine process
-//! on the host side of the root, where that daemon and
-//! socket do not exist; flipping these would stop
-//! nothing and pack a cache the daemon may still be
-//! mutating. They flip when a typed in-root operation
-//! mechanism exists; until then the scripts stay fixed
-//! text with paths as positional parameters, never
-//! interpolated. The profile script is the stock
-//! login-shell surface itself, inherent shell.
+//! Setup and wrapup are embedded shell by justification,
+//! counted in the shell allowlist: the daemon, socket, and
+//! cache live inside the root under the build user, where a
+//! typed host-side op cannot reach them. They flip when a
+//! typed in-root operation mechanism exists; scripts stay
+//! fixed text with paths as positional parameters. The
+//! profile script is the stock login-shell surface itself.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

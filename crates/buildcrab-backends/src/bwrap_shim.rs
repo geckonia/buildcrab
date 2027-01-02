@@ -1,48 +1,30 @@
 //! Typed Rust bubblewrap wrapper for flatpak-builder in a
-//! chroot root, installed into the root as the engine
-//! helper binary under the name `bwrap-no-userns` (argv0
-//! dispatch) in the rpm-closure shape.
+//! chroot root, installed as the engine helper binary under
+//! the name `bwrap-no-userns` (argv0 dispatch).
 //!
-//! The kernel refuses user namespace creation to a
-//! chrooted process, so the module sandbox dies in bwrap
-//! before running anything. The builder runs as root in
-//! the worker mount namespace, where a mount namespace
-//! needs no user namespace: drop `--unshare-user` (and
-//! `--uid`/`--gid`/`--disable-userns`, which only apply
-//! inside it), expand `--unshare-all` to its non-user
+//! The kernel refuses user namespace creation to a chrooted
+//! process, so drop `--unshare-user` (and `--uid`/`--gid`/
+//! `--disable-userns`), expand `--unshare-all` to its non-user
 //! namespaces, and exec the real bwrap with every other
-//! argument unchanged. Mount/network/pid isolation stays;
-//! only the uid mapping goes, in a throwaway build root.
+//! argument unchanged. Mount/network/pid isolation stays.
 //!
 //! flatpak passes bwrap arguments through `--args FD`
-//! (NUL-separated). bwrap closes inherited descriptors it
-//! does not recognise from argv before processing the
-//! stream's fd-referencing options, so `--file`,
+//! (NUL-separated), and bwrap closes unrecognised inherited
+//! descriptors before processing the stream: `--file`,
 //! `--bind-data`, `--ro-bind-data`, and `--ro-bind-fd`
 //! payloads materialise to files in an exclusive private
-//! directory and bind by path instead. Stream options
-//! whose descriptor semantics cannot be copied
-//! (`--bind-fd`, `--seccomp`, `--add-seccomp-fd`,
-//! `--block-fd`, `--sync-fd`, `--info-fd`,
-//! `--json-status-fd`, `--pidns`) hoist into argv ahead
-//! of `--args`, where bwrap recognises and keeps their
-//! descriptors; left in the stream they would reach
-//! bwrap already closed. An
-//! option outside the arity table is recorded on stderr
-//! as a JSON record and its remainder still filters:
-//! every user-namespace option anywhere before `--` is
-//! dropped (with its argument), `--unshare-all` expands,
-//! and a nested `--args` stream is dropped, because an
-//! unknown option's arity must never smuggle a user
-//! namespace past the shim. The rest runs as found.
+//! directory and bind by path, while descriptor-semantics
+//! options (`--bind-fd`, `--seccomp`, `--block-fd`,
+//! `--sync-fd`, `--info-fd`, `--json-status-fd`, `--pidns`,
+//! `--add-seccomp-fd`) hoist into argv ahead of `--args`.
+//! An option outside the arity table is recorded on stderr
+//! as JSON and its remainder still filters, so an unknown
+//! option's arity never smuggles a user namespace past.
 //!
-//! Known limits against a supervisor design: when
-//! payloads materialise the shim spawns bwrap and waits,
-//! cleaning up after; a termination signal to the shim
-//! itself is not forwarded (no signal handlers in safe
-//! Rust here), so payloads can leak into the private
-//! temp directory on that path, and `--die-with-parent`
-//! watches the shim, not the builder that invoked it.
+//! Known limit: when payloads materialise the shim spawns
+//! bwrap and waits; a termination signal to the shim is not
+//! forwarded, so payloads can leak into the private temp
+//! directory, and `--die-with-parent` watches the shim.
 
 use std::ffi::{OsStr, OsString};
 

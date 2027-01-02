@@ -668,48 +668,21 @@ impl BuildConfig {
     }
 
     /// The solver/root hints, without the macro environment.
-    /// Every list that provisions a package into the root
-    /// (support, vminstall, preinstall, runscripts, keep,
-    /// required, required-for-build, and substitute
-    /// replacements) names rpmcrab where the stock
-    /// buildconfig names the rpmlint tool packages
-    /// (`rpmlint`, `rpmlint-mini`): buildcrab lints with
-    /// rpmcrab only, so the root it provisions carries the
-    /// linter it runs, whichever directive asked for the
-    /// stock tool. Config packages (`rpmlint-strict`,
-    /// `rpmlint-Factory`) stay: they carry the lint
-    /// configuration both tools read, not the tool.
-    /// Solver-semantics lists (ignore, prefer, conflicts,
-    /// order, constraints) stay verbatim: ignoring or
-    /// conflicting the stock tool says nothing about
-    /// rpmcrab. The parsed config and its rendering stay
-    /// stock verbatim; only the derived provisioning
-    /// hints translate, and only where the identity
-    /// proves the distro provisions rpmcrab. Macro
-    /// identity decides first (`sle_version` 150000+,
-    /// `suse_version` 1500+: Leap 15 / SLE 15 and later,
-    /// Tumbleweed, SLFO); where the macros prove
-    /// neither, the distro identity is the fallback: a
-    /// Factory or Tumbleweed distro id provisions
-    /// rpmcrab, as does a Leap release in the 15..42
-    /// range. An old identity (SLE 12, Leap 42 era) or
-    /// an identity proving neither new nor old carries
-    /// no rpmcrab package to provision: the stock names
-    /// stay verbatim, matching the noted-skip lint
-    /// policy for those roots instead of rewriting
-    /// provisioning onto a package the distro does not
-    /// carry.
+    /// Every provisioning list names rpmcrab where the stock
+    /// buildconfig names the rpmlint tool packages (`rpmlint`,
+    /// `rpmlint-mini`): buildcrab lints with rpmcrab only. Config
+    /// packages (`rpmlint-strict`, `rpmlint-Factory`) stay, and
+    /// solver-semantics lists stay verbatim. Only derived
+    /// provisioning hints translate, and only where identity
+    /// proves the distro provisions rpmcrab: macro identity first
+    /// (`sle_version` 150000+, `suse_version` 1500+), then distro
+    /// identity (Factory/Tumbleweed, Leap 15..42). An old or
+    /// unproven identity keeps the stock names verbatim.
     ///
-    /// The macro identity judged here is this
-    /// buildconfig's parsed macros only. A caller that
-    /// merged macros into a destination configuration
-    /// (as [`apply_buildconfig`] does) must use
-    /// [`Self::solver_hints_with_macros`] with the
-    /// merged macros: an identity-less buildconfig over
-    /// a destination already carrying `suse_version`
-    /// otherwise gets different provisioning advice
-    /// here than `apply_buildconfig` returns for the
-    /// same pair.
+    /// The macro identity judged is this buildconfig's parsed
+    /// macros only; a caller that merged macros into a
+    /// destination must use [`Self::solver_hints_with_macros`]
+    /// with the merged macros.
     pub fn solver_hints(&self, distro: &DistroConfig) -> SolverHints {
         self.solver_hints_with_macros(&self.macros, distro)
     }

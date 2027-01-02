@@ -1,69 +1,37 @@
-//! OBS-compat surface: obs-build argv verbatim, quarantined at the
-//! edge. Thin adapter: parse argv into one typed request, call the
-//! engine, render the verdict as exit code 0-4 and 9 for generated build-requires, TOPDIR root layout,
-//! timestamped log, and `_statistics`. No solving, fetching,
-//! signing, scheduling, VM, or shell semantics live here: flags
-//! for unsupported isolation or caller-owned work refuse at init
-//! naming the flag; inert VM plumbing is accepted, ignored, and
-//! logged by name. `--signdummy` is the stock local stub, not
-//! signing: the executor plants the dummy `sign` program in the
-//! root before the first build step (the installed `sign` moves
-//! to `sign_installed` and is restored on a later run without
-//! the flag), so product builds that call `sign` produce the
-//! stock dummy signature shape; real signing stays caller-owned
-//! and no key enters the root. `--changelog` stamps the recipe's SUSE
-//! `.changes` onto the spec through the rpm backend.
-//! `--kiwi-parameter` carries the scheduler kiwi-ng
-//! repository wiring for a kiwi recipe, judged whole
-//! (ignore-repos plus staged rpm-md repository triples
-//! in priority order) and carried into the kiwi plan;
-//! any other kiwi parameter, or the flag beside a
-//! non-kiwi recipe, refuses by name.
-//! `--baselibs-internal` is honoured through the rpm backend:
-//! modelled naming generates the baselibs package, naming
-//! outside the modelled core refuses at init, and
-//! `--baselibs` refuses naming the capability. The lifecycle
-//! verbs are marker-safe: `--wipe` removes only a marked root
-//! with no build processes running in it, `--kill` signals
-//! only processes tied to a marked root, and `--sysrq`
-//! refuses — container isolation has no VM kernel to sysrq.
-//! Tied-process verification is Linux `/proc` only, so `--wipe`
-//! and `--kill` refuse on other platforms naming the platform
-//! instead of assuming nothing is running; they likewise
-//! refuse when a process started since the root was marked
-//! cannot be verified either way, whatever identity it runs
-//! as, and when hidepid hides other users' processes.
+//! OBS-compat surface: obs-build argv verbatim, quarantined at
+//! the edge. Thin adapter: parse argv into one typed request,
+//! call the engine, render exit code 0-4 and 9 for generated
+//! build-requires, TOPDIR layout, timestamped log, and
+//! `_statistics`. No solving, fetching, signing, scheduling,
+//! VM, or shell semantics live here: unsupported flags refuse
+//! at init naming the flag; inert VM plumbing is accepted,
+//! ignored, and logged by name. `--signdummy` plants the stock
+//! dummy `sign` in the root; real signing stays caller-owned.
+//! `--changelog` stamps the `.changes` onto the spec.
+//! `--kiwi-parameter` wiring judges whole and carries into the
+//! kiwi plan, else refuses. `--baselibs-internal` honours
+//! through the rpm backend; `--baselibs` refuses. `--wipe`
+//! removes only a marked root with no build processes in it,
+//! `--kill` signals only processes tied to a marked root, and
+//! `--sysrq` refuses. Process verification is Linux `/proc`
+//! only; other platforms, unverifiable processes, and hidepid
+//! refuse instead of assuming nothing runs.
 //!
-//! Root ownership: a root is engine-owned when it carries a
-//! valid engine marker owned by the invoking identity (the
-//! `.build` directory and the marker itself, neither group-
-//! nor world-writable; marker content alone is public and
-//! proves nothing), is absent, or is empty apart from a
-//! previous `.build.log`. An unmarked root with other content
-//! (a stock-built worker root) is refused, except under
-//! `--clean`: the caller ordering the old root deleted before
-//! init adopts it, once init validation has passed, and
-//! the adopted root is then marked engine-owned. `--wipe`
-//! stays marker-only. Fields, dependency flags, capabilities,
-//! distro settings, and request shape no layer honours refuse
-//! at init naming the field, before adoption: such a refusal
-//! never creates the layout, plants the marker, or deletes
-//! anything in the root. Init refusals write
-//! the log only, and clear previous result markers only inside a
-//! marked root. Layout writes refuse symlinked components instead
-//! of writing through them.
+//! A root is engine-owned with a valid marker owned by the
+//! invoking identity (neither group- nor world-writable), when
+//! absent, or when empty apart from a previous `.build.log`.
+//! An unmarked root with content refuses except under
+//! `--clean`, which adopts it after init validation and marks
+//! it; `--wipe` stays marker-only. Unhonoured fields and flags
+//! refuse at init before adoption, creating and deleting
+//! nothing. Layout writes refuse symlinked components.
 //!
 //! Parser compatibility: `--flag`, `-flag`, `--flag=value`, and
-//! `--flag value` are accepted; a value starting with `-` is not
-//! taken as the next token's argument; `--flag=value` on a
-//! no-argument flag, an unknown option, and a missing argument all
-//! exit 1 with the obs-build message shape before the root is
-//! touched. A bare `--` ends option parsing (stock GetOptions):
-//! every later token is a recipe, which is how a recipe named
-//! like a reserved JSON token (`info`/`run`) or a flag is built.
-//! A repeated scalar flag is stock GetOptions last-wins; flag
-//! combinations that would drop one of two different settings
-//! refuse naming both.
+//! `--flag value`; a value starting with `-` is not taken as
+//! the next argument; unknown options and missing arguments
+//! exit 1 in obs-build shape before the root is touched. A bare
+//! `--` ends option parsing. Repeated scalars are last-wins;
+//! combinations dropping a setting refuse naming both.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};

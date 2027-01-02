@@ -1,191 +1,34 @@
-//! Productcompose backend: product composition delegated
-//! to `product-composer` in the prepared root over the
+//! Productcompose backend: product composition delegated to
+//! `product-composer` in the prepared root over the
 //! caller-resolved rpm closure.
 //!
 //! Narrow core: `name`, `version`, `architectures`,
-//! `packagesets`, `content`, `unpack`, `flavors` selected
-//! by the request variant, `milestone`, and `iso`
-//! including `iso.base` (baseiso), with stock set
-//! resolution: a set name defaults to `main`, sets filter
-//! by flavor and architecture, and `add`/`sub`/`intersect`
-//! resolve recursively over the declared sets. A flavor
-//! overrides architectures, name, content, unpack, and
-//! iso fields; a declared-but-inapplicable set resolves
-//! empty, as stock does. The declared output name
-//! follows the flavor name override product-composer
-//! stamps on the product directory, where the stock
-//! scheduler parser keeps the top-level name. A dotted
-//! flavor refuses: the scheduler parser selects it in
-//! full while product-composer truncates `--flavor` at
-//! the dot, so the declared and built flavors would
-//! differ. Effective architectures must be scheduler
-//! arch names; another entry can never be scheduled
-//! and product-composer would build a tree for it.
-//! The product identity keys `edition`, `update`,
-//! `product_directory_name`, and
-//! `version_from_package` model as composer-delegated:
-//! the scheduler parser ignores them, so the declared
-//! set does not change, and product-composer applies
-//! them with selected-flavor values overriding the
-//! global ones only when truthy, as product-composer
-//! applies them: an empty or null flavor value
-//! inherits the global one. An empty global value
-//! refuses instead of falling back to the composer's
-//! default. `version_from_package` must already
-//! resolve under the first architecture or noarch,
-//! where product-composer looks it up in the pool for
-//! the first architecture; a package resolved only
-//! under a qualified `architecture=` override to
-//! another arch does not satisfy that lookup. The
-//! scheduler parser does not declare it, so a package
-//! outside that set refuses instead of silently
-//! widening the closure. The tree keys `repodata`
-//! and `installcheck` model the same way: the
-//! scheduler parser ignores them, product-composer
-//! applies them to the tree it creates, and a
-//! selected-flavor value overrides the global one
-//! only when truthy, so an empty flavor installcheck
-//! list and a null flavor repodata inherit the
-//! global values. Every stated value is judged,
-//! in an unselected flavor too: a repodata outside
-//! `all`/`split` and an installcheck entry other
-//! than `ignore_errors` refuse by name, as
-//! product-composer validates the whole document
-//! before merging the selected flavor and its
-//! schema dies on them. The top-level
-//! `bcntsynctag` is the scheduler's OBS
-//! build-counter sync tag, carried as declared
-//! metadata neither parser builds from; a bare
-//! tag reads as unset, while an empty tag and a
-//! flavor tag refuse, as neither parser applies
-//! them. The build options model as
-//! composer-delegated the same way: the scheduler
-//! parser ignores them except the top-level
-//! `OBS_unordered_product_repos` switch, which
-//! declares unordered repository layering on the
-//! declaration, typed instead of as stock's
-//! pseudo-dependency; a flavor-only statement of
-//! the switch and a flavor remove of the global
-//! switch refuse by name, as the scheduler parser
-//! silently drops both.
-//! A selected flavor appends its `build_options`
-//! to the global list and removes
-//! `remove_build_options` from it sequentially, as
-//! product-composer merges them; removing an
-//! option that is not set, a top-level remove
-//! both parsers ignore, a bare global or
-//! selected-flavor list product-composer crashes
-//! on, and an option outside the composer schema
-//! in the global value or any flavor refuse by
-//! name. The top-level `scc` product metadata and
-//! a packageset `supportstatus` model the same
-//! way: the scheduler parser ignores both,
-//! product-composer validates the whole document
-//! against its schema, carries scc for the product
-//! registration, and stamps the support status on
-//! the set's packages. An scc outside that schema
-//! in the global value or any flavor, a
-//! selected-flavor scc product-composer never
-//! merges, and a supportstatus outside its
-//! l3/l2/acc/unsupported vocabulary (with the
-//! optional `=` override prefix) refuse by name.
-//! A constrained package spec (`foo >= 1.0`)
-//! declares its name with the constraint, as the
-//! scheduler parser declares the spec and
-//! product-composer selects by it; a constrained
-//! `sub`/`intersect` entry the scheduler parser
-//! resolves by name alone while product-composer
-//! resolves by version refuses by name,
-//! where a bare entry and a byte-identical
-//! constrained entry resolve the same in both. A
-//! stated `product_compose_schema` outside
-//! 0.1/0.2 refuses by name, as product-composer's
-//! schema dies on it; the schema-0.0 top-level
-//! `packages`/`unpack_packages` shape refuses the
-//! same way instead of declaring a set the
-//! composer never builds. A missing schema or
-//! vendor refuses the same way, as the schema
-//! requires both, and an empty vendor refuses
-//! instead of stamping an empty product vendor.
-//! The support-status override file and the
-//! updateinfo keys model as composer-delegated:
-//! the scheduler parser ignores them,
-//! product-composer reads the override file beside
-//! the recipe (a selected-flavor value replaces
-//! the global one unless it is the default marker,
-//! so a flavor null disables a global file) and
-//! stamps the updateinfo from and id prefix on
-//! the tree, with truthy-only flavor overrides. A
-//! non-string value in the global value or any
-//! flavor refuses by name, as the schema dies on
-//! it; an override path escaping the recipe
-//! directory, a null or regex-shaped id prefix
-//! its stamping crashes on, and an empty
-//! updateinfo from refuse by name. A stated
-//! top-level `block_updates_under_embargo`
-//! refuses by name: product-composer never reads
-//! that key, only the build-options entry blocks
-//! embargoed updates, so the stated intent would
-//! silently drop. The source and debug medium
-//! dispositions declare typed on the declaration,
-//! source before debug: the scheduler parser
-//! supplies the auxiliary packages unless the
-//! global value is drop, product-composer merges a
-//! truthy flavor value over it and links include
-//! into the main medium, split into a medium of
-//! its own, and drop or an unstated value nowhere,
-//! so an unstated disposition and a flavor drop
-//! over a supplying global value declare
-//! supplied-unlinked and a flavor include/split
-//! over a global drop refuses by name, as it would
-//! link packages the scheduler never supplies. A
-//! disposition outside drop/include/split in the
-//! global value or any flavor refuses by name, as
-//! the composer schema dies on it. Every other
-//! top-level or flavor key refuses by name. The `__all__` set refuses when applicable: it names the whole
-//! repository, which only the scheduler enumerates.
-//! Qualified set references (`set architecture=x
-//! flavor=y`, in the stock qualifier order) resolve
-//! under the overridden architecture and flavor, as
-//! the scheduler parser and product-composer both
-//! resolve them; an empty or dotted qualified flavor,
-//! a non-scheduler qualified architecture, and a
-//! malformed qualifier refuse instead of silently
-//! resolving a different set than the one built. Set
-//! cycles refuse instead of truncating.
+//! `packagesets`, `content`, `unpack`, `flavors` by request
+//! variant, `milestone`, and `iso` including `iso.base`, with
+//! stock set resolution (default `main`, flavor/architecture
+//! filtering, recursive `add`/`sub`/`intersect`, qualified
+//! set references, cycles refusing). A flavor overrides
+//! architectures, name, content, unpack, and iso; a dotted
+//! flavor and a non-scheduler architecture refuse. Keys the
+//! scheduler parser ignores but product-composer applies
+//! (identity, tree, build options, `scc`, `supportstatus`,
+//! updateinfo, source/debug medium dispositions) model as
+//! composer-delegated with truthy-only flavor overrides, and
+//! every stated value is judged in every flavor, as the
+//! composer validates the whole document. Shapes either
+//! parser would drop, crash on, or resolve differently from
+//! the other refuse by name. Every other top-level or flavor
+//! key refuses, as does the applicable `__all__` set, which
+//! only the scheduler enumerates.
 //!
 //! A declared `source_date_epoch` arms the reproducible
-//! profile: the canonical build environment travels on
-//! the closure install steps and the product-composer
-//! step (both under the canonical umask), the output
-//! pin step, and the milestone writer step, and
-//! the writer-owned milestone stamps pin mode 0644 and
-//! the epoch mtime, removing any pre-existing stamp
-//! first so no ambient mode or symlink target survives
-//! the write. Between the composer and the milestone
-//! writer the output shape and the modelled internal
-//! bytes pin: every output file, directory, and
-//! symlink mtime stamps at the epoch (a tree file
-//! hardlinked to the package pool keeps the pool
-//! mtime instead of mutating the shared inode, and
-//! refuses when its bytes would be rewritten),
-//! top-level iso/report/checksum files pin mode 0644
-//! and the product directory 0755, repodata
-//! timestamps and gzip headers pin with repomd
-//! checksums and sizes regenerated over the pinned
-//! data, media and content timestamp lines pin,
-//! report date/time stamps pin, iso volume
-//! descriptor, directory record, and Rock Ridge TF
-//! dates pin, and checksum sidecars naming a pinned
-//! file regenerate. A special file anywhere in the
-//! output, a top-level symlink or hardlinked regular
-//! file, an empty output, and an unmodelled shape in
-//! a modelled position (a malformed iso, an
-//! unmodelled report stamp, a checksum shape naming
-//! a pinned file) refuse by name instead of passing
-//! with composer-internal bytes unpinned.
-//! An epoch-less plan is the stock shape exactly; no
-//! epoch is invented.
+//! profile: canonical environment and umask on closure,
+//! composer, pin, and milestone steps; output mtimes, modes,
+//! repodata, media/content stamps, report stamps, iso dates,
+//! and checksum sidecars pin or regenerate over pinned
+//! bytes. A special file, top-level symlink or hardlink,
+//! empty output, or unmodelled modelled-position shape
+//! refuses by name. An epoch-less plan is the stock shape.
 
 use std::collections::BTreeMap;
 

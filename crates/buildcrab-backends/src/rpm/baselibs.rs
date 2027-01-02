@@ -1,130 +1,33 @@
 //! Internal baselibs (`--baselibs-internal`), fail-closed.
-//!
-//! The literal `baselibs.conf` directive grammar is
+//! The literal `baselibs.conf` grammar is
 //! `opensuse_spec_model::baselibs`; generation policy,
 //! refusal bounds, and rendering stay here.
 //!
-//! Stock obs-build runs `mkbaselibs` from inside the build root
-//! after the build; when the root carries no `mkbaselibs`, the
-//! internal form warns and skips. Generation produces packages
-//! only for a built package a `baselibs.conf` names (its
-//! `-debuginfo`/`-debugsource` variants included), and only
-//! when the package's architecture has a baselibs target: the
-//! global config maps a fixed set of source architectures to
-//! targets, and the local config can add targets of its own.
-//! Stock reads the config at the sources root
-//! (`$TOPDIR/SOURCES/baselibs.conf`); the recipe directory is
-//! checked as well, so a naming config in either place is
-//! acted on instead of being silently dropped for a
-//! subdirectory recipe. Each location is judged independently:
-//! a `block!` or target declaration in one never cancels or
-//! arms naming in the other. A naming line can be narrowed by
-//! `arch`, `targettype`, and `targetarch` prefixes, stripped
-//! once each in that order with one exact value each, as
-//! `mkbaselibs` strips them, and the name may be bare behind
-//! those prefixes exactly as it may stand alone; a `block!`
-//! line in a package's section suppresses that package (for
-//! the targets its own prefixes match), as in stock. A
-//! `block!` in a regex package section (`package /.../`)
-//! could match a named package in stock; which literal
-//! packages a regex matches is not modelled, so such a
-//! block refuses where its prefixes match a generation
-//! target instead of generating past it.
-//!
-//! The modelled generation is the narrow logical core: a
-//! named built package (not a debuginfo/debugsource variant,
-//! not noarch, not a conditional or macro architecture) for
-//! a `32bit` or `64bit` target narrowed to exactly one
-//! target (unnarrowed naming matching several modelled or
-//! locally declared targets refuses instead of generating
-//! for every match; the historical global ia64:x86 union
-//! entry alone does not make unnarrowed naming refuse).
-//! Dependency directives
-//! (`provides`/`requires`/`prereq`/`recommends`/
-//! `supplements`/`suggests`/`obsoletes`/`conflicts`,
-//! quoted literal or `-regex` removal against the
-//! accumulated list), scriptlet directives
-//! (`pre`/`post`/`preun`/`postun`, quoted), `autoreqprov`,
-//! and `baselib`/`config` filter rules in the package's
-//! section shape the generated package as stock shapes
-//! it after the global config, placement directives
-//! (`prefix`/`extension`/`configdir`/`legacyversion`)
-//! set state wherever they sit, and `targetname` applies
-//! before any section or in the matching section, each
-//! narrowed by its own `arch`/`targettype`/`targetarch`
-//! prefixes. `<name>`/`<targettype>`/`<targetarch>` and
-//! the placement placeholders substitute at planning in
-//! file order and `<version>`/`<release>`/`<evr>`
-//! substitute from the built package at generation.
-//! Three stock silent drops are deliberate divergences,
-//! like file lang: a `suggests` directive carries (stock
-//! collects it and never prints it), a `postun` directive
-//! lands in `%postun` (stock pushes it onto the preun
-//! list), and a dependency, scriptlet, or `autoreqprov`
-//! directive before any package section carries to every
-//! generated package (stock reads the global config first
-//! and resets package matching at its end, so a local
-//! pre-section directive is silently dropped; applying
-//! it is the divergence, not parity). A shaping line in a
-//! regex package
-//! section that could apply, a `<match1>` substitution
-//! after a regex section, a macro (`%`) or otherwise
-//! unmodelled value, a filter regex outside the
-//! fail-closed bound, and a program-form (`-p`) `post`/
-//! `postun` that cannot combine with the ldconfig pair
-//! refuse naming the line. Naming behind prefixes in the bare form
-//! (`targettype 32bit demo`) generates here even though
-//! stock `mkbaselibs` silently drops it: its package
-//! collection only picks up bare, `package`, and
-//! prefixed-`package` naming, so a narrowed bare naming
-//! creates nothing in stock. That silent drop is a stock
-//! bug, not parity to replicate; generation is the
-//! deliberate divergence. The generated package carries
-//! the source package's library payload as the stock
-//! global filter (`+.*/lib(64|ilp32)?/.*\.(so\..*|so|o|a|la|pc)$`,
-//! then the target type's exclusion) carries it, at the
-//! same paths (under the `prefix` when one is set, with
-//! local filter rules adding, removing, moving, and
-//! symlinking payload as stock's rules do), and relocates
-//! `*bin*-config` scripts (kde-config and ghosts
-//! excluded) to the configdir
-//! (`/usr/lib/baselibs-<targettype>/bin` by default) as
-//! the stock global config rule does, refusing a
-//! generated-path collision instead of stock's silent
-//! overwrite; a
-//! `*-config` stock neither carries nor relocates drops
-//! under the filter as stock drops it. Parent
-//! directories are stock-shaped (`%dir` 0755 root, except
-//! directories the root filesystem package owns; without a
-//! filesystem package to judge by, parents stay owned where
-//! stock refuses to generate at all). Payload
-//! fidelity is the point: a `%ghost` symlink (the
-//! update-alternatives shape) stays a ghost symlink with
-//! its recorded target, never the 0-byte regular file
-//! stock `mkbaselibs` creates, carried payload keeps its
-//! file-flag and verify metadata exactly (`%config`
-//! variants, `%doc`, `%license`, `%readme`, `%verify` in
-//! positive and not-bit-inverted form, caps included --
-//! stock renders either of missingok/noreplace as both
-//! and drops the caps bit, silent metadata changes this
-//! generation deliberately does not replicate; flag or
-//! verify bits with no exact directive rendering refuse
-//! naming the path instead of dropping as stock does),
-//! carried payload keeps its owner and group exactly as
-//! stock renders them and hardlinked payload stays one
-//! hardlink group, and file lang metadata carries where
-//! stock drops FILELANGS silently -- a deliberate
-//! divergence from that silent drop, like file
-//! capabilities; an owner or lang value carrying spec
-//! syntax and a hardlink group carrying a %ghost member
-//! refuse naming the shape, and pkgconfig `.pc` files
-//! under the library directories are carried. Anything outside
-//! the modelled core refuses at init naming it, instead of
-//! silently building without the baselibs packages stock
-//! would create. Where stock generation creates nothing —
-//! no naming config, a blocked package, or no target for
-//! any architecture the package can build for — the request
-//! is accepted as the no-op it is.
+//! Generation produces packages only for a built package a
+//! `baselibs.conf` at the sources root or recipe directory
+//! names, when its architecture has a baselibs target. Each
+//! location judges independently. Naming narrows by `arch`,
+//! `targettype`, and `targetarch` prefixes stripped once each
+//! in that order; `block!` suppresses its package, and a
+//! `block!` in a regex section that could match refuses.
+//! The modelled core is a named built package (not a
+//! debuginfo/debugsource variant, noarch, or conditional/
+//! macro arch) for exactly one `32bit`/`64bit` target.
+//! Dependency, scriptlet, `autoreqprov`, filter, placement,
+//! and `targetname` directives shape the generated package
+//! as stock shapes it; placeholders substitute at planning
+//! and generation. Deliberate divergences from stock silent
+//! drops: `suggests` carries, `postun` lands in `%postun`,
+//! pre-section directives carry to every package, narrowed
+//! bare naming generates, file lang and capabilities carry,
+//! and payload metadata (flags, verify bits, owner, group,
+//! hardlinks, ghost symlinks) keeps exactly, refusing what
+//! has no exact rendering. Payload carries under the stock
+//! global filter and local rules, `*bin*-config` scripts
+//! relocate to the configdir, and a generated-path collision
+//! refuses. Anything outside the modelled core refuses at
+//! init naming it; where stock creates nothing, the request
+//! is the no-op it is.
 
 use std::path::{Path, PathBuf};
 
@@ -678,89 +581,29 @@ fn conf_generation(
     Ok(generated)
 }
 
-/// The in-root generation step script: for each package
-/// after the topdir argument -- `source-rpm generated-name
-/// target-arch target-type autoreqprov dependency-count
-/// dependency-lines... scriptlet-count
-/// scriptlet-lines... prefix configdir legacy-version
-/// rule-count rule-lines...`, the lines planning resolved
-/// from the local config directives -- derive the baselibs
-/// package from the built source package. Dependency,
-/// scriptlet, and rule lines carry
-/// `<version>`/`<release>`/`<evr>` placeholders the script
-/// substitutes from the built package; a line carrying
-/// `%` or a newline, an unknown dependency tag or rule,
-/// or a malformed count refuses. Library payload paths
-/// are carried at the same paths as stock's global filter
-/// carries them (under the prefix when one is set, with
-/// local `baselib` rules adding, removing, moving, and
-/// symlinking payload and local `config` rules selecting
-/// relocated config payload in stock phase order),
-/// `*bin*-config` scripts relocate to the configdir,
-/// parent directories are `%dir` 0755 root minus
-/// filesystem-owned ones and minus the prefix and its
-/// ancestors; a
-/// `%ghost`
-/// symlink is recreated as a symlink with its recorded
-/// target (never a 0-byte regular file); carried payload
-/// keeps its file-flag and verify metadata exactly
-/// (`%config` variants, `%doc`, `%license`, `%readme`,
-/// `%verify` positive and not-bit-inverted, caps
-/// included), and flag or verify bits with no exact
-/// directive rendering, an owner or lang value carrying
-/// spec syntax, a hardlink group carrying a %ghost
-/// member, and paths carrying whitespace or `%`
-/// refuse naming the path, and a pipe or newline in any
-/// file-list field or a noncanonical path component
-/// (dot, parent, or empty) refuses naming the record
-/// before extraction or selection can silently skip,
-/// misread, or escape with the payload. Extraction checks
-/// the archive producer and the extractor independently.
-/// The generated spec carries the source preamble stock
-/// `mkbaselibs` carries (distribution, vendor, packager,
-/// and the disturl stamp as a macro define) and disables
-/// install-post processing as stock's generated spec
-/// does, so root brp scripts do not reprocess the
-/// already-built payload. Every `Prefixes` entry carries
-/// exactly (stock carries the first only, silently
-/// dropping the rest), a GIF/XPM icon carries exactly
-/// (stock queries only the legacy ICON tag, which it
-/// emits as spec text, and drops the GIF/XPM tags
-/// rpmbuild writes; a legacy ICON tag or two icon tags
-/// at once refuse), and file capabilities carry on the
-/// payload file (stock never queries FILECAPS, silently
-/// dropping them; capabilities on a `%ghost` payload
-/// refuse). A relative, trailing-slash, or otherwise
-/// unmodelled prefix and a non-hex icon payload refuse
-/// naming the shape. Carried payload keeps its
-/// owner and group exactly as stock renders them and
-/// hardlinked payload stays one hardlink group; file
-/// lang metadata carries where stock drops FILELANGS
-/// silently, a deliberate divergence from that silent
-/// drop. Absent optional metadata (epoch,
-/// group, url, distribution, vendor, packager, disturl)
-/// omits,
-/// absent required metadata (name, version, release,
-/// license, summary) refuses naming the tag instead of
-/// generating literal `(none)`, and an absent description
-/// is an empty `%description` body. Interpolated lines print
-/// through `printf`, never `echo`: POSIX echo backslash
-/// handling is unspecified, and a dash `sh` would expand a
-/// literal `\n` in a tag into an injected spec line.
-/// The source changelog is carried into the generated
-/// package, as stock `mkbaselibs` copies it, with each
-/// entry dated by the UTC date of its recorded time:
-/// rpm stores changelog dates at noon UTC, so a
-/// noon-UTC entry time round-trips exactly and any
-/// other time re-stores as noon UTC on the same UTC
-/// date, where stock's localtime rendering shifts the
-/// date a day east of UTC. An unmodelled changelog
-/// record (unparsable date, control or separator
-/// characters in a field, a text line that would
-/// reparse as a new entry) refuses naming it instead
-/// of dropping or mangling the entry. Tools are
-/// the root's own `rpm`, `rpm2cpio`, `cpio`, `awk`, and
-/// `rpmbuild`.
+/// The in-root generation step script. Arguments after the
+/// topdir name each package's source rpm, generated name,
+/// target, and planning-resolved dependency, scriptlet, and
+/// rule lines; `<version>`/`<release>`/`<evr>` placeholders
+/// substitute from the built package. A line carrying `%` or
+/// a newline, an unknown tag or rule, or a malformed count
+/// refuses. Payload carries as stock's global filter and
+/// local rules carry it, `*bin*-config` scripts relocate to
+/// the configdir, parent directories are `%dir` 0755 root
+/// minus filesystem-owned ones, and ghost symlinks, file
+/// flags, verify bits, owner, group, hardlinks, lang, caps,
+/// every `Prefixes` entry, and GIF/XPM icons keep exactly;
+/// what has no exact rendering, or carries spec syntax,
+/// whitespace, `%`, a pipe, or a noncanonical path component,
+/// refuses naming it. Extraction checks producer and
+/// extractor independently. The generated spec carries the
+/// stock preamble and disables install-post processing.
+/// Absent optional metadata omits; absent required metadata
+/// refuses instead of generating `(none)`. Interpolated
+/// lines print through `printf`, never `echo`. The changelog
+/// carries with UTC entry dates; an unmodelled record
+/// refuses. Tools are the root's own `rpm`, `rpm2cpio`,
+/// `cpio`, `awk`, and `rpmbuild`.
 pub const BASELIBS_GENERATION_SCRIPT: &str = r#"set -e
 topdir=$1; shift
 while [ $# -gt 0 ]; do

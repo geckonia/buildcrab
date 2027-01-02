@@ -1,117 +1,40 @@
 //! Concrete file deployment for the service loop.
 //!
-//! [`FileStateStore`] persists [`ServiceState`] as one JSON file,
-//! [`DirectoryWorkerTransport`] exchanges assignment and outcome
-//! files through a directory tree, [`WorkerDirectory`] is the
-//! worker side of that tree, and [`ServiceDriver`] runs a
-//! [`ServiceLoop`] on a cadence with an injected clock and sleeper.
-//! Together they are the runnable deployment the decision core
-//! leaves to the caller: one scheduler process owns one state file
-//! and one transport root, workers read assignment files and drop
-//! outcome files, and the publish hook executes a publish decision
-//! before the driver confirms it with
-//! [`ServiceLoop::mark_published`].
+//! [`FileStateStore`] persists [`ServiceState`] as one JSON
+//! file, [`DirectoryWorkerTransport`] exchanges assignment and
+//! outcome files through a directory tree, [`WorkerDirectory`]
+//! is the worker side, and [`ServiceDriver`] runs a
+//! [`ServiceLoop`] on a cadence. One scheduler process owns
+//! one state file and one transport root; the publish hook
+//! executes a publish decision before the driver confirms it
+//! with [`ServiceLoop::mark_published`].
 //!
-//! Directory layout under the transport root:
+//! Layout: `assignments/` holds one durable file per delivery,
+//! named by a digest of job, worker, and attempt, so redelivery
+//! is idempotent and a different file at that name refuses.
+//! `outcomes/` is intake: workers place `*.json` reports
+//! atomically, polling delivers parseable reports within caps
+//! and acknowledges nothing, and a report deletes only on
+//! acknowledge after durable persistence, so a crash redelivers
+//! and judges `Duplicate`. `quarantine/` holds malformed
+//! outcome files with bytes preserved, recorded for the
+//! operator; a failed quarantine move neither discards
+//! parseable reports nor wedges intake.
 //!
-//! - `assignments/` — one durable file per assignment delivery,
-//!   written by the scheduler. The file name is a digest of the
-//!   job, worker, and attempt, so a redelivery of the same
-//!   assignment lands on the same file with the same bytes and is
-//!   idempotent; a different or malformed file at that name is
-//!   refused, never overwritten. A worker reads these files (see
-//!   [`WorkerDirectory::assignments`]) and treats a repeated job
-//!   and attempt as the same assignment, per the service-loop
-//!   protocol contract. The file stays until the outcome for that
-//!   job, worker, and attempt is acknowledged, when the transport
-//!   prunes it, or until the worker removes it after reporting
-//!   the outcome.
-//! - `outcomes/` — outcome intake. A worker reports by placing a
-//!   `*.json` file holding one [`OutcomeReport`] here, atomically
-//!   (write a temporary file in the same directory, then rename),
-//!   which [`WorkerDirectory::report_outcome`] does with a digest
-//!   file name over job, worker, attempt, and outcome: an exact
-//!   retry collapses onto the same file, while a conflicting
-//!   report for the same attempt is a second file the loop judges
-//!   `Failed` first. Foreign writers may use any `*.json` name;
-//!   only `*.json` files are intake, anything else is ignored.
-//!   Polling delivers parseable reports — at most 1024 intake
-//!   files and 16 MiB of intake bytes per poll, in file-name
-//!   order, the remainder deferred to the next poll with the cap
-//!   refusal recorded in
-//!   [`DirectoryWorkerTransport::intake_refusal`] — and
-//!   acknowledges nothing; a report file is deleted only by
-//!   [`WorkerTransport::acknowledge_outcomes`], which the loop
-//!   calls after the intake judgement is durably persisted, so an
-//!   unacknowledged report redelivers after a crash and judges
-//!   `Duplicate` against the recorded history.
-//! - `quarantine/` — malformed outcome files (unparsable, unknown
-//!   fields, oversized, unreadable, a symbolic link, or not a
-//!   regular file) are moved here with
-//!   their bytes preserved instead of being delivered or dropped,
-//!   and recorded in [`DirectoryWorkerTransport::quarantined`] for
-//!   the operator. A quarantine move that fails does not discard
-//!   the poll's parseable reports or wedge intake: the failure
-//!   is recorded in
-//!   [`DirectoryWorkerTransport::quarantine_failures`], the
-//!   malformed file stays for the next poll to retry, and the
-//!   parseable reports deliver. A directory sync that fails
-//!   after the quarantine rename has landed is not a failed
-//!   move: the file is quarantined, and the durability failure
-//!   is recorded separately in
-//!   [`DirectoryWorkerTransport::durability_failures`]. A
-//!   parseable report the loop refuses (unknown job, wrong worker, conflicting replay) is
-//!   not malformed: it is delivered, judged, and acknowledged
-//!   like any other.
-//!
-//! Durability: every file this module publishes is written to a
-//! private temporary file with an unpredictable name in the
-//! destination directory, fsynced, renamed over the destination,
-//! and the directory is fsynced, so a crash leaves either the
-//! previous file whole or the new file whole, never a torn mix.
-//! Creating a directory fsyncs its parent. Deletions and
-//! quarantine moves fsync the affected directories before
-//! returning. A sync that fails after its rename, write,
-//! creation, or deletion has landed is a typed
-//! [`DeploymentError::Durability`] failure, never corruption
-//! or a failed operation: quarantine records it in
-//! [`DirectoryWorkerTransport::durability_failures`], other
-//! operations return it, and an idempotent retry converges.
-//! Opening a transport sweeps temporary files older
-//! than an hour from its directories, so a crashed writer's
-//! leavings do not accumulate; a fresh temporary file is an
-//! in-flight write and is left alone.
-//!
-//! The transport directories are shared with workers, so no
-//! path is trusted from a metadata check alone: every file is
-//! opened once — non-blocking and without following a final
-//! symbolic link on Unix and Windows — judged
-//! regular and within its size bound on the opened handle, and
-//! read or synced through that handle, so a FIFO can neither
-//! hang a poll nor a swapped-in link redirect a read or a sync.
-//! Deletions and quarantine renames first verify, where the
-//! platform exposes it, that the path still names the judged
-//! file's device and inode. Directory components above the
-//! final one remain the operator's custody: the root may be a
-//! link the operator placed, and its subdirectories are refused
-//! as links at every layout check. Directory fsync
-//! uses a directory handle on Unix and on Windows
-//! (`FILE_FLAG_BACKUP_SEMANTICS`); the state file is mode `0600`
-//! on Unix, and a state parent directory this module creates is
-//! mode `0700`. Transport directories and files follow the
-//! process umask and existing directory permissions are never
-//! changed, because workers may run as another user: the operator
-//! pre-creates shared directories with the group or ACL the
-//! deployment needs. Job and worker names never become path
-//! components — file names are hex digests — so names carrying
-//! `/`, `:`, or other platform-illegal characters are safe on
-//! Unix and Windows alike.
-//!
-//! One scheduler process per state file and transport root: the
-//! atomic replace keeps the stored state whole even if that rule
-//! is broken, but concurrent loops would lose each other's
-//! updates, and no lock file is taken because a stale lock after
-//! a crash would brick the restart the state file exists for.
+//! Every published file writes to a private temp file in the
+//! destination directory, fsyncs, renames, and fsyncs the
+//! directory, so a crash leaves a whole file, never a torn mix.
+//! A sync failing after its operation landed is a typed
+//! [`DeploymentError::Durability`] failure, never corruption.
+//! Opening a transport sweeps temp files older than an hour.
+//! No shared path is trusted from metadata alone: files open
+//! once, non-blocking, without following a final symlink,
+//! judge on the opened handle, and deletions verify device
+//! and inode where exposed. Job and worker names never become
+//! path components. The state file is mode `0600` on Unix;
+//! transport permissions follow the operator's pre-created
+//! directories. No lock file is taken: concurrent loops would
+//! lose updates, but a stale lock would brick restart.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};

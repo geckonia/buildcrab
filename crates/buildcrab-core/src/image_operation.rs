@@ -3195,75 +3195,33 @@ fn retar_pinned(archive: &Path, epoch: u64, owner: Option<(u32, u32)>) -> Result
 //
 // Pin-or-refuse internal pinning for the offline kiwi
 // archive types (docker, oci, wsl, appx, tbz) under a
-// judged epoch. Every archive shape the pin models
-// rewrites deterministically; every shape it does not
-// model refuses by name with the original bytes
-// standing. Nothing pins as found under the profile:
-// a recorded skip would publish unpinned bytes beside
-// a reproducible claim.
+// judged epoch. Every modelled shape rewrites
+// deterministically; every unmodelled shape refuses by
+// name with the original bytes standing. Nothing pins as
+// found under the profile.
 //
 // Judgements declared here:
-// - Root/layer tar member order is filesystem order
-//   and stays; whiteout and hardlink semantics ride
-//   it. Member mtimes clamp to the epoch (older
-//   package timestamps are declared content and
-//   stay), owner uid/gid and modes (setuid/sticky
-//   included) are content and stay, uname/gname pin
-//   empty because a name lookup can leak the build
-//   host's passwd database. PAX mtime/atime/ctime
-//   clamp the same way, PAX uname/gname and comment
-//   drop, every other PAX record (xattrs, sparse,
-//   path) and every entry type (symlink, hardlink,
-//   device, fifo, sparse) carries verbatim through a
-//   raw header rewrite.
-// - Image config `created`, history `created`, the
-//   `org.opencontainers.image.created` label and
-//   descriptor annotation pin at the epoch exactly.
-//   Layer diff_ids, config/manifest digests, blob
-//   names, and descriptor sizes recompute over the
-//   pinned bytes; a digest or diff_id that does not
-//   match the bytes it names refuses instead of
-//   being silently re-pointed.
-// - Zip (appx/wsl) member order is not semantic and
-//   sorts bytewise; DOS timestamps and the UT/NTFS
-//   extra fields pin at the epoch, other extra
-//   fields and comments drop, external attributes
-//   and the stored/deflate choice stay, deflate
-//   recompresses at a fixed level. A nested root
-//   archive member (tar, tar.gz, tbz) pins through
-//   the same root pin, a plain gzip/bzip2 member
-//   judges its inner payload the same way (a root
-//   tar inside pins, an unmodelled archive inside
-//   refuses); a nested archive under an unmodelled
-//   compression (zip, xz, zstd, cab, lz4 and kin, by
-//   name or by content magic) refuses, as does a
-//   signed appx shape, because pinning would
-//   invalidate the signature.
-// - Legacy docker members judge whole: a layer
-//   `json` pins every modelled timestamp field and
-//   refuses an unmodelled timestamp string, `VERSION`
-//   carries only its declared version text, and
-//   `repositories` is a judged tag map. A duplicate
-//   JSON key in a canonicalised document refuses
-//   instead of collapsing silently. Travelling
-//   checksum records (sums records and sidecars in
-//   every modelled spelling, chains naming another
-//   record included) regenerate over the pinned
-//   bytes in their modelled shape; an unmodelled
-//   checksum algorithm naming the archive, a
-//   signature over the archive or over a regenerated
-//   record, and an archive-name variant beside the
-//   modelled archive refuse. Record naming judges
-//   through the one shared shape every pin uses.
-// - gzip headers pin mtime at the epoch with no
-//   filename at a fixed level; bzip2 recompresses
-//   at a fixed level (the format carries no stamp).
-// - A top-level special or hardlinked file, and a
-//   symlinked, non-regular, or hardlinked archive,
-//   refuse by name; an archive-variant or record
-//   shape refuses as a symlink or a directory the
-//   same as a regular file. A plain top-level
-//   symlink pins its own mtime without following it.
+// - Root/layer tar member order stays; mtimes clamp to the
+//   epoch, uid/gid and modes stay, uname/gname pin empty,
+//   PAX stamps clamp and names drop, every other PAX record
+//   and entry type carries verbatim through a raw rewrite.
+// - Image config, history, label, and annotation `created`
+//   stamps pin at the epoch; diff_ids, digests, blob names,
+//   and descriptor sizes recompute, and a digest naming
+//   other bytes refuses.
+// - Zip members sort bytewise; DOS and UT/NTFS timestamps
+//   pin, other extras and comments drop, attributes and
+//   compression choice stay. A nested root archive pins
+//   through the same pin; an unmodelled nested compression
+//   or signed appx shape refuses.
+// - Legacy docker members judge whole, duplicate JSON keys
+//   refuse, and travelling checksum records regenerate in
+//   their modelled shape; an unmodelled checksum, a
+//   signature, or an archive-name variant refuses.
+// - gzip headers pin at the epoch; bzip2 recompresses at a
+//   fixed level. A special or hardlinked top-level file
+//   and a symlinked, non-regular, or hardlinked archive
+//   refuse; a plain top-level symlink pins its own mtime.
 
 /// Epoch ceiling the internal formats carry exactly:
 /// 2100-01-01T00:00:00Z, the profile ceiling.

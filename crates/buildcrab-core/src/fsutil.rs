@@ -534,13 +534,38 @@ pub fn read_text_capped(path: &Path, cap: u64, what: &str) -> Result<String, Str
     })
 }
 
+/// One mount from `/proc/self/mountinfo`: its mount and
+/// parent mount ids, mount point, and super options. The
+/// ids name the mount tree itself, so a caller can tell
+/// the submounts a recursive bind imported from a covered
+/// mount that merely shares their path prefix.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub struct MountInfoEntry {
+    pub id: u32,
+    pub parent_id: u32,
+    pub mountpoint: PathBuf,
+    pub super_options: String,
+}
+
 /// Mount points and super options from `/proc/self/mountinfo`
-/// text: `(mountpoint, super_options)` per line, octal
-/// escapes in the mountpoint decoded. A malformed line is an
-/// error, not a dropped mount: the callers prove a negative
-/// (no mount inside the root, no hidepid) from this list.
+/// text: `(mountpoint, super_options)` per line. A malformed
+/// line is an error, not a dropped mount: the callers prove
+/// a negative (no mount inside the root, no hidepid) from
+/// this list.
 #[cfg(target_os = "linux")]
 pub fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
+    Ok(mountinfo_mounts(text)?
+        .into_iter()
+        .map(|entry| (entry.mountpoint, entry.super_options))
+        .collect())
+}
+
+/// Mounts from `/proc/self/mountinfo` text with their mount
+/// and parent ids, octal escapes in the mountpoint decoded.
+/// A malformed line is an error, not a dropped mount.
+#[cfg(target_os = "linux")]
+pub fn mountinfo_mounts(text: &str) -> Result<Vec<MountInfoEntry>, String> {
     let mut entries = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -558,10 +583,12 @@ pub fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
         if left_fields.len() < 6 || right_fields.len() < 3 {
             return Err(malformed());
         }
-        entries.push((
-            PathBuf::from(unescape_mountinfo(left_fields[4])),
-            right_fields[2].to_owned(),
-        ));
+        entries.push(MountInfoEntry {
+            id: left_fields[0].parse().map_err(|_| malformed())?,
+            parent_id: left_fields[1].parse().map_err(|_| malformed())?,
+            mountpoint: PathBuf::from(unescape_mountinfo(left_fields[4])),
+            super_options: right_fields[2].to_owned(),
+        });
     }
     Ok(entries)
 }

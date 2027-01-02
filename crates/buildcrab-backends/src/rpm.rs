@@ -116,6 +116,7 @@ pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbui
 pub use macro_families::MacroFamilyInputs;
 #[cfg(feature = "rpm")]
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
+#[cfg(feature = "rpm")]
 pub use spec::{
     SpecInput, SpecPackage, SpecSummary, parse_spec, parse_spec_for_arch,
     parse_spec_with_macro_inputs,

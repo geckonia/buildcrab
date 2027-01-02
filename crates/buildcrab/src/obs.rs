@@ -5138,11 +5138,6 @@ fn signal_tied(proc: ProcId) -> Result<(), String> {
     }
 }
 
-/// Mount points and super options from `/proc/self/mountinfo`
-/// text: `(mountpoint, super_options)` per line, octal
-/// escapes in the mountpoint decoded. A malformed line is an
-/// error, not a dropped mount: the callers prove a negative
-/// (no mount inside the root, no hidepid) from this list.
 /// The hidepid setting of the `/proc` mount this process
 /// sees (the last such mount wins), as `(hidepid, gid
 /// exception)`. No `/proc` mount listed, or a hidepid/gid

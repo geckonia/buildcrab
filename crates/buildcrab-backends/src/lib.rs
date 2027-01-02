@@ -24,14 +24,23 @@
 //! stay engine-root (apk: declaration-less).
 //! Rpm is engine-root only. See
 //! `docs/backends-deb-arch-apk.md`.
+//!
+//! One feature per backend, all on by default; a
+//! consumer that only stamps OBS buildconfig settings
+//! and a converted `.changes` changelog onto a contract
+//! request links `default-features = false` with the
+//! `obs-conversion` feature instead, and carries no
+//! backend parser dependencies and no dispatch surface.
 
 #[cfg(feature = "apk")]
 pub mod apk;
 #[cfg(feature = "arch")]
 pub mod arch;
+#[cfg(feature = "dispatch")]
 pub(crate) mod bwrap_shim;
 #[cfg(feature = "deb")]
 pub mod deb;
+#[cfg(feature = "dispatch")]
 pub mod dispatch;
 #[cfg(feature = "docker")]
 pub mod docker;
@@ -39,6 +48,7 @@ pub mod docker;
 pub mod docker_containerinfo;
 #[cfg(feature = "flatpak")]
 pub mod flatpak;
+#[cfg(feature = "dispatch")]
 pub(crate) mod json;
 #[cfg(feature = "kiwi")]
 pub mod kiwi;
@@ -46,7 +56,7 @@ pub mod kiwi;
 pub mod preinstallimage;
 #[cfg(feature = "productcompose")]
 pub mod productcompose;
-#[cfg(feature = "rpm")]
+#[cfg(any(feature = "rpm", feature = "obs-conversion"))]
 pub mod rpm;
 
 #[cfg(feature = "apk")]
@@ -79,9 +89,35 @@ pub use buildcrab_core::engine::ENGINE_VERSION;
 /// arches)])`. Surface tests read this table instead of
 /// branching per backend. A backend absent from the
 /// table reports no entries.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "rpm",
+        feature = "deb",
+        feature = "arch",
+        feature = "apk",
+        feature = "flatpak",
+        feature = "docker",
+        feature = "kiwi",
+        feature = "productcompose",
+        feature = "preinstallimage"
+    )
+))]
 pub(crate) type ClaimedRow = (&'static str, Option<&'static str>, &'static [&'static str]);
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "rpm",
+        feature = "deb",
+        feature = "arch",
+        feature = "apk",
+        feature = "flatpak",
+        feature = "docker",
+        feature = "kiwi",
+        feature = "productcompose",
+        feature = "preinstallimage"
+    )
+))]
 pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
     ("apk", &[("alpine", Some("3.20"), &["x86_64"])]),
     ("arch", &[("archlinux", None, &["x86_64"])]),
@@ -110,96 +146,175 @@ pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
 
 use std::collections::BTreeMap;
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 use std::collections::HashSet;
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 use std::path::Component;
-use std::path::{Path, PathBuf};
+#[cfg(any(
+    feature = "obs-conversion",
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+use std::path::Path;
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+use std::path::PathBuf;
 
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 use buildcrab_core::artifacts::ArtifactSpec;
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 use buildcrab_core::backend::{BackendError, BuildCommand, staged_dependencies};
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 use buildcrab_core::backend::{BuildPlan, Declaration, InputSource, recipe_inside_sources};
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 use buildcrab_core::contract::BuildRequest;
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 use buildcrab_core::contract::{ExecutionMode, RootPreparation};
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 use buildcrab_core::install::StepOp;
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 use buildcrab_core::install::{InstallPhase, Step};
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 use buildcrab_core::runner::RunAs;
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 use buildcrab_core::runner::{PosixPath, StepText};
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Engine host arch in RPM spelling: Rust target names
 /// and RPM arches differ even natively (a little-endian
 /// powerpc64 engine is the ppc64le host, a big-endian
@@ -212,6 +327,17 @@ fn rpm_host_arch(host: &str) -> &str {
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Whether installing a `target` root on a `host` engine
 /// needs rpm's `--ignorearch`: any foreign-arch root, as
 /// stock init_buildsystem passes it under binfmt. The
@@ -227,6 +353,17 @@ pub(crate) fn ignorearch_needed(host: &str, target: &str) -> bool {
         && !matches!((host, target), ("x86_64" | "x86", "i586" | "i686"))
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Install steps for a resolved rpm closure staged under
 /// `deps/`: stock obs-build unpacks the preinstall set, then
 /// installs every cumulated package in one dependency-ordered
@@ -348,15 +485,26 @@ pub(crate) fn rpm_closure_install_steps(
 /// reproducible step environment.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) enum ZeroEpoch {
     /// The backend profile at epoch zero, like any other
@@ -373,15 +521,26 @@ pub(crate) enum ZeroEpoch {
 /// and the backend's zero-epoch rule. Profile refusal
 /// surfaces as unsupported, naming the profile error.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn reproducible_step_env(
     epoch: Option<u64>,
@@ -413,7 +572,17 @@ pub(crate) fn reproducible_step_env(
 /// resolving outside the destination, device/fifo
 /// members), duplicates, and stripped special modes.
 /// Paths are root-relative.
-#[cfg(any(test, feature = "apk", feature = "arch", feature = "flatpak"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn tar_extract_step(
     id: String,
     phase: InstallPhase,
@@ -451,7 +620,17 @@ pub(crate) fn tar_extract_step(
 /// summaries, so package summaries travelling to either
 /// refuse instead of dropping; no other stock recipe
 /// writes the sidecar.
-#[cfg(any(test, feature = "docker", feature = "kiwi"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
     "metadata",
     "release",
@@ -483,7 +662,17 @@ pub(crate) const CONTAINER_REQUEST_FIELDS: &[&str] = &[
 /// instead of dropping, and
 /// a field outside this list refuses at init through the
 /// shared field validation, never dropped.
-#[cfg(any(test, feature = "productcompose"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) const IMAGE_EPOCH_REQUEST_FIELDS: &[&str] = &[
     "metadata",
     "release",
@@ -499,7 +688,17 @@ pub(crate) const IMAGE_EPOCH_REQUEST_FIELDS: &[&str] = &[
 /// parallelism for their tools, so `jobs` refuses there by
 /// name through the shared field validation instead of
 /// being silently ignored.
-#[cfg(any(test, feature = "preinstallimage"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) const PREINSTALLIMAGE_REQUEST_FIELDS: &[&str] = &[
     "metadata",
     "release",
@@ -516,7 +715,17 @@ pub(crate) const PREINSTALLIMAGE_REQUEST_FIELDS: &[&str] = &[
 /// summaries). A marker resolving outside the staged
 /// sources refuses instead of being followed: only its
 /// existence is judged, never outside content.
-#[cfg(any(test, feature = "docker", feature = "kiwi"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn package_summaries_enabled(
     request: &BuildRequest,
     label: &str,
@@ -538,11 +747,26 @@ pub(crate) fn package_summaries_enabled(
 /// Dependency flags the rpm-closure image backends
 /// honour, shared with the rpm backend's closure shape.
 #[cfg(any(
-    test,
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
     feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
     &["preinstall", "noinstall", "runscripts", "vminstall"];
@@ -556,11 +780,26 @@ pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
 /// (rpm, deb, arch, apk, flatpak) refuse a differing
 /// host_arch in [`validate_metadata`] instead.
 #[cfg(any(
-    test,
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
     feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
     if !matches!(label, "docker" | "kiwi") && request.sbom().is_some() {
@@ -584,11 +823,26 @@ pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result
 /// rest refuse naming the key), and the init judgement
 /// re-checked so plan and init cannot drift.
 #[cfg(any(
-    test,
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
     feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn validate_image_plan(
     request: &BuildRequest,
@@ -607,10 +861,26 @@ pub(crate) fn validate_image_plan(
 /// rpm closure, stamping the backend's judged epoch on
 /// the install steps (see [`rpm_closure_install_steps`]).
 #[cfg(any(
-    test,
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn rpm_install_plan(
     request: &BuildRequest,
@@ -622,11 +892,26 @@ pub(crate) fn rpm_install_plan(
 
 /// Artifact spec under the layout other directory.
 #[cfg(any(
-    test,
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
     feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn other_artifact_spec(
     request: &BuildRequest,
@@ -643,10 +928,26 @@ pub(crate) fn other_artifact_spec(
 /// drop/conflict forms), no whitespace or control. The
 /// refused value is never echoed.
 #[cfg(any(
-    test,
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn validate_bare_name(what: &str, name: &str) -> Result<(), BackendError> {
     if name.is_empty()
@@ -663,6 +964,17 @@ pub(crate) fn validate_bare_name(what: &str, name: &str) -> Result<(), BackendEr
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Recipe path resolved against the source tree.
 pub(crate) fn recipe_path(request: &BuildRequest) -> PathBuf {
     if request.recipe().is_absolute() {
@@ -672,6 +984,17 @@ pub(crate) fn recipe_path(request: &BuildRequest) -> PathBuf {
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Host directory beside the recipe: where stock looks
 /// for recipe-side files such as the modulemd sidecar.
 /// Lexical only -- no containment resolution -- so a
@@ -685,6 +1008,17 @@ pub(crate) fn host_recipe_dir(request: &BuildRequest) -> PathBuf {
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// The modulemd sidecar stock would stamp from `dir`, by
 /// name: non-empty `_modulemd.yml`, `_modulemd.yaml`, or
 /// `_modulemd.pst`, later names winning (stock `test -s`
@@ -713,15 +1047,26 @@ pub(crate) fn chosen_modulemd_sidecar(dir: &Path) -> Option<&'static str> {
 /// nothing is read, so the refusal holds at init before
 /// any root is touched and leaks no sidecar content.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn refuse_modulemd_sidecar(
     request: &BuildRequest,
@@ -733,7 +1078,17 @@ pub(crate) fn refuse_modulemd_sidecar(
 /// [`refuse_modulemd_sidecar`] for a backend whose stock
 /// sidecar directory is not the recipe parent (deb: the
 /// source root above `debian/control`).
-#[cfg(any(test, feature = "deb"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn refuse_modulemd_sidecar_in(dir: &Path, label: &str) -> Result<(), BackendError> {
     match chosen_modulemd_sidecar(dir) {
         Some(name) => Err(BackendError::Unsupported(format!(
@@ -746,6 +1101,17 @@ pub(crate) fn refuse_modulemd_sidecar_in(dir: &Path, label: &str) -> Result<(), 
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Recipe-text bound for every backend recipe and the
 /// recipe-adjacent text a backend judges whole (control,
 /// series, baselibs config, generated changelog): a file
@@ -756,9 +1122,31 @@ pub(crate) const MAX_RECIPE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Bound for `_scmsync.obsinfo`: the file carries one
 /// `mtime:` line among a few identity lines, so a file
 /// past this refuses naming the bound.
-#[cfg(any(test, feature = "docker", feature = "kiwi"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 const MAX_SCM_OBSINFO_BYTES: usize = 64 * 1024;
 
+#[cfg(any(
+    feature = "obs-conversion",
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Why opening a judged regular file refused, for the
 /// caller to name in its own error shape.
 pub(crate) enum OpenRegularError {
@@ -766,6 +1154,18 @@ pub(crate) enum OpenRegularError {
     NotRegular,
 }
 
+#[cfg(any(
+    feature = "obs-conversion",
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Why a bounded read refused, for the caller to name in
 /// its own error shape.
 pub(crate) enum BoundedReadError {
@@ -774,6 +1174,18 @@ pub(crate) enum BoundedReadError {
     OverBound,
 }
 
+#[cfg(any(
+    feature = "obs-conversion",
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 impl From<OpenRegularError> for BoundedReadError {
     fn from(error: OpenRegularError) -> Self {
         match error {
@@ -783,6 +1195,18 @@ impl From<OpenRegularError> for BoundedReadError {
     }
 }
 
+#[cfg(any(
+    feature = "obs-conversion",
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Open `path` for reading and judge the descriptor
 /// regular before returning it: on unix the open is
 /// non-blocking, so a FIFO or device swapped in for the
@@ -818,6 +1242,18 @@ pub(crate) fn open_regular(
     Ok(file)
 }
 
+#[cfg(any(
+    feature = "obs-conversion",
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Read `path` whole, at most `bound` bytes, through
 /// [`open_regular`]: a non-regular swap refuses at the
 /// open, and growth under the read still refuses at the
@@ -843,7 +1279,17 @@ pub(crate) fn read_bounded(
 /// Read one recipe-adjacent text file whole inside
 /// [`MAX_RECIPE_TEXT_BYTES`], refusing past the bound
 /// naming `what` and the bound.
-#[cfg(any(test, feature = "deb", feature = "flatpak"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn read_bounded_text(path: &Path, what: &str) -> Result<String, BackendError> {
     let bytes = read_bounded(path, MAX_RECIPE_TEXT_BYTES, false).map_err(|error| {
         BackendError::InvalidRecipe(match error {
@@ -863,6 +1309,7 @@ pub(crate) fn read_bounded_text(path: &Path, what: &str) -> Result<String, Backe
     })
 }
 
+#[cfg(feature = "obs-conversion")]
 /// Stock `changelog2spec` `.changes` selection
 /// (`map_changes`): the file the converter reads for a
 /// recipe stem among the `.changes` names beside it.
@@ -927,6 +1374,7 @@ pub(crate) fn select_changes_file(stem: &str, candidates: &[String]) -> Option<S
     by_key.get(remaining[0]).map(|name| (*name).clone())
 }
 
+#[cfg(feature = "obs-conversion")]
 /// A Debian package name: at least two characters, starting
 /// lowercase alphanumeric, then lowercase alphanumeric or
 /// `+`, `-`, `.`. Shared with the `.changes` converter.
@@ -940,6 +1388,7 @@ pub(crate) fn valid_package_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
 }
 
+#[cfg(feature = "obs-conversion")]
 pub(crate) fn parse_debian_version(version: &str) -> Option<debversion::Version> {
     let parsed = version.parse::<debversion::Version>().ok()?;
     let modelled = parsed
@@ -952,6 +1401,7 @@ pub(crate) fn parse_debian_version(version: &str) -> Option<debversion::Version>
     modelled.then_some(parsed)
 }
 
+#[cfg(feature = "obs-conversion")]
 /// Whether `version` is a modelled Debian version, by the
 /// same narrowed `debversion` judging declaration uses.
 /// Shared with the `.changes` converter.
@@ -960,28 +1410,44 @@ pub(crate) fn valid_debian_version(version: &str) -> bool {
 }
 
 #[cfg(any(
-    test,
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
     feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn read_recipe(request: &BuildRequest) -> Result<String, BackendError> {
     let path = recipe_inside_sources(request)?;
     read_bounded_text(&path, "recipe")
 }
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 /// Expanded-node bound for one YAML recipe, counted
 /// through anchor/alias expansion: an alias-amplified
 /// recipe refuses at the bound instead of exhausting
 /// memory in the materialised value.
 const MAX_YAML_NODES: usize = 100_000;
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 /// Nesting bound for one YAML recipe, counted through
 /// alias expansion, so recursive walks over the parsed
 /// value stay bounded too.
 const MAX_YAML_DEPTH: usize = 64;
 
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 /// Judge a YAML recipe against the byte, expanded-node,
 /// and depth bounds before the backend materialises it.
 /// The counting pass discards values as it walks, so
@@ -1022,6 +1488,7 @@ pub(crate) fn judge_yaml_bounds(text: &str, what: &str) -> Result<(), BackendErr
     }
 }
 
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 /// Counting seed for [`judge_yaml_bounds`]: one node per
 /// scalar, sequence, mapping, and tagged value, keys
 /// included, depth through nesting and alias expansion.
@@ -1032,6 +1499,7 @@ struct YamlBudgetSeed {
     depth: usize,
 }
 
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 impl YamlBudgetSeed {
     fn child(&self) -> Self {
         Self {
@@ -1042,6 +1510,7 @@ impl YamlBudgetSeed {
     }
 }
 
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 impl<'de> serde::de::DeserializeSeed<'de> for YamlBudgetSeed {
     type Value = ();
 
@@ -1063,10 +1532,12 @@ impl<'de> serde::de::DeserializeSeed<'de> for YamlBudgetSeed {
     }
 }
 
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 struct YamlBudgetVisitor {
     seed: YamlBudgetSeed,
 }
 
+#[cfg(any(feature = "rpm", feature = "flatpak", feature = "productcompose"))]
 impl<'de> serde::de::Visitor<'de> for YamlBudgetVisitor {
     type Value = ();
 
@@ -1132,6 +1603,12 @@ impl<'de> serde::de::Visitor<'de> for YamlBudgetVisitor {
     }
 }
 
+#[cfg(any(
+    feature = "arch",
+    feature = "rpm",
+    feature = "flatpak",
+    feature = "productcompose"
+))]
 /// Validate a URL a recipe declares for host-side
 /// materialization: the core contract validation (absolute,
 /// host present, no credentials, percent triplets) plus the
@@ -1173,14 +1650,26 @@ pub(crate) fn validate_declared_source_url(
 /// the key. A setting the plan cannot honour is never dropped
 /// unverified, whether or not the engine already checked it.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn validate_distro_settings(
     request: &BuildRequest,
@@ -1196,6 +1685,17 @@ pub(crate) fn validate_distro_settings(
     Ok(())
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Scheduler metadata the package backends (rpm, deb,
 /// arch, apk, flatpak) accept: package, disturl,
 /// incarnation, buildtime and vcs are recorded identity
@@ -1226,6 +1726,17 @@ pub(crate) fn validate_metadata(request: &BuildRequest) -> Result<(), BackendErr
     Ok(())
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// The OBS package identity for package-scoped buildflags:
 /// the package the caller named (`--obs-package` / request
 /// metadata), else the package the scheduler stamped into
@@ -1248,6 +1759,17 @@ pub fn package_identity<'a>(package: Option<&'a str>, disturl: Option<&'a str>) 
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// What a backend honours beyond the scheduler/publisher
 /// buildflags every backend passes. The rpm backend
 /// honours changelog timestamps, `useccache` through the
@@ -1319,6 +1841,17 @@ pub struct BuildflagPolicy {
     pub productcompose_buildoption_modelled: bool,
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 impl BuildflagPolicy {
     /// The rpm backend's honoured set.
     pub const fn rpm() -> Self {
@@ -1415,6 +1948,17 @@ impl BuildflagPolicy {
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// The request facts buildflag validation judges against.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BuildflagContext<'a> {
@@ -1429,6 +1973,17 @@ pub struct BuildflagContext<'a> {
     pub changelog_present: bool,
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// The package named by a `package[:flavor]` buildflag
 /// value, when every segment is nonempty; empty segments
 /// are malformed. Bare-flag behaviour differs per flag and
@@ -1439,6 +1994,17 @@ fn package_flavor_package(value: &str) -> Option<&str> {
     (!package.is_empty() && segments.all(|segment| !segment.is_empty())).then_some(package)
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// One `dockerarg:NAME=value` value judged whole, at
 /// the shape stock passes: `build-recipe-docker`
 /// forwards any kv matching `[a-zA-Z0-9_]*=*` (first
@@ -1471,7 +2037,17 @@ pub(crate) fn parse_dockerarg(value: &str) -> Option<(&str, &str)> {
 /// buildflags are the shared validator's judgement, not
 /// stamps. A malformed dockerarg refuses naming the
 /// flag, never echoing its value.
-#[cfg(any(test, feature = "docker"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn docker_build_args(values: &[String]) -> Result<Vec<String>, BackendError> {
     let refuse = || {
         BackendError::Unsupported(
@@ -1496,6 +2072,17 @@ pub(crate) fn docker_build_args(values: &[String]) -> Result<Vec<String>, Backen
     Ok(stamps)
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// The judged `container-timestamp:VALUE` buildflag the
 /// stock docker and kiwi container recipes consume: a
 /// numeric epoch, `source_date_epoch` (the build
@@ -1520,10 +2107,32 @@ pub enum ContainerTimestamp {
     Epoch(u64),
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// 2100-01-01 UTC, the plausible-epoch ceiling the
 /// request `source_date_epoch` field judges against.
 const CONTAINER_TIMESTAMP_CEILING: u64 = 4_102_444_800;
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 fn parse_container_timestamp(value: Option<&str>) -> Option<ContainerTimestamp> {
     match value {
         Some("source_date_epoch") => Some(ContainerTimestamp::SourceDateEpoch),
@@ -1537,6 +2146,17 @@ fn parse_container_timestamp(value: Option<&str>) -> Option<ContainerTimestamp> 
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// The judged container timestamp the request's
 /// `buildflags` distro setting carries, if any, with
 /// the whole setting validated under `policy` first so
@@ -1572,7 +2192,17 @@ pub fn container_timestamp_flag(
 /// `mtime:` line verbatim and warns-and-continues when
 /// the file is absent; a missing file, a missing or
 /// repeated mtime, and a malformed epoch refuse here.
-#[cfg(any(test, feature = "docker", feature = "kiwi"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn scm_timestamp(request: &BuildRequest) -> Result<u64, BackendError> {
     let refuse = |why: &str| {
         BackendError::Unsupported(format!(
@@ -1628,6 +2258,17 @@ pub(crate) fn scm_timestamp(request: &BuildRequest) -> Result<u64, BackendError>
     mtime.ok_or_else(|| refuse("_scmsync.obsinfo carries no mtime line"))
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Buildflags the plan honours, shared by every backend
 /// and the OBS adapter: scheduler/publisher-decided flags
 /// (already reflected in the dispatch, the resolved
@@ -1946,6 +2587,17 @@ pub fn validate_buildflags(
     Ok(())
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// The modelled scheduler release: the concrete counter
 /// shape OBS substitutes for `<CI_CNT>.<B_CNT>` — digit
 /// segments joined by single dots. Anything else (a
@@ -1971,6 +2623,17 @@ pub fn validate_scheduler_release(release: Option<&str>, label: &str) -> Result<
     }
 }
 
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 /// Whether a concrete release matches a buildconfig Release
 /// template: `<CI_CNT>`/`<B_CNT>` placeholders consume digit
 /// runs, every other character is literal. Any other
@@ -2004,7 +2667,17 @@ pub(crate) fn release_template_matches(template: &str, release: &str) -> bool {
     }
 }
 
-#[cfg(any(test, feature = "apk", feature = "arch", feature = "deb"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn validate_request(request: &BuildRequest) -> Result<(), BackendError> {
     buildcrab_core::backend::validate_request_shape(request)
 }
@@ -2012,7 +2685,17 @@ pub(crate) fn validate_request(request: &BuildRequest) -> Result<(), BackendErro
 /// Declaration names are unique: a repeated field, package, or
 /// input name is ambiguous (first-wins lookups would silently
 /// drop the rest), so it is refused naming the duplicate.
-#[cfg(any(test, feature = "arch", feature = "deb"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn check_unique(
     seen: &mut HashSet<String>,
     what: &str,
@@ -2030,7 +2713,17 @@ pub(crate) fn check_unique(
 /// glob-shaped (leading `-`, any of `*?[]{}` — the core
 /// artifact-glob syntax): declared names are materialized
 /// host-side and reach argv and artifact lists.
-#[cfg(any(test, feature = "arch", feature = "deb"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn validate_bare_filename(what: &str, name: &str) -> Result<(), BackendError> {
     if name.is_empty()
         || name.contains('/')
@@ -2048,10 +2741,25 @@ pub(crate) fn validate_bare_filename(what: &str, name: &str) -> Result<(), Backe
 }
 
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
     feature = "preinstallimage"
 ))]
 pub(crate) fn validate_recipe_name(
@@ -2065,13 +2773,26 @@ pub(crate) fn validate_recipe_name(
 /// the engine stages the source tree under the layout sources
 /// directory, so build steps work there.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
     feature = "docker",
     feature = "kiwi",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn staged_recipe_dir(request: &BuildRequest) -> PathBuf {
     let sources = request.root_layout().sources();
@@ -2105,7 +2826,17 @@ pub(crate) fn staged_recipe_dir(request: &BuildRequest) -> PathBuf {
 /// executor runs the operation in the engine process,
 /// and the command carries only the operation name as
 /// typed argv for plan display.
-#[cfg(any(test, feature = "docker", feature = "kiwi", feature = "productcompose"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn operation_step(
     id: &str,
     operation: buildcrab_core::image_operation::ImageOperation,
@@ -2117,7 +2848,17 @@ pub(crate) fn operation_step(
 /// engine logic stays in the engine process, while
 /// the operation's external tools spawn as that
 /// identity and its published files belong to it.
-#[cfg(any(test, feature = "docker", feature = "kiwi"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn operation_step_as(
     id: &str,
     operation: buildcrab_core::image_operation::ImageOperation,
@@ -2140,15 +2881,26 @@ pub(crate) fn operation_step_as(
 /// explicitly as `/` instead of refusing through the
 /// component-clean path judgement.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "docker",
+    feature = "arch",
+    feature = "apk",
     feature = "flatpak",
+    feature = "docker",
     feature = "kiwi",
-    feature = "preinstallimage",
-    feature = "productcompose"
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixPath, BackendError> {
     if directory.as_os_str().is_empty() || directory.as_os_str() == "." {
@@ -2165,11 +2917,26 @@ pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixP
 /// Init validation judges provider-only refusals only then; a
 /// plan in that mode re-checks through the same helpers.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "flatpak"
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn provider_mode_requested(request: &BuildRequest) -> bool {
     request.execution_mode() == Some(ExecutionMode::ProviderOwnsRoot)
@@ -2197,11 +2964,26 @@ pub(crate) fn provider_mode_requested(request: &BuildRequest) -> bool {
 /// than init are engine-root preparation and refuse naming
 /// the field.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "flatpak"
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn provider_local_packages(
     request: &BuildRequest,
@@ -2283,7 +3065,17 @@ pub(crate) fn provider_local_packages(
 /// provider-owns-root mode: the engine stages no materialized
 /// file beside the recipe, and the wrapper is never left to
 /// fetch the declared URL itself.
-#[cfg(any(test, feature = "arch", feature = "deb", feature = "flatpak"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn provider_declaration_check(
     declaration: &Declaration,
     label: &str,
@@ -2304,13 +3096,33 @@ pub(crate) fn provider_declaration_check(
 /// Root-relative path argument for a wrapper step: the
 /// executor resolves it against the root as the step sees it,
 /// never the host layout root.
-#[cfg(any(test, feature = "arch", feature = "deb", feature = "flatpak"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn provider_root_arg(path: &Path) -> Result<StepText, BackendError> {
     Ok(StepText::root_path(workdir(path)?))
 }
 
 /// `--flag=<root-relative path>` wrapper argument.
-#[cfg(any(test, feature = "deb"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn provider_root_option(flag: &str, path: &Path) -> Result<StepText, BackendError> {
     Ok(StepText::literal_then_root_path(
         format!("{flag}="),
@@ -2323,11 +3135,26 @@ pub(crate) fn provider_root_option(flag: &str, path: &Path) -> Result<StepText, 
 /// plan creates its own artifact/build directories before the
 /// wrapper runs; root preparation itself stays the wrapper's.
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "flatpak"
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn provider_dirs_step(directories: &[PathBuf]) -> Result<Step, BackendError> {
     let mut args = vec![StepText::literal("-p")];
@@ -2341,7 +3168,17 @@ pub(crate) fn provider_dirs_step(directories: &[PathBuf]) -> Result<Step, Backen
 }
 
 /// Artifact spec under a layout directory.
-#[cfg(any(test, feature = "arch", feature = "deb"))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
 pub(crate) fn provider_spec(
     directory: &Path,
     kind: &str,
@@ -2360,11 +3197,26 @@ pub(crate) fn provider_spec(
 /// directories (the engine skips all three in this mode, so
 /// carrying them would silently drop them).
 #[cfg(any(
-    test,
-    feature = "apk",
-    feature = "arch",
+    feature = "rpm",
     feature = "deb",
-    feature = "flatpak"
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
+))]
+#[cfg(any(
+    feature = "rpm",
+    feature = "deb",
+    feature = "arch",
+    feature = "apk",
+    feature = "flatpak",
+    feature = "docker",
+    feature = "kiwi",
+    feature = "productcompose",
+    feature = "preinstallimage"
 ))]
 pub(crate) fn provider_plan(
     declaration: Declaration,
@@ -2378,7 +3230,20 @@ pub(crate) fn provider_plan(
     Ok(plan)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "rpm",
+        feature = "deb",
+        feature = "arch",
+        feature = "apk",
+        feature = "flatpak",
+        feature = "docker",
+        feature = "kiwi",
+        feature = "productcompose",
+        feature = "preinstallimage"
+    )
+))]
 pub(crate) fn test_root() -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(r"C:\build\root")
@@ -2390,12 +3255,38 @@ pub(crate) fn test_root() -> PathBuf {
 /// Engine-side bind source for recording executor tests. This
 /// is not the host layout root: `build_invocation` requires a
 /// leading `/` on every platform, including Windows.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "rpm",
+        feature = "deb",
+        feature = "arch",
+        feature = "apk",
+        feature = "flatpak",
+        feature = "docker",
+        feature = "kiwi",
+        feature = "productcompose",
+        feature = "preinstallimage"
+    )
+))]
 pub(crate) fn test_engine_root() -> PathBuf {
     PathBuf::from("/srv/root")
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "rpm",
+        feature = "deb",
+        feature = "arch",
+        feature = "apk",
+        feature = "flatpak",
+        feature = "docker",
+        feature = "kiwi",
+        feature = "productcompose",
+        feature = "preinstallimage"
+    )
+))]
 pub(crate) fn test_request(
     recipe: &str,
     sources: PathBuf,
@@ -2422,7 +3313,20 @@ pub(crate) fn test_request(
 /// apk, rpm, and flatpak with a resolved pair (its pinned
 /// installation-directory environment) refuse in their own
 /// tests.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "rpm",
+        feature = "deb",
+        feature = "arch",
+        feature = "apk",
+        feature = "flatpak",
+        feature = "docker",
+        feature = "kiwi",
+        feature = "productcompose",
+        feature = "preinstallimage"
+    )
+))]
 pub(crate) fn run_steps_under_expansion_unsafe_mount(
     steps: &[buildcrab_core::install::Step],
     mount: &str,
@@ -2469,7 +3373,10 @@ pub(crate) fn run_steps_under_expansion_unsafe_mount(
     recording.0.lock().unwrap().clone()
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "rpm", feature = "flatpak", feature = "productcompose")
+))]
 mod tests {
     use super::*;
     use buildcrab_core::backend::validate_dependency_flags;

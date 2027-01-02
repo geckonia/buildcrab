@@ -68,6 +68,14 @@ jobs:
           extra-test-args: "-p buildcrab --features dev-validate,e2e-live --bin dev-validate --bin e2e-live"
           bench-args: "--locked --workspace --no-run"
           gen-bin: buildcrab-gen
+      # The slim OBS conversion surface a consumer links
+      # with default-features = false: clippy and tests on
+      # that feature set alone, so the conversion cannot
+      # silently regrow a backend parser dependency.
+      - name: Check the slim obs-conversion surface
+        run: |
+          cargo clippy --locked -p buildcrab-backends --no-default-features --features obs-conversion --all-targets -- -D warnings
+          cargo test --locked -p buildcrab-backends --no-default-features --features obs-conversion
       # rust-deny and assets-drift run as steps here instead of
       # their own jobs. !cancelled() keeps both reporting when
       # an earlier leg fails; the rust-checks cache above is

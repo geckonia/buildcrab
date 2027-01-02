@@ -27,25 +27,42 @@ default = [
 # carries none of the other backends' parser trees
 # (alpm/tree-sitter for arch, deb822 for deb, roxmltree
 # for kiwi); the standalone binary takes the default.
-rpm = ["dep:debversion"]
-deb = ["dep:cpio", "dep:deb822-lossless", "dep:debversion"]
+# Every backend feature also carries the dispatch
+# surface an embedder self-executes (clap definition,
+# JSON verdict, bwrap shim descriptor handling).
+# `obs-conversion` is the conversion surface alone
+# (buildconfig parsing and settings, `.changes`
+# conversion): a consumer that stamps settings and a
+# changelog for a contract request links it with
+# default-features = false and carries no backend
+# parser dependencies and no dispatch surface.
+obs-conversion = ["dep:debversion"]
+# The engine dispatch surface an embedder self-executes
+# (clap definition, JSON verdict, bwrap shim descriptor
+# handling). Every backend feature enables it; alone it
+# carries no backend.
+dispatch = ["dep:clap", "dep:serde", "dep:serde_json", "dep:nix", "dep:rustix"]
+rpm = ["obs-conversion", "dep:regex", "dep:rpm-spec", "dep:serde", "dep:url", "dep:yaml_serde", "dispatch"]
+deb = ["obs-conversion", "dep:cpio", "dep:deb822-lossless", "dispatch"]
 arch = [
     "dep:alpm-srcinfo",
     "dep:alpm-types",
     "dep:alpm-types-srcinfo",
     "dep:tree-sitter",
     "dep:tree-sitter-bash",
+    "dep:url",
+    "dispatch",
 ]
-apk = []
-flatpak = []
-docker = []
-kiwi = ["dep:roxmltree"]
-productcompose = []
-preinstallimage = []
+apk = ["dispatch"]
+flatpak = ["dep:serde", "dep:url", "dep:yaml_serde", "dispatch"]
+docker = ["dispatch"]
+kiwi = ["dep:roxmltree", "dispatch"]
+productcompose = ["dep:serde", "dep:url", "dep:yaml_serde", "dispatch"]
+preinstallimage = ["dispatch"]
 # Harness-only corpus auxiliary macro judgement, forwarded
 # by the binary crate's obs-harness feature. Never a
 # default: a shipped consumer judges no harness data.
-obs-harness = []
+obs-harness = ["obs-conversion"]
 
 [dependencies]
 buildcrab-core = { version = "0.1.2", path = "../buildcrab-core" }
@@ -53,7 +70,7 @@ buildcrab-core = { version = "0.1.2", path = "../buildcrab-core" }
 # completions) lives with the dispatch it describes, so an
 # embedder self-executing the engine and the standalone
 # binary render the same surface.
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"] , optional = true }
 alpm-srcinfo = { version = "0.7", optional = true }
 alpm-types = { version = "0.14", optional = true }
 # alpm-srcinfo 0.7 still depends on alpm-types 0.13; the alias names
@@ -65,22 +82,22 @@ deb822-lossless = { version = "0.5", default-features = false, optional = true }
 debversion = { version = "0.5", default-features = false, optional = true }
 opensuse-source-validator.workspace = true
 opensuse-spec-model.workspace = true
-regex = "1"
-rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] }
+regex = { version = "1", optional = true }
+rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] , optional = true }
 roxmltree = { version = "0.21", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"] , optional = true }
+serde_json = { version = "1", optional = true }
 tree-sitter = { version = "0.27", optional = true }
 tree-sitter-bash = { version = "0.25", optional = true }
-url = "2.5"
-yaml_serde = "0.10"
+url = { version = "2.5", optional = true }
+yaml_serde = { version = "0.10", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # The bwrap shim descriptor handling (dispatch surface):
 # safe descriptor wrappers, unsafe_code is forbidden.
-rustix = { version = "1", features = ["fs"] }
-nix = { version = "0.32", default-features = false, features = ["fs", "user"] }
+rustix = { version = "1", features = ["fs"], optional = true }
+nix = { version = "0.32", default-features = false, features = ["fs", "user"], optional = true }
 
 [dev-dependencies]
 criterion = "0.8.2"
@@ -89,3 +106,16 @@ tempfile = "3"
 [[bench]]
 name = "spec_parse"
 harness = false
+required-features = ["rpm"]
+
+[[test]]
+name = "declaration"
+required-features = ["rpm"]
+
+[[test]]
+name = "dispatch"
+required-features = ["rpm"]
+
+[[test]]
+name = "obs_conversion"
+required-features = ["obs-conversion"]

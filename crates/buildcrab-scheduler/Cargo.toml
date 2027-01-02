@@ -5,11 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Scheduler and publisher decision core for buildcrab"
+description = "Scheduler and publisher decision core and service for buildcrab"
 publish = false
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "buildcrab-scheduler"
+path = "src/bin/buildcrab-scheduler/main.rs"
 
 [dependencies]
 opensuse-spec-model.workspace = true
@@ -21,9 +25,12 @@ pkcs8 = "0.11"
 zeroize = "1"
 getrandom = "0.4"
 sha2 = "0.11"
+clap = { version = "4", features = ["derive"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+signal-hook = "0.3"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]

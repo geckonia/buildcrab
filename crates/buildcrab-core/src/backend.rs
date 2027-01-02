@@ -775,8 +775,17 @@ pub fn validate_dependency_flags(
         ];
         for (flag, set) in flags {
             if set && !supported.contains(&flag) {
+                // Sysroot is a deliberate refusal, not a missing
+                // flag: the contract carries it so a cross
+                // closure refuses by name instead of installing
+                // target packages into the native root.
+                let detail = if flag == "sysroot" {
+                    ": installing into a separate sysroot is not modelled"
+                } else {
+                    ""
+                };
                 return Err(BackendError::Unsupported(format!(
-                    "dependency {:?} sets {flag}, which this backend does not support",
+                    "dependency {:?} sets {flag}, which this backend does not support{detail}",
                     dependency.name()
                 )));
             }
@@ -1672,6 +1681,35 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains("noinstall"), "{error}");
         }
+    }
+
+    #[test]
+    fn sysroot_dependency_refuses_by_name() {
+        use crate::contract::DependencyRef;
+        let req = request()
+            .with_dependencies(
+                [DependencyRef::new("glibc").unwrap().with_sysroot(true)]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+        let error = validate_dependency_flags(
+            &req,
+            &[
+                "preinstall",
+                "runscripts",
+                "noinstall",
+                "vminstall",
+                "installonly",
+            ],
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("sysroot"), "{message}");
+        assert!(
+            message.contains("separate sysroot is not modelled"),
+            "{message}"
+        );
     }
 
     #[test]

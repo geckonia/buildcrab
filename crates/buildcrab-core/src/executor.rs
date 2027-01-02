@@ -3350,17 +3350,21 @@ fn remount_flags(
 
 /// One mount in a bind tree, identified by mount id
 /// and mount point, with its measured flags (`None`
-/// for an unreadable mount).
+/// for an unreadable mount). `top` marks the mount on
+/// the bind target itself, as opposed to a submount
+/// below it.
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 struct MeasuredMount {
     id: u32,
     mountpoint: PathBuf,
+    top: bool,
     actual: Option<rustix::fs::StatVfsMountFlags>,
 }
 
 /// The mount tree rooted at `target` in mountinfo
-/// `text` as `(mount id, mount point)` pairs, deepest
+/// `text` as `(mount id, mount point, is top)` triples,
+/// deepest
 /// first: the mount on `target` itself and, for a
 /// recursive bind, every descendant mount by parent
 /// id. Parent ids name the tree the bind imported, so
@@ -3375,7 +3379,7 @@ struct MeasuredMount {
 /// be measured through its path, so the tree cannot
 /// be verified whole.
 #[cfg(target_os = "linux")]
-fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, PathBuf)>> {
+fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, PathBuf, bool)>> {
     let entries = crate::fsutil::mountinfo_mounts(text).ok()?;
     let mut ids = std::collections::BTreeSet::new();
     if entries.iter().any(|entry| !ids.insert(entry.id)) {
@@ -3386,6 +3390,7 @@ fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, Pa
     if tops.next().is_some() {
         return None;
     }
+    let top_id = top.id;
     let mut tree = vec![top];
     if recursive {
         let mut seen: std::collections::BTreeSet<u32> = [top.id].into_iter().collect();
@@ -3403,15 +3408,15 @@ fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, Pa
             }
         }
     }
-    let mut points: Vec<(u32, PathBuf)> = tree
+    let mut points: Vec<(u32, PathBuf, bool)> = tree
         .into_iter()
-        .map(|entry| (entry.id, entry.mountpoint.clone()))
+        .map(|entry| (entry.id, entry.mountpoint.clone(), entry.id == top_id))
         .collect();
-    points.sort_by_key(|(_, mountpoint)| std::cmp::Reverse(mountpoint.components().count()));
+    points.sort_by_key(|(_, mountpoint, _)| std::cmp::Reverse(mountpoint.components().count()));
     let mut seen = std::collections::BTreeSet::new();
     if points
         .iter()
-        .any(|(_, mountpoint)| !seen.insert(mountpoint))
+        .any(|(_, mountpoint, _)| !seen.insert(mountpoint))
     {
         return None;
     }
@@ -3427,31 +3432,40 @@ fn mount_tree(text: &str, target: &Path, recursive: bool) -> Option<Vec<(u32, Pa
 /// should be never passes on its parent mount's
 /// flags. `None` when the tree cannot be enumerated.
 #[cfg(target_os = "linux")]
-fn bind_mount_tree(target: &Path, recursive: bool) -> Option<Vec<(u32, PathBuf)>> {
+fn bind_mount_tree(target: &Path, recursive: bool) -> Option<Vec<(u32, PathBuf, bool)>> {
     let target = target.canonicalize().ok()?;
     let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     mount_tree(&text, &target, recursive)
 }
 
 /// Whether a mount carrying `actual` satisfies
-/// `required`: every required flag present, or the
-/// runtime's masked-mount shape. A masked submount
-/// (a read-only, nosuid bind hiding a path such as
+/// `required`: every required flag present, or, for
+/// a submount below the bind target, the runtime's
+/// masked-mount shape. A masked submount (a
+/// read-only, nosuid bind hiding a path such as
 /// `/proc/kcore`) carries no `nodev`/`noexec` and
 /// refuses remounting in the rootless shape; it
 /// hides its content, cannot be written, and cannot
 /// carry a setuid binary, so it stands as the
-/// runtime made it. A read-write or suid-allowed
-/// mount missing flags is never masked and must be
-/// remounted or refused.
+/// runtime made it. The top mount itself is never
+/// masked: it is the procfs, sysfs, or device node
+/// the step runs against, so a read-only, nosuid
+/// top mount missing `nodev` or `noexec` must be
+/// remounted or refused like any other mount
+/// missing flags, as must a read-write or
+/// suid-allowed submount.
 #[cfg(target_os = "linux")]
 fn mount_acceptable(
     actual: rustix::fs::StatVfsMountFlags,
     required: rustix::fs::StatVfsMountFlags,
+    top: bool,
 ) -> bool {
     use rustix::fs::StatVfsMountFlags;
     if actual.contains(required) {
         return true;
+    }
+    if top {
+        return false;
     }
     let masked = StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOSUID;
     let waivable = StatVfsMountFlags::NODEV | StatVfsMountFlags::NOEXEC;
@@ -3473,7 +3487,7 @@ fn unacceptable_mounts(
         .filter(|mount| {
             mount
                 .actual
-                .is_none_or(|actual| !mount_acceptable(actual, required))
+                .is_none_or(|actual| !mount_acceptable(actual, required, mount.top))
         })
         .map(|mount| mount.mountpoint.clone())
         .collect()
@@ -3484,13 +3498,18 @@ fn unacceptable_mounts(
 /// mount that appeared, vanished, or moved between
 /// measuring and re-measuring refuses instead of
 /// passing on whichever tree the second look found.
+/// The order mounts are listed in is not part of the
+/// shape; mount ids are unique within a measurement,
+/// so matching every mount by id, point, and top
+/// mark at equal length names the same tree.
 #[cfg(target_os = "linux")]
 fn mount_tree_unchanged(first: &[MeasuredMount], second: &[MeasuredMount]) -> bool {
     first.len() == second.len()
-        && first
-            .iter()
-            .zip(second)
-            .all(|(a, b)| a.id == b.id && a.mountpoint == b.mountpoint)
+        && first.iter().all(|a| {
+            second
+                .iter()
+                .any(|b| a.id == b.id && a.mountpoint == b.mountpoint && a.top == b.top)
+        })
 }
 
 /// Measure every mount in the bind tree on `target`
@@ -3500,11 +3519,12 @@ fn measure_mount_tree(target: &Path, recursive: bool) -> Option<Vec<MeasuredMoun
     Some(
         bind_mount_tree(target, recursive)?
             .into_iter()
-            .map(|(id, mountpoint)| {
+            .map(|(id, mountpoint, top)| {
                 let actual = rustix::fs::statvfs(&mountpoint).map(|vfs| vfs.f_flag).ok();
                 MeasuredMount {
                     id,
                     mountpoint,
+                    top,
                     actual,
                 }
             })
@@ -3520,7 +3540,9 @@ fn measure_mount_tree(target: &Path, recursive: bool) -> Option<Vec<MeasuredMoun
 /// the rootless container shape); each mount missing
 /// flags is remounted on its own, preserving the
 /// flags it already has; a masked read-only nosuid
-/// submount stands as the runtime made it. The same
+/// submount stands as the runtime made it, while
+/// the top mount carries every flag or refuses. The
+/// same
 /// tree is measured again. An unreadable mount, an
 /// unenumerable or changed tree, or flags still
 /// missing after remounting refuse as a failed
@@ -3558,7 +3580,7 @@ fn ensure_bind_flags(
     for (measured_mount, actual) in measured
         .iter()
         .filter_map(|mount| mount.actual.map(|actual| (mount, actual)))
-        .filter(|(_, actual)| !mount_acceptable(*actual, required))
+        .filter(|(mount, actual)| !mount_acceptable(*actual, required, mount.top))
     {
         mount(
             None::<&str>,
@@ -3663,9 +3685,11 @@ fn pseudo_fs_mounts(root: &Path) -> [PseudoFsMount; 2] {
 /// The bind carries the runtime's masked submounts
 /// with it, so the step sees no more of `/proc` or
 /// `/sys` than the container itself does, and it is
-/// accepted only once every mount in the imported
-/// tree is verified to carry the same restrictive
-/// flags. Any other refusal, a denied bind or
+/// accepted only once the top mount is verified to
+/// carry the same restrictive flags and every
+/// submount either carries them or stands as a
+/// masked read-only, nosuid mount. Any other
+/// refusal, a denied bind or
 /// remount, or unverifiable flags refuse instead of
 /// running without the mount.
 #[cfg(target_os = "linux")]
@@ -4865,6 +4889,7 @@ mod tests {
         let measured = |actual| MeasuredMount {
             id: 1,
             mountpoint: top.clone(),
+            top: true,
             actual,
         };
         let all = StatVfsMountFlags::RDONLY
@@ -4872,17 +4897,65 @@ mod tests {
             | StatVfsMountFlags::NODEV
             | StatVfsMountFlags::NOEXEC;
         assert!(unacceptable_mounts(&[measured(Some(all))], required).is_empty());
-        // Losing read-only or nosuid is never masked;
-        // losing only nodev or noexec on a read-only
-        // nosuid mount is the runtime's masked shape.
-        for dropped in [StatVfsMountFlags::RDONLY, StatVfsMountFlags::NOSUID] {
+        // The top mount is never masked: losing any
+        // one flag, nodev and noexec included, is
+        // unacceptable even in the read-only, nosuid
+        // shape a masked submount stands in.
+        for dropped in [
+            StatVfsMountFlags::RDONLY,
+            StatVfsMountFlags::NOSUID,
+            StatVfsMountFlags::NODEV,
+            StatVfsMountFlags::NOEXEC,
+        ] {
             assert_eq!(
                 unacceptable_mounts(&[measured(Some(all - dropped))], required),
                 vec![top.clone()]
             );
         }
-        for dropped in [StatVfsMountFlags::NODEV, StatVfsMountFlags::NOEXEC] {
-            assert!(unacceptable_mounts(&[measured(Some(all - dropped))], required).is_empty());
+        assert_eq!(
+            unacceptable_mounts(
+                &[measured(Some(
+                    StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOSUID
+                ))],
+                required
+            ),
+            vec![top.clone()]
+        );
+        // The same shape below the top is the masked
+        // submount and stands; losing read-only or
+        // nosuid below the top is never masked.
+        let submount = |actual| MeasuredMount {
+            id: 2,
+            mountpoint: PathBuf::from("/root/sys/firmware"),
+            top: false,
+            actual,
+        };
+        assert!(
+            unacceptable_mounts(
+                &[submount(Some(
+                    StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOSUID
+                ))],
+                required
+            )
+            .is_empty()
+        );
+        for dropped in [StatVfsMountFlags::RDONLY, StatVfsMountFlags::NOSUID] {
+            assert_eq!(
+                unacceptable_mounts(&[submount(Some(all - dropped))], required),
+                vec![PathBuf::from("/root/sys/firmware")]
+            );
+        }
+        // Every preserved flag remounts as itself, so
+        // no atime mode, sync, or mandlock is cleared
+        // or swapped for another flag.
+        for (mount_flag, vfs_flag) in [
+            (MsFlags::MS_NOATIME, StatVfsMountFlags::NOATIME),
+            (MsFlags::MS_NODIRATIME, StatVfsMountFlags::NODIRATIME),
+            (MsFlags::MS_RELATIME, StatVfsMountFlags::RELATIME),
+            (MsFlags::MS_SYNCHRONOUS, StatVfsMountFlags::SYNCHRONOUS),
+            (MsFlags::MS_MANDLOCK, StatVfsMountFlags::MANDLOCK),
+        ] {
+            assert_eq!(remount_flags(MsFlags::empty(), vfs_flag), mount_flag);
         }
         // An unreadable mount carries nothing.
         assert_eq!(
@@ -4947,8 +5020,8 @@ mod tests {
         assert_eq!(
             sys_points,
             [
-                (2, PathBuf::from("/root/sys/fs/cgroup")),
-                (1, PathBuf::from("/root/sys"))
+                (2, PathBuf::from("/root/sys/fs/cgroup"), false),
+                (1, PathBuf::from("/root/sys"), true)
             ]
         );
         // A non-recursive bind verifies its target
@@ -4956,7 +5029,7 @@ mod tests {
         // mount beside it.
         assert_eq!(
             mount_tree(text, Path::new("/root/sys"), false).unwrap(),
-            [(1, PathBuf::from("/root/sys"))]
+            [(1, PathBuf::from("/root/sys"), true)]
         );
         let sys_required = required_statvfs_flags(
             MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
@@ -4964,14 +5037,20 @@ mod tests {
         .unwrap();
         let restrictive =
             StatVfsMountFlags::NOSUID | StatVfsMountFlags::NODEV | StatVfsMountFlags::NOEXEC;
-        let measured = |id, mountpoint: &str, actual| MeasuredMount {
+        let measured = |id, mountpoint: &str, top, actual| MeasuredMount {
             id,
             mountpoint: PathBuf::from(mountpoint),
+            top,
             actual: Some(actual),
         };
         let sys_measured = [
-            measured(1, "/root/sys", restrictive | StatVfsMountFlags::RDONLY),
-            measured(2, "/root/sys/fs/cgroup", restrictive),
+            measured(
+                1,
+                "/root/sys",
+                true,
+                restrictive | StatVfsMountFlags::RDONLY,
+            ),
+            measured(2, "/root/sys/fs/cgroup", false, restrictive),
         ];
         assert_eq!(
             unacceptable_mounts(&sys_measured, sys_required),
@@ -4983,13 +5062,14 @@ mod tests {
         assert!(
             unacceptable_mounts(
                 &[
-                    measured(3, "/root/proc", restrictive),
+                    measured(3, "/root/proc", true, restrictive),
                     // The masked shape the runtime makes:
                     // read-only and nosuid, no nodev or
                     // noexec, and locked against remount.
                     measured(
                         4,
                         "/root/proc/kcore",
+                        false,
                         StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOSUID
                     ),
                 ],
@@ -5015,9 +5095,25 @@ mod tests {
         // a swapped mount id or a vanished mount is a
         // different tree, not a verified one.
         assert!(mount_tree_unchanged(&sys_measured, &sys_measured));
+        // Listing order is not tree shape.
+        let reordered = [
+            measured(2, "/root/sys/fs/cgroup", false, restrictive),
+            measured(
+                1,
+                "/root/sys",
+                true,
+                restrictive | StatVfsMountFlags::RDONLY,
+            ),
+        ];
+        assert!(mount_tree_unchanged(&sys_measured, &reordered));
         let swapped = [
-            measured(1, "/root/sys", restrictive | StatVfsMountFlags::RDONLY),
-            measured(9, "/root/sys/fs/cgroup", restrictive),
+            measured(
+                1,
+                "/root/sys",
+                true,
+                restrictive | StatVfsMountFlags::RDONLY,
+            ),
+            measured(9, "/root/sys/fs/cgroup", false, restrictive),
         ];
         assert!(!mount_tree_unchanged(&sys_measured, &swapped));
         assert!(!mount_tree_unchanged(&sys_measured, &sys_measured[..1]));

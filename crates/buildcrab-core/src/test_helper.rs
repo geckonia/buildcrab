@@ -29,6 +29,14 @@
 //! - a name containing `probe` prints pid, uid, gid, the
 //!   `Groups:` status line, `LD_PRELOAD` and its open
 //!   descriptors (`fds:` line);
+//! - a name containing `shell-record` prints its argv
+//!   and stdin, writes `fake-err` to stderr, and exits
+//!   7, for the shell contract's helper handoff;
+//! - a name containing `shell-sleep` sleeps, for the
+//!   shell timeout kill;
+//! - a name containing `shell-exec-refuse` writes a
+//!   spawn-kind refusal report and exits 125, for the
+//!   shell refusal-kind mapping;
 //! - a name containing `sbom` is a stand-in SBOM tool:
 //!   marker beside itself, JSON on stdout;
 //! - any other name appends its argv and the `MARKER`
@@ -208,6 +216,22 @@ fn run() -> std::io::Result<i32> {
         ])
         .expect("take supplementary groups for the drop probe");
     }
+    if mode.contains("shell-record") {
+        let mut stdin = String::new();
+        std::io::stdin().read_to_string(&mut stdin)?;
+        print!("argv:");
+        for arg in &args[1..] {
+            print!(" [{}]", arg.to_string_lossy());
+        }
+        println!();
+        print!("stdin:{stdin}");
+        eprintln!("fake-err");
+        return Ok(7);
+    }
+    if mode.contains("shell-sleep") {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return Ok(0);
+    }
     if mode.contains("launcher") {
         // <report> <env> <helper> <uid> <gid> -- <program>
         let arg = |index: usize| {
@@ -348,6 +372,10 @@ fn run() -> std::io::Result<i32> {
         .and_then(|arg| arg.to_str())
         .ok_or_else(|| std::io::Error::other("missing environment descriptor"))?;
 
+    if mode.contains("shell-exec-refuse") {
+        append_report(report_fd, b"spawn\tcannot exec the root shell: probe\n")?;
+        return Ok(125);
+    }
     if mode.contains("denial") {
         append_report(report_fd, &vec![b'x'; 200_000])?;
         return Ok(125);

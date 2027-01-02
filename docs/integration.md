@@ -13,15 +13,18 @@ One engine, two caller surfaces:
 
 - **geectl** (local): the engine is geectl re-executed inside its
   own container. The surface is a versioned JSON request/verdict
-  contract, specified below: `info <info.json>` and
-  `run <request.json> <verdict.json>` argv, verdict always written
-  when the verdict path is writable, exit 0 only on success. The
+  contract, specified below: `info <info.json>`,
+  `run <request.json> <verdict.json>`, and
+  `shell <request.json> <result.json>` argv, verdict/result
+  always written when the output path is writable, exit 0
+  only on success (for shell: only when the shell ran; its
+  exit code is result data). The
   standalone binary speaks the same argv, so recorded fixtures
   replay against either.
 - **bs_worker** (OBS): the standalone buildcrab binary with no
-  subcommand token. A first token of `info` or `run` is
-  reserved for the JSON surface; a recipe literally named
-  `info` or `run` builds after a bare `--` (`buildcrab -- run`),
+  subcommand token. A first token of `info`, `run`, or `shell`
+  is reserved for the JSON surface; a recipe literally named
+  one of those builds after a bare `--` (`buildcrab -- run`),
   which ends option parsing in the OBS parser. A repeated
   scalar OBS flag is stock GetOptions last-wins; combinations
   that would drop a setting refuse naming both flags. The surface stays byte-compatible with the

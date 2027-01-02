@@ -41,6 +41,14 @@ _arguments "${_arguments_options[@]}" : \
 ':verdict -- Path of the verdict JSON file to write:_files' \
 && ret=0
 ;;
+(shell)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+':request -- Path of the shell request JSON file to read:_files' \
+':result -- Path of the shell result JSON file to write:_files' \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -51,6 +59,7 @@ _buildcrab_commands() {
     local commands; commands=(
 'info:Write engine discovery JSON (version, contract range, backends, claimed entries) to a file' \
 'run:Run one build from a JSON request file and write the verdict JSON file. Exits 0 only on a success verdict' \
+'shell:Enter a prepared root from a JSON shell request file and write the shell result JSON file. Exits 0 only when the shell ran; its exit code is result data' \
     )
     _describe -t commands 'buildcrab commands' commands "$@"
 }
@@ -63,6 +72,11 @@ _buildcrab__subcmd__info_commands() {
 _buildcrab__subcmd__run_commands() {
     local commands; commands=()
     _describe -t commands 'buildcrab run commands' commands "$@"
+}
+(( $+functions[_buildcrab__subcmd__shell_commands] )) ||
+_buildcrab__subcmd__shell_commands() {
+    local commands; commands=()
+    _describe -t commands 'buildcrab shell commands' commands "$@"
 }
 
 if [ "$funcstack[1]" = "_buildcrab" ]; then

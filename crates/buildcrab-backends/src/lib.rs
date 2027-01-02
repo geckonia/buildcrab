@@ -58,6 +58,8 @@ pub mod preinstallimage;
 pub mod productcompose;
 #[cfg(any(feature = "rpm", feature = "obs-conversion"))]
 pub mod rpm;
+#[cfg(feature = "dispatch")]
+pub(crate) mod shell_json;
 
 #[cfg(feature = "apk")]
 pub use apk::ApkBackend;

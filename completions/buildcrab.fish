@@ -27,5 +27,7 @@ end
 complete -c buildcrab -n "__fish_buildcrab_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c buildcrab -n "__fish_buildcrab_needs_command" -f -a "info" -d 'Write engine discovery JSON (version, contract range, backends, claimed entries) to a file'
 complete -c buildcrab -n "__fish_buildcrab_needs_command" -f -a "run" -d 'Run one build from a JSON request file and write the verdict JSON file. Exits 0 only on a success verdict'
+complete -c buildcrab -n "__fish_buildcrab_needs_command" -f -a "shell" -d 'Enter a prepared root from a JSON shell request file and write the shell result JSON file. Exits 0 only when the shell ran; its exit code is result data'
 complete -c buildcrab -n "__fish_buildcrab_using_subcommand info" -s h -l help -d 'Print help'
 complete -c buildcrab -n "__fish_buildcrab_using_subcommand run" -s h -l help -d 'Print help'
+complete -c buildcrab -n "__fish_buildcrab_using_subcommand shell" -s h -l help -d 'Print help'

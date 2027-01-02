@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH buildcrab-shell 1  "buildcrab-shell 0.1.3" 
+.SH NAME
+buildcrab\-shell \- Enter a prepared root from a JSON shell request file and write the shell result JSON file. Exits 0 only when the shell ran; its exit code is result data
+.SH SYNOPSIS
+\fBbuildcrab shell\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIREQUEST\fR> <\fIRESULT\fR> 
+.SH DESCRIPTION
+Enter a prepared root from a JSON shell request file and write the shell result JSON file. Exits 0 only when the shell ran; its exit code is result data
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIREQUEST\fR>
+Path of the shell request JSON file to read
+.TP
+<\fIRESULT\fR>
+Path of the shell result JSON file to write
+.SH VERSION
+v0.1.3

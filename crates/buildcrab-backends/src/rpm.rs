@@ -2477,57 +2477,103 @@ fn check_build_arch(
 }
 
 #[cfg(feature = "rpm")]
-/// Expand exactly the modelled `%{name}` and `%{version}`
-/// segments in a declared source URL, from the summary's
-/// literal name (modelled flavor included) and version.
-/// Every other macro form -- other names, conditionals,
-/// shell/Lua, bare references, escaped percents, and a
-/// macro-bearing name or version -- fails closed; the value
-/// is never named in an error, as it may carry credentials.
-/// A percent-encoded octet stays literal URL text. The
-/// version check refuses any `%` outright: the scalar grammar
-/// permits macro segments in the tag, and a spliced `%2e`-style
-/// segment would otherwise pass as a literal percent triplet.
-fn expand_modelled_url_macros(summary: &SpecSummary, value: &str) -> Result<String, BackendError> {
+/// Expand exactly the modelled macro segments in a declared
+/// source value: `%{name}`/`%name` and `%{version}`/`%version`
+/// from the summary's literal name (modelled flavor included)
+/// and version, and `%{<define>}`/`%<define>` for every
+/// modelled literal define the summary carries (the perl
+/// `%{cpan_name}`/`%{cpan_version}` shape). Every other macro
+/// form -- unknown names, conditionals, shell/Lua, escaped
+/// percents, and a macro-bearing name or version -- fails
+/// closed; the value is never named in an error, as it may
+/// carry credentials. A percent-encoded octet stays literal
+/// URL text. The version check refuses any `%` outright: the
+/// scalar grammar permits macro segments in the tag, and a
+/// spliced `%2e`-style segment would otherwise pass as a
+/// literal percent triplet. A define value is already judged
+/// a literal by the modelled-define bound; it is rechecked
+/// here because the summary is public.
+fn expand_modelled_source_macros(
+    summary: &SpecSummary,
+    value: &str,
+) -> Result<String, BackendError> {
     let unsupported = || {
         BackendError::Unsupported(
-            "macro URL source input is not supported; only %{name} and %{version} expand"
+            "macro source input is not supported; only %{name}, %{version}, \
+             and modelled literal defines expand"
                 .to_owned(),
         )
+    };
+    let name_value = |summary: &SpecSummary| {
+        summary
+            .expanded_package_name(&summary.name)
+            .map_err(|_| unsupported())
+    };
+    let version_value = |summary: &SpecSummary| {
+        if summary.version.contains('%') {
+            return Err(unsupported());
+        }
+        spec::validate_literal_scalar("Version", &summary.version, spec::version_release_grammar())
+            .map_err(|_| unsupported())?;
+        Ok(summary.version.clone())
+    };
+    let define_value = |value: &str| {
+        spec::validate_flavor_literal(value).map_err(|_| unsupported())?;
+        Ok(value.to_owned())
     };
     let mut expanded = String::new();
     let mut rest = value;
     while let Some(index) = rest.find('%') {
         expanded.push_str(&rest[..index]);
         rest = &rest[index..];
-        if let Some(after) = rest.strip_prefix("%{name}") {
-            expanded.push_str(
-                &summary
-                    .expanded_package_name(&summary.name)
-                    .map_err(|_| unsupported())?,
-            );
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("%{version}") {
-            if summary.version.contains('%') {
+        // Braced segment `%{<ident>}`.
+        if let Some(after) = rest.strip_prefix("%{") {
+            let Some((ident, after)) = after.split_once('}') else {
+                return Err(unsupported());
+            };
+            if ident.is_empty() || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return Err(unsupported());
             }
-            spec::validate_literal_scalar(
-                "Version",
-                &summary.version,
-                spec::version_release_grammar(),
-            )
-            .map_err(|_| unsupported())?;
-            expanded.push_str(&summary.version);
+            let segment = match ident {
+                "name" => name_value(summary)?,
+                "version" => version_value(summary)?,
+                _ => match summary.defines.iter().find(|(name, _)| name == ident) {
+                    Some((_, value)) => define_value(value)?,
+                    None => return Err(unsupported()),
+                },
+            };
+            expanded.push_str(&segment);
             rest = after;
-        } else if rest.len() >= 3
+            continue;
+        }
+        // Percent-encoded octet: literal URL text.
+        if rest.len() >= 3
             && rest.as_bytes()[1].is_ascii_hexdigit()
             && rest.as_bytes()[2].is_ascii_hexdigit()
         {
             expanded.push_str(&rest[..3]);
             rest = &rest[3..];
-        } else {
+            continue;
+        }
+        // Bare segment `%<ident>`: the whole identifier is
+        // the macro name, so `%namesake` is not `%name`.
+        let ident_len = rest[1..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len() - 1);
+        if ident_len == 0 {
             return Err(unsupported());
         }
+        let ident = &rest[1..1 + ident_len];
+        let segment = match ident {
+            "name" => name_value(summary)?,
+            "version" => version_value(summary)?,
+            _ => match summary.defines.iter().find(|(name, _)| name == ident) {
+                Some((_, value)) => define_value(value)?,
+                None => return Err(unsupported()),
+            },
+        };
+        expanded.push_str(&segment);
+        rest = &rest[1 + ident_len..];
     }
     expanded.push_str(rest);
     Ok(expanded)
@@ -2554,7 +2600,7 @@ pub(crate) fn input_source(
         return Err(unsupported("invalid source input"));
     }
     if value.contains("://") {
-        let value = &expand_modelled_url_macros(summary, value)?;
+        let value = &expand_modelled_source_macros(summary, value)?;
         validate_declared_source_url("source", value, &["http", "https", "ftp"])?;
         let parsed =
             url::Url::parse(value).map_err(|_| unsupported("source URL does not parse"))?;
@@ -2567,16 +2613,19 @@ pub(crate) fn input_source(
         }
         return Ok(InputSource::Url(value.to_owned()));
     }
-    // Modelled %{name}/%{version} segments expand in a file
-    // input exactly as in a URL input: real specs name
-    // sources `%{name}.service`. Any other macro stays in
-    // the value and the checks below judge it.
+    // Modelled macro segments expand in a file input
+    // exactly as in a URL input: real specs name sources
+    // `%{name}.service` and `%name-%version.tar.xz`. A value
+    // carrying any unmodelled macro stays as declared and
+    // the checks below judge it, so its staging destination
+    // is the reported unresolved state, never a guess.
     let expanded;
-    let value = if value.contains("%{name}") || value.contains("%{version}") {
-        expanded = expand_modelled_url_macros(summary, value)?;
-        &expanded
-    } else {
-        value
+    let value = match expand_modelled_source_macros(summary, value) {
+        Ok(text) => {
+            expanded = text;
+            &expanded
+        }
+        Err(_) => value,
     };
     // A macro in any directory component could expand to a scheme,
     // an absolute path, or `..` and escape the source tree, so the
@@ -4620,6 +4669,78 @@ stray prose
     }
 
     #[test]
+    fn source_expands_modelled_defines_and_bare_macros() {
+        // The perl shape: literal defines before Name: expand
+        // in a Source URL exactly as they do in the package
+        // name, and the staged destination is the literal file.
+        let summary = parse_spec(
+            "%define cpan_name CGI\n%define cpan_version 4.71\nName: perl-%{cpan_name}\nVersion: %{cpan_version}\nRelease: 1\nSource0: https://example.invalid/%{cpan_name}-%{cpan_version}.tar.gz\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert!(
+            declaration.inputs.iter().any(|input| matches!(
+                &input.source,
+                InputSource::Url(url)
+                    if url == "https://example.invalid/CGI-4.71.tar.gz"
+            )),
+            "{:?}",
+            declaration.inputs
+        );
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        assert!(
+            plan.entries.iter().any(|entry| entry
+                .destination
+                .as_ref()
+                .is_some_and(|path| path.ends_with("CGI-4.71.tar.gz"))),
+            "{:?}",
+            plan.entries
+        );
+        // The mfoc shape: bare %name/%version in a file source
+        // expand and stage literally, as does a bare define.
+        let summary = parse_spec(
+            "%define upstream demo\nName: mfoc\nVersion: 1.7\nRelease: 1\nSource: %name-%version.tar.xz\nSource1: %upstream-%version.tar.gz\n",
+        )
+        .unwrap();
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        let destinations: Vec<String> = plan
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .destination
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+            })
+            .collect();
+        assert!(
+            destinations
+                .iter()
+                .any(|path| path.ends_with("mfoc-1.7.tar.xz")),
+            "{destinations:?}"
+        );
+        assert!(
+            destinations
+                .iter()
+                .any(|path| path.ends_with("demo-1.7.tar.gz")),
+            "{destinations:?}"
+        );
+        // An unmodelled define (repeated definition) and an
+        // unknown bare macro still fail closed in a URL.
+        for spec in [
+            "%define cpan_name CGI\n%define cpan_name Other\nName: perl-CGI\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{cpan_name}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%other/demo.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%namesake.tar.gz\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            assert!(
+                RpmBackend::new().declaration(&request(), &summary).is_err(),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
     fn macro_url_expands_modelled_name_and_version() {
         // The jq shape: name/version segments materialize and
         // stage as the literal URL.
@@ -4673,8 +4794,6 @@ stray prose
             "https://example.invalid/%{?name}/demo.tar.gz",
             "https://example.invalid/%{!?name}/demo.tar.gz",
             "https://example.invalid/%{?name:demo}/demo.tar.gz",
-            "https://example.invalid/%name/demo.tar.gz",
-            "https://example.invalid/%version/demo.tar.gz",
             "https://example.invalid/%?name/demo.tar.gz",
         ] {
             let summary = parse_spec(&format!(
@@ -4688,7 +4807,10 @@ stray prose
                 matches!(error, BackendError::Unsupported(_)),
                 "{source}: {error}"
             );
-            assert!(error.to_string().contains("macro URL"), "{source}: {error}");
+            assert!(
+                error.to_string().contains("macro source"),
+                "{source}: {error}"
+            );
             assert!(
                 staging_plan(&RpmConfig::default(), &request(), &summary).is_err(),
                 "{source}"
@@ -4749,7 +4871,10 @@ stray prose
                 matches!(error, BackendError::Unsupported(_)),
                 "{spec}: {error}"
             );
-            assert!(error.to_string().contains("macro URL"), "{spec}: {error}");
+            assert!(
+                error.to_string().contains("macro source"),
+                "{spec}: {error}"
+            );
         }
         // A macro-bearing name or version does not expand.
         for spec in [
@@ -4799,7 +4924,7 @@ stray prose
                 "{version}: {error}"
             );
             assert!(
-                error.to_string().contains("macro URL"),
+                error.to_string().contains("macro source"),
                 "{version}: {error}"
             );
             assert!(

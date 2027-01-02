@@ -73,7 +73,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -1858,6 +1858,105 @@ fn collect_reader(
     }
 }
 
+/// Feed a declared stdin payload in a writer thread: a
+/// program that fills its output pipes before reading
+/// stdin must not deadlock the engine, and the payload
+/// never travels in argv. Truncation is judged on the
+/// bytes that landed in the pipe, never on whether the
+/// writer thread had reported by the moment the step
+/// exited: a whole payload handed to the pipe is whole
+/// however the exit and the writer interleave, and a
+/// program closing stdin early (broken pipe part-way)
+/// is a truncation to record, never a silent drop
+/// beside a success exit. Its exit is still the
+/// verdict; the write ending there is not an engine
+/// failure.
+struct StdinWriter {
+    receiver: mpsc::Receiver<Result<(), String>>,
+    result: Option<Result<(), String>>,
+}
+
+fn spawn_stdin_writer(pipe: Option<std::process::ChildStdin>, payload: String) -> StdinWriter {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = match pipe {
+            Some(mut pipe) => {
+                let total = payload.len();
+                let mut written = 0usize;
+                loop {
+                    if written == total {
+                        break Ok(());
+                    }
+                    match pipe.write(&payload.as_bytes()[written..]) {
+                        Ok(0) => {
+                            break Err(format!(
+                                "only {written} of {total} bytes landed before \
+                                 the program closed stdin"
+                            ));
+                        }
+                        Ok(count) => written += count,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                            break Err(format!(
+                                "only {written} of {total} bytes landed before \
+                                 the program closed stdin"
+                            ));
+                        }
+                        Err(error) => {
+                            break Err(format!(
+                                "writing step stdin failed after {written} of \
+                                 {total} bytes: {error}"
+                            ));
+                        }
+                    }
+                }
+            }
+            None => Err("stdin pipe was not created".to_owned()),
+        };
+        let _ = sender.send(result);
+    });
+    StdinWriter {
+        receiver,
+        result: None,
+    }
+}
+
+impl StdinWriter {
+    /// Collect with the readers' bounds: a grandchild
+    /// holding stdin past the step exit gets the grace,
+    /// then the group is killed so the pipe closes, and
+    /// the join stays bounded either way. Returns the
+    /// diagnostic to record when the payload did not
+    /// land whole; an unbounded join here would let a
+    /// stdin holder hang the engine past every step
+    /// bound.
+    fn collect(
+        &mut self,
+        child: &mut std::process::Child,
+        cgroup: Option<&StepCgroup>,
+    ) -> Option<String> {
+        let note = |detail: &str| Some(format!("\n[buildcrab: step stdin truncated: {detail}]\n"));
+        let held = "a process in the step's group held stdin past the join bound";
+        if self.result.is_none() {
+            match self.receiver.recv_timeout(READER_GRACE) {
+                Ok(result) => self.result = Some(result),
+                Err(_) => {
+                    kill_step(child, cgroup);
+                    match self.receiver.recv_timeout(READER_JOIN_BOUND) {
+                        Ok(result) => self.result = Some(result),
+                        Err(_) => return note(held),
+                    }
+                }
+            }
+        }
+        match self.result.take() {
+            Some(Ok(())) => None,
+            Some(Err(detail)) => note(&detail),
+            None => note(held),
+        }
+    }
+}
+
 impl RootExecutor {
     /// The judged state of the step program where the
     /// step would resolve it: below the root for a
@@ -2098,18 +2197,21 @@ impl StepExecutor for RootExecutor {
                             Ok(output) => StepOutcome {
                                 exit_code: Some(0),
                                 signal: None,
+                                streams: Some(crate::install::SeparateStreams::new(
+                                    output.clone(),
+                                    String::new(),
+                                )),
                                 output,
                                 timed_out: false,
-                                stderr: String::new(),
                                 spool_error: None,
                                 exported_env: Default::default(),
                             },
                             Err(error) => StepOutcome {
                                 exit_code: Some(1),
                                 signal: None,
+                                streams: None,
                                 output: format!("{}: {error}\n", step.id),
                                 timed_out: false,
-                                stderr: String::new(),
                                 spool_error: None,
                                 exported_env: Default::default(),
                             },
@@ -2540,7 +2642,11 @@ impl StepExecutor for RootExecutor {
         }
         command
             .current_dir(&workdir)
-            .stdin(Stdio::null())
+            .stdin(if step.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -2592,7 +2698,7 @@ impl StepExecutor for RootExecutor {
                     exit_code: None,
                     signal: None,
                     output: String::new(),
-                    stderr: String::new(),
+                    streams: Some(crate::install::SeparateStreams::empty()),
                     spool_error,
                     timed_out: true,
                     exported_env: BTreeMap::new(),
@@ -2627,6 +2733,10 @@ impl StepExecutor for RootExecutor {
         };
         let out_reader = spawn_reader(child.stdout.take(), spool);
         let err_reader = spawn_reader(child.stderr.take(), None);
+        let mut stdin_writer = step
+            .stdin
+            .clone()
+            .map(|payload| spawn_stdin_writer(child.stdin.take(), payload));
         let mut timed_out = false;
         let status = loop {
             match child.try_wait() {
@@ -2638,9 +2748,37 @@ impl StepExecutor for RootExecutor {
                         match child.wait() {
                             Ok(status) => break status,
                             Err(error) => {
+                                // Reap and release the pipes
+                                // before reporting, as on the
+                                // wait-error path below; never
+                                // abandon the step's threads.
+                                kill_step(&mut child, step_cgroup.as_ref());
+                                let _ = child.wait();
+                                let mut output = String::new();
+                                let bound = Instant::now() + READER_JOIN_BOUND;
+                                collect_reader(
+                                    &out_reader,
+                                    "stdout",
+                                    bound,
+                                    &mut output,
+                                    &mut spool_error,
+                                );
+                                collect_reader(
+                                    &err_reader,
+                                    "stderr",
+                                    bound,
+                                    &mut output,
+                                    &mut spool_error,
+                                );
+                                if let Some(writer) = &mut stdin_writer
+                                    && let Some(note) =
+                                        writer.collect(&mut child, step_cgroup.as_ref())
+                                {
+                                    output.push_str(&note);
+                                }
                                 abort_capture();
                                 return Err(ExecutorError::other(format!(
-                                    "cannot wait for step {:?}: {error}",
+                                    "cannot wait for step {:?}: {error}{output}",
                                     step.id
                                 )));
                             }
@@ -2657,6 +2795,11 @@ impl StepExecutor for RootExecutor {
                     let bound = Instant::now() + READER_JOIN_BOUND;
                     collect_reader(&out_reader, "stdout", bound, &mut output, &mut spool_error);
                     collect_reader(&err_reader, "stderr", bound, &mut output, &mut spool_error);
+                    if let Some(writer) = &mut stdin_writer
+                        && let Some(note) = writer.collect(&mut child, step_cgroup.as_ref())
+                    {
+                        output.push_str(&note);
+                    }
                     abort_capture();
                     return Err(ExecutorError::other(format!(
                         "cannot wait for step {:?}: {error}{output}",
@@ -2745,14 +2888,23 @@ impl StepExecutor for RootExecutor {
                 (true, None, true, None) => None,
             };
         }
-        let output = format!("{stdout_text}{stderr_text}");
         // No descendant outlives the step: kill cgroup
         // survivors (a `setsid` grandchild that closed the
         // pipes and kept running) before recording the
-        // outcome, and remove the step cgroup.
+        // outcome, and remove the step cgroup. The stdin
+        // writer collects first with the same bounds, so
+        // a survivor holding stdin is killed by the
+        // collect and the truncation recorded, never an
+        // unbounded join.
+        if let Some(writer) = &mut stdin_writer
+            && let Some(note) = writer.collect(&mut child, step_cgroup.as_ref())
+        {
+            stderr_text.push_str(&note);
+        }
         if let Some(cgroup) = step_cgroup.take() {
             cgroup.finish();
         }
+        let output = format!("{stdout_text}{stderr_text}");
         // The drop helper reports a denied identity sequence or
         // a failed exec through its report file, opened before
         // the drop so the dropped identity needs no write
@@ -2800,7 +2952,10 @@ impl StepExecutor for RootExecutor {
             exit_code: status.code(),
             signal,
             output,
-            stderr: stderr_text,
+            streams: Some(crate::install::SeparateStreams::new(
+                stdout_text,
+                stderr_text,
+            )),
             spool_error,
             timed_out,
             exported_env: BTreeMap::new(),
@@ -4065,6 +4220,125 @@ mod tests {
             outcome
                 .output
                 .contains(&dir.path().canonicalize().unwrap().display().to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn step_stdin_reaches_the_program_and_streams_stay_separate() {
+        // Declared stdin is fed on the program's stdin,
+        // never argv, and stdout/stderr are captured
+        // apart beside the combined output.
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let outcome = executor
+            .run_step(
+                &step("sh", &["-c", "cat; echo err-line >&2"]).with_stdin("hello-stdin\n"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            outcome.streams.as_ref().map(|s| s.stdout.as_str()),
+            Some("hello-stdin\n")
+        );
+        assert_eq!(
+            outcome.streams.as_ref().map(|s| s.stderr.as_str()),
+            Some("err-line\n")
+        );
+        assert!(outcome.output.contains("hello-stdin"), "{}", outcome.output);
+        assert!(outcome.output.contains("err-line"), "{}", outcome.output);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_holder_grandchild_cannot_hang_the_step() {
+        // The program exits leaving a grandchild holding
+        // stdin (explicitly redirected: a background job
+        // otherwise gets /dev/null) and the output pipes
+        // without reading: a payload past any pipe
+        // buffer blocks the writer, and the bounded
+        // collect kills the group and records the
+        // truncation instead of joining the writer
+        // forever.
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let started = Instant::now();
+        let outcome = executor
+            .run_step(
+                &step("sh", &["-c", "sleep 30 <&0 & echo done"]).with_stdin("x".repeat(2_000_000)),
+                Some(Duration::from_secs(20)),
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stdin holder hung the step: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(
+            outcome
+                .streams
+                .as_ref()
+                .is_some_and(|s| s.stdout.contains("done")),
+            "{:?}",
+            outcome.streams
+        );
+        assert!(
+            outcome.output.contains("truncated"),
+            "truncation recorded: {}",
+            outcome.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_whole_payload_is_never_a_timing_truncation() {
+        // The program consumes the whole payload and
+        // exits: however the writer thread and the exit
+        // interleave, a payload that landed whole in
+        // the pipe records no truncation.
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let outcome = executor
+            .run_step(
+                &step("sh", &["-c", "cat >/dev/null; echo done"]).with_stdin("x".repeat(2_000_000)),
+                Some(Duration::from_secs(20)),
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            outcome.streams.as_ref().map(|s| s.stdout.as_str()),
+            Some("done\n")
+        );
+        assert!(
+            !outcome.output.contains("stdin truncated"),
+            "whole payload recorded truncated: {}",
+            outcome.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_closed_early_records_partial_delivery() {
+        // The program exits without reading a payload
+        // past any pipe buffer: only part of it can
+        // land, and the truncation names the delivery
+        // beside the success exit.
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let outcome = executor
+            .run_step(
+                &step("sh", &["-c", "exit 0"]).with_stdin("x".repeat(2_000_000)),
+                Some(Duration::from_secs(20)),
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert!(
+            outcome.output.contains("step stdin truncated")
+                && outcome.output.contains("of 2000000 bytes"),
+            "partial delivery recorded: {}",
+            outcome.output
         );
     }
 

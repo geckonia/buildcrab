@@ -809,6 +809,17 @@ pub struct Step {
     /// broken primary. Root-bound: a host or typed-op
     /// step carrying it refuses.
     pub run_if_program_absent: Option<String>,
+    /// Text fed to the step program on stdin, never in
+    /// argv a neighbouring process could read through
+    /// the command line: the shell contract's command
+    /// fragments travel this way. `None` runs the
+    /// program with stdin closed (`/dev/null`), as
+    /// every build step does. An executor that cannot
+    /// feed stdin refuses the declaration by name
+    /// instead of running the program without its
+    /// input; a typed operation spawns no program and
+    /// refuses it in combination.
+    pub stdin: Option<String>,
 }
 
 impl Step {
@@ -837,6 +848,7 @@ impl Step {
             expand_argv_globs: false,
             umask: None,
             run_if_program_absent: None,
+            stdin: None,
         }
     }
 
@@ -973,6 +985,12 @@ impl Step {
         self
     }
 
+    /// Feed `stdin` to the step program on its stdin.
+    pub fn with_stdin(mut self, stdin: impl Into<String>) -> Self {
+        self.stdin = Some(stdin.into());
+        self
+    }
+
     /// The command as executed: the planned command, wrapped
     /// in a login shell when the step declares one. The
     /// wrapper is `bash -l -c 'exec "$@"' <name> <program>
@@ -1095,9 +1113,10 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
 /// argv glob expansion (there is no argv to expand), a
 /// umask (the engine process mask is never mutated for
 /// one step), a workdir (operation paths are
-/// root-relative), a login shell, a nested user
-/// namespace, sys-chroot, devtmpfs, and tar xattr
-/// ordering each refuse beside it. A typed op runs
+/// root-relative), declared stdin (no spawned program
+/// reads it), a login shell, a nested user namespace,
+/// sys-chroot, devtmpfs, run-if-program-absent, and
+/// tar xattr ordering each refuse beside it. A typed op runs
 /// as [`RunAs::Root`] -- the engine identity -- so a
 /// build-user declaration beside it refuses instead
 /// of being dropped; an image operation honours the
@@ -1164,6 +1183,8 @@ pub fn step_combination_refusal(step: &Step) -> Option<&'static str> {
         "devtmpfs beside a typed operation"
     } else if step.run_if_program_absent.is_some() {
         "run-if-program-absent beside a typed operation"
+    } else if step.stdin.is_some() {
+        "stdin beside a typed operation"
     } else if step.normalize_tar_xattrs.is_some() {
         "tar xattr ordering beside a typed operation"
     } else if step.op.is_some() && step.host {
@@ -1414,6 +1435,32 @@ impl std::fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
+/// Stdout and stderr captured apart, bounded as the
+/// combined output: the pair is one value, so no
+/// outcome carries one stream without the other.
+/// `None` where an outcome holds this type is no
+/// separate capture (a combined-only or fake executor,
+/// or a note replayed in the combined output for a
+/// program that never ran); an empty `stdout` here is
+/// a captured stdout that was empty, which no consumer
+/// may read as the combined output.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeparateStreams {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl SeparateStreams {
+    pub fn new(stdout: String, stderr: String) -> Self {
+        Self { stdout, stderr }
+    }
+
+    /// Both streams captured, both empty.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
 /// Result of one executed step, with captured output for the log
 /// and failure classification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1428,11 +1475,14 @@ pub struct StepOutcome {
     /// capture publishes the full spooled stdout, never
     /// this bounded form.
     pub output: String,
-    /// The step's stderr alone, bounded as `output`:
-    /// a declared output capture publishes it after the
-    /// full stdout, and a machine-format render keeps
-    /// diagnostics out of the machine document.
-    pub stderr: String,
+    /// The step's stdout and stderr apart: the shell
+    /// contract reports them separate, so every
+    /// executor that captures the streams apart fills
+    /// this; a declared output capture publishes the
+    /// stderr after the full stdout, and a
+    /// machine-format render keeps diagnostics out of
+    /// the machine document.
+    pub streams: Option<SeparateStreams>,
     /// Writing the capture spool failed naming the
     /// error: the published report would be incomplete,
     /// so capture publication fails the step explicitly
@@ -1796,7 +1846,10 @@ impl ExecutorFields {
 /// when the executor proves the program absent from the
 /// root, and an executor that cannot prove absence or
 /// reach the declared path refuses instead of dropping
-/// the report.
+/// the report. A step declaring `stdin` is fed that text
+/// on the program's stdin by an executor that can, and
+/// refused by name by one that cannot; the input never
+/// travels in argv and is never silently dropped.
 pub trait StepExecutor {
     /// Apply the executor-owned request fields, announced
     /// before root preparation and before any step runs.
@@ -2320,6 +2373,28 @@ impl PreparedOutputCapture {
                 false
             }
         };
+        // No-spool fallback (fake executors): the separate
+        // stdout capture when the executor kept one, else
+        // the combined output it captured. Presence is
+        // the type, never emptiness: a captured empty
+        // stdout beside a stderr diagnostic is not the
+        // combined output. A declared capture from a
+        // real executor always spools, so this never
+        // substitutes bounded retention for a spooled
+        // report.
+        let raw_stdout = match &outcome.streams {
+            Some(streams) => streams.stdout.clone(),
+            None => outcome.output.clone(),
+        };
+        let combined = match &outcome.streams {
+            Some(streams) => format!("{}{}", streams.stdout, streams.stderr),
+            None => outcome.output.clone(),
+        };
+        let stderr_text = outcome
+            .streams
+            .as_ref()
+            .map(|streams| streams.stderr.clone())
+            .unwrap_or_default();
         let raw_fallback;
         let (mut primary, machine, replay): (
             Box<dyn std::io::Read>,
@@ -2327,7 +2402,7 @@ impl PreparedOutputCapture {
             String,
         ) = match self.capture.render {
             CaptureRender::Verbatim => {
-                let stderr = outcome.stderr.clone();
+                let stderr = stderr_text.clone();
                 let primary: Box<dyn std::io::Read> = if spool {
                     match self.reopen_spool() {
                         Ok(file) => Box::new(file.chain(std::io::Cursor::new(stderr.into_bytes()))),
@@ -2338,7 +2413,7 @@ impl PreparedOutputCapture {
                         }
                     }
                 } else {
-                    Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
+                    Box::new(std::io::Cursor::new(combined.clone().into_bytes()))
                 };
                 let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, spool) {
                     (Some(file_decl), true) => match self.reopen_spool() {
@@ -2353,7 +2428,7 @@ impl PreparedOutputCapture {
                         }
                     },
                     (Some(_), false) => Some(Box::new(std::io::Cursor::new(
-                        outcome.output.clone().into_bytes(),
+                        raw_stdout.clone().into_bytes(),
                     ))),
                     (None, _) => None,
                 };
@@ -2382,7 +2457,7 @@ impl PreparedOutputCapture {
                         }
                     }
                 } else {
-                    outcome.output.clone().into_bytes()
+                    raw_stdout.clone().into_bytes()
                 };
                 let machine: Option<Box<dyn std::io::Read>> = match (&self.machine, spool) {
                     (Some(file_decl), true) => match self.reopen_spool() {
@@ -2410,10 +2485,10 @@ impl PreparedOutputCapture {
                     ));
                     format!(
                         "rpmcrab report too large to render; see the machine artifact\n{}",
-                        outcome.stderr
+                        stderr_text
                     )
                 } else {
-                    match render_rpmcrab_report(&raw, &outcome.stderr, outcome.exit_code) {
+                    match render_rpmcrab_report(&raw, &stderr_text, outcome.exit_code) {
                         Ok((report, inconsistency)) => {
                             if let Some(inconsistency) = inconsistency {
                                 // Recorded, never a verdict
@@ -2444,7 +2519,7 @@ impl PreparedOutputCapture {
                             if !report.ends_with('\n') {
                                 report.push('\n');
                             }
-                            report.push_str(&outcome.stderr);
+                            report.push_str(&stderr_text);
                             report
                         }
                     }
@@ -2469,7 +2544,7 @@ impl PreparedOutputCapture {
                 // parsed. The machine record carries only
                 // the exit verdict and the log pointer OBS
                 // needs.
-                let stderr = outcome.stderr.clone();
+                let stderr = stderr_text.clone();
                 let primary: Box<dyn std::io::Read> = if spool {
                     match self.reopen_spool() {
                         Ok(file) => Box::new(file.chain(std::io::Cursor::new(stderr.into_bytes()))),
@@ -2480,9 +2555,10 @@ impl PreparedOutputCapture {
                         }
                     }
                 } else {
-                    // No spool (fake executors): the outcome
-                    // output already carries stdout+stderr.
-                    Box::new(std::io::Cursor::new(outcome.output.clone().into_bytes()))
+                    // No spool (fake executors): stdout
+                    // whole, then stderr, as the spool path
+                    // publishes them.
+                    Box::new(std::io::Cursor::new(combined.clone().into_bytes()))
                 };
                 let record =
                     rpmlint_machine_record(outcome.exit_code, outcome.signal, &self.primary.leaf);
@@ -4496,6 +4572,8 @@ mod tests {
             (op().with_host(true), "host"),
             (op().with_login_shell(true), "login shell"),
             (image().with_sys_chroot(true), "sys-chroot"),
+            (op().with_stdin("echo hi\n"), "stdin"),
+            (image().with_stdin("echo hi\n"), "stdin"),
         ] {
             let refusal = step_combination_refusal(&step).expect("refused combination");
             assert!(refusal.contains(needle), "{refusal} names {needle}");
@@ -4903,6 +4981,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn output_capture_empty_stdout_is_not_the_combined_output() {
+        // A step that wrote only stderr captured an
+        // empty stdout: the machine artifact is that
+        // empty stdout, never the combined output
+        // replayed as if it were stdout.
+        let root = capture_root("empty-stdout");
+        let step = Step::build(
+            "tool",
+            BuildCommand::new("/usr/bin/tool", Vec::new()).unwrap(),
+        )
+        .with_output_capture(
+            OutputCapture::new(PosixPath::new("/OTHER/report.log").unwrap())
+                .with_machine_artifact(PosixPath::new("/OTHER/report.json").unwrap()),
+        );
+        let capture = prepared_capture(&step, &root);
+        let outcome = capture.publish(StepOutcome {
+            exit_code: Some(0),
+            output: "err\n".to_owned(),
+            streams: Some(SeparateStreams::new(String::new(), "err\n".to_owned())),
+            ..Default::default()
+        });
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/report.json")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("OTHER/report.log")).unwrap(),
+            "err\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn rpmlint_record_is_the_exit_verdict_and_log_pointer_only() {
         // Documented rpmlint exits: 0 no errors, 64 an
@@ -4962,7 +5076,10 @@ mod tests {
         let outcome = capture.publish(StepOutcome {
             exit_code: Some(66),
             output: "bounded replay\n".to_owned(),
-            stderr: "diagnostic\n".to_owned(),
+            streams: Some(SeparateStreams::new(
+                String::new(),
+                "diagnostic\n".to_owned(),
+            )),
             ..Default::default()
         });
         assert_eq!(outcome.exit_code, Some(66), "{}", outcome.output);
@@ -5083,7 +5200,10 @@ mod tests {
         let outcome = capture.publish(StepOutcome {
             exit_code: Some(0),
             output: "not json\n".to_owned(),
-            stderr: "boom\n".to_owned(),
+            streams: Some(SeparateStreams::new(
+                "not json\n".to_owned(),
+                "boom\n".to_owned(),
+            )),
             ..Default::default()
         });
         assert_eq!(outcome.exit_code, Some(1), "{}", outcome.output);
@@ -5241,7 +5361,7 @@ mod tests {
         let outcome = capture.publish(StepOutcome {
             exit_code: Some(0),
             output: "bounded\n".to_owned(),
-            stderr: "err\n".to_owned(),
+            streams: Some(SeparateStreams::new(String::new(), "err\n".to_owned())),
             ..Default::default()
         });
         assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);

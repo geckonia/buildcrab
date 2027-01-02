@@ -2,7 +2,8 @@
 //!
 //! The engine contract is one invocation: prepare a minimal container
 //! root, install dependencies, run the recipe tool inside the prepared
-//! root, and return artifacts. No VM or chroot options exist; see
+//! root, and return artifacts. A shell invocation enters a prepared
+//! root for debugging (see [`shell`]). No VM options exist; see
 //! `docs/design.md` for what is to be implemented and what is left behind.
 
 pub(crate) mod archive_names;
@@ -21,6 +22,7 @@ pub(crate) mod preinstall;
 pub mod reproducible;
 pub mod runner;
 pub mod sccache;
+pub mod shell;
 pub mod step_op;
 pub mod tar_xattr;
 #[cfg(all(feature = "test-helper", unix))]

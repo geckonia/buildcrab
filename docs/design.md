@@ -83,7 +83,7 @@ The contract, backend plan trait, execution modes, claimed-entry
 registry, and engine orchestrator (init, root preparation, install,
 scriptlets, build, artifact collection, partial manifest, log, and
 timeout) are implemented in `buildcrab-core`. Caller surface
-adapters (OBS-compat argv and the JSON info/run argv) are
+adapters (OBS-compat argv and the JSON info/run/shell argv) are
 implemented in the standalone binary. The container isolation
 shape is exercised by the live e2e cases; the claimed
 entries are reported in engine info. The
@@ -101,6 +101,7 @@ table below is remaining scope.
 | Distro config | Typed parser for prjconf-format configs (Macros/Prefer/Substitute/BuildFlags/Release), round-trips all 84 shipped configs as corpus. |
 | Isolation | Container only: no network (no host-network mode exists), capabilities dropped, `no-new-privileges`, read-only image rootfs, pids ceiling by default, caller cpu/memory limits, shared SELinux relabel of the root bind, private tmpfs shared memory and fresh devpts, no host proc/sys/pts/shm binds. A step declaring nested user namespaces (flatpak bubblewrap) gets the SELinux label disabled and /proc unmasked for that invocation alone (masks outside /proc stay; docker cannot scope the unmask and refuses nested steps). On OBS, the per-build Pod is the isolation boundary; locally, geectl's podman container. |
 | Local mode | Engine runs inside geectl's container as geectl itself; same engine, no separate `build` package. |
+| Shell | `shell <request.json> <result.json>` enters a prepared root: fragments run through the root's `/bin/sh` as the build user in the layout build directory, joined with `&&`, on stdin never argv, bounded by the request timeout, stdout/stderr/exit separate in the result. The shell runs as one build step through the in-root executor (proc/sys/dev mounts in a private namespace, chroot, identity drop, process-group and cgroup containment, timeout kill, bounded readers and stdin writer); a denied mount, chroot, or drop refuses by name. No interactive shell; the caller copies the preserved root in, so the shell cannot mutate the preserved tree. |
 | Worker mode | Standalone binary under bs_worker, contract below. |
 | Observability | Counters and stage timers (`buildcrab-core::metrics`): every stage times itself through one shared helper, events count by backend/result, aggregates render as machine-readable verdict lines. In-memory per invocation; the verdict is the durable record. |
 | Benchmarking | Criterion benches for the hot paths, compiled in CI, informational on absolute time: a regression is measured against a baseline, not argued about. |

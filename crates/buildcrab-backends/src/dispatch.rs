@@ -1,5 +1,5 @@
 //! The engine dispatch an embedder binary self-executes:
-//! `info`/`run` JSON surface, the identity-drop helper token,
+//! `info`/`run`/`shell` JSON surface, the identity-drop helper token,
 //! and the flatpak bwrap shim, behind one entry.
 //!
 //! A consumer linking `buildcrab-backends` (geectl) carries the
@@ -31,14 +31,15 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::bwrap_shim;
 use crate::json;
+use crate::shell_json;
 
 /// Rust build engine replacing obs-build: minimal container, add deps,
 /// build software, return artifacts.
 ///
-/// With no `info`/`run` subcommand, argv is the obs-build worker
+/// With no `info`/`run`/`shell` subcommand, argv is the obs-build worker
 /// surface: build flags and one recipe, exit codes 0-4 and 9 for generated build-requires, TOPDIR root
 /// layout. See `buildcrab --help` for that surface. A recipe
-/// literally named `info` or `run` builds after a bare `--`
+/// literally named `info`, `run`, or `shell` builds after a bare `--`
 /// (`buildcrab -- run`).
 #[derive(Debug, Parser)]
 #[command(
@@ -68,6 +69,15 @@ pub enum Command {
         request: PathBuf,
         /// Path of the verdict JSON file to write.
         verdict: PathBuf,
+    },
+    /// Enter a prepared root from a JSON shell request file
+    /// and write the shell result JSON file. Exits 0 only
+    /// when the shell ran; its exit code is result data.
+    Shell {
+        /// Path of the shell request JSON file to read.
+        request: PathBuf,
+        /// Path of the shell result JSON file to write.
+        result: PathBuf,
     },
 }
 
@@ -118,6 +128,10 @@ enum Surface {
     Run {
         request: PathBuf,
         verdict: PathBuf,
+    },
+    Shell {
+        request: PathBuf,
+        result: PathBuf,
     },
     /// Already handled (help, usage error); carries the exit code.
     Done(i32),
@@ -235,13 +249,31 @@ fn dispatch(
                 None => usage("run <request.json> <verdict.json>", invocation, usage_out),
             })
         }
+        Some(first) if first == "shell" => {
+            if args.len() == 2 && is_help(&args[1]) {
+                return Some(Surface::Done(subcommand_help(
+                    "shell",
+                    &mut std::io::stdout().lock(),
+                )));
+            }
+            Some(match path_args(&args[1..], 2) {
+                Some(paths) => {
+                    let mut paths = paths.into_iter();
+                    Surface::Shell {
+                        request: paths.next().expect("count checked"),
+                        result: paths.next().expect("count checked"),
+                    }
+                }
+                None => usage("shell <request.json> <result.json>", invocation, usage_out),
+            })
+        }
         _ => None,
     }
 }
 
 /// Hidden first token an embedder binary uses to route its
 /// own argv into the engine dispatch: the delivered copy is
-/// invoked as `<binary> __buildcrab-engine info|run ...`.
+/// invoked as `<binary> __buildcrab-engine info|run|shell ...`.
 /// The identity-drop helper and bwrap shim re-executions
 /// carry no prefix; [`run_embedder_dispatch_os`] owns those
 /// shapes directly.
@@ -256,13 +288,14 @@ fn engine_usage(program: &OsStr) -> String {
     let invocation = invocation(program, true);
     format!(
         "usage: {invocation} info <info.json>\n       \
-         {invocation} run <request.json> <verdict.json>"
+         {invocation} run <request.json> <verdict.json>\n       \
+         {invocation} shell <request.json> <result.json>"
     )
 }
 
 /// Embedder entry: own only the self-exec token, the
 /// identity-drop helper token and the bwrap shim shape.
-/// Bare `info`/`run` stays the embedder's own CLI surface,
+/// Bare `info`/`run`/`shell` stays the embedder's own CLI surface,
 /// unlike [`run_dispatch_os`] for the standalone binary.
 pub fn run_embedder_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
     run_embedder_dispatch_os_to(program, args, &mut std::io::stderr())
@@ -293,8 +326,9 @@ fn run_embedder_dispatch_os_to<W: std::io::Write>(
 
 /// Run the engine dispatch when `args` (argv tokens after the
 /// program name) select it: the bwrap shim by argv0 or hidden
-/// token, the identity-drop helper token, or the `info`/`run`
-/// JSON surface. `None` leaves argv to the embedder. Paths on
+/// token, the identity-drop helper token, or the
+/// `info`/`run`/`shell` JSON surface. `None` leaves argv to
+/// the embedder. Paths on
 /// the JSON surface may be non-UTF-8.
 pub fn run_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
     run_dispatch_os_to(program, args, false, &mut std::io::stderr())
@@ -314,16 +348,17 @@ fn run_dispatch_os_to(
     if let Some(code) = executor::run_exec_helper(args) {
         return Some(code);
     }
-    // Resolve the promised verdict path from the argv shape
+    // Resolve the promised result path from the argv shape
     // before anything runs, so even a panic can write it:
-    // `run` names it in argv; `info` and help promise no
-    // verdict at all.
+    // `run` and `shell` name it in argv; `info` and help
+    // promise no result at all.
     let verdict_path = match args.first().map(OsString::as_os_str) {
-        Some(first) if first == "run" => {
+        Some(first) if first == "run" || first == "shell" => {
             path_args(&args[1..], 2).map(|paths| paths.into_iter().nth(1).expect("count checked"))
         }
         _ => None,
     };
+    let shell_surface = args.first().is_some_and(|arg| arg == "shell");
     // Dispatch and execution share one panic boundary: a
     // panic anywhere in either becomes a refusal verdict on
     // the promised surface and exit 1, never exit 101.
@@ -336,7 +371,11 @@ fn run_dispatch_os_to(
         Err(_) => {
             diagnostic("buildcrab: internal error; refusing");
             if let Some(path) = &verdict_path {
-                json::write_refusal_verdict(path, "internal error; refusing");
+                if shell_surface {
+                    shell_json::write_shell_refusal(path, "internal error; refusing");
+                } else {
+                    json::write_refusal_verdict(path, "internal error; refusing");
+                }
             }
             Some(1)
         }
@@ -346,6 +385,12 @@ fn run_dispatch_os_to(
 fn execute(surface: Surface) -> i32 {
     if let Surface::Done(code) = surface {
         return code;
+    }
+    // Shell enters a prepared root; no backend registry is
+    // involved, so a registry failure cannot block debugging
+    // a root a build already produced.
+    if let Surface::Shell { request, result } = surface {
+        return shell_json::run_shell(&request, &result);
     }
     let registry = match registry() {
         Ok(registry) => registry,
@@ -365,6 +410,7 @@ fn execute(surface: Surface) -> i32 {
     match surface {
         Surface::Info(path) => json::run_info(&path, &registry),
         Surface::Run { request, verdict } => json::run_run(&request, &verdict, &registry),
+        Surface::Shell { .. } => unreachable!("shell handled before registry"),
         Surface::Done(code) => code,
     }
 }
@@ -399,7 +445,7 @@ mod tests {
 
     #[test]
     fn subcommand_help_write_failure_is_a_code_not_a_panic() {
-        for name in ["info", "run"] {
+        for name in ["info", "run", "shell"] {
             assert_eq!(subcommand_help(name, &mut FailingWriter), 1, "{name}");
             assert_eq!(subcommand_help(name, &mut FlushFailingWriter), 1, "{name}");
             let mut out = Vec::new();
@@ -418,6 +464,10 @@ mod tests {
         );
         assert!(
             expected.contains("geectl __buildcrab-engine run <request.json> <verdict.json>"),
+            "{expected}"
+        );
+        assert!(
+            expected.contains("geectl __buildcrab-engine shell <request.json> <result.json>"),
             "{expected}"
         );
         for tokens in [vec![SELF_EXEC_TOKEN], vec![SELF_EXEC_TOKEN, "frobnicate"]] {
@@ -446,6 +496,10 @@ mod tests {
             (
                 vec![SELF_EXEC_TOKEN, "run", "request.json"],
                 "run <request.json> <verdict.json>",
+            ),
+            (
+                vec![SELF_EXEC_TOKEN, "shell", "request.json"],
+                "shell <request.json> <result.json>",
             ),
         ] {
             let argv: Vec<OsString> = tokens.iter().map(OsString::from).collect();

@@ -103,9 +103,14 @@ pub fn run_op(
 }
 
 fn record_outcome(record: serde_json::Value) -> StepOutcome {
+    let output = format!("{record}\n");
     StepOutcome {
         exit_code: Some(0),
-        output: format!("{record}\n"),
+        streams: Some(crate::install::SeparateStreams::new(
+            output.clone(),
+            String::new(),
+        )),
+        output,
         ..StepOutcome::default()
     }
 }

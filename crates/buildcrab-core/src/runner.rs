@@ -3150,8 +3150,9 @@ pub struct ProcessOutcome {
     /// retained-output bound with a truncation marker
     /// naming dropped bytes.
     pub output: String,
-    /// The process's stderr alone, bounded as `output`.
-    pub stderr: String,
+    /// The process's stdout and stderr apart, bounded
+    /// as `output`, in the step outcome's shared type.
+    pub streams: Option<crate::install::SeparateStreams>,
     /// Writing a declared capture spool failed naming
     /// the error; publication fails explicitly instead
     /// of publishing a truncated report.
@@ -3211,11 +3212,19 @@ pub trait ProcessExecutor {
     ) -> Result<ProcessOutcome, ProcessError> {
         let mut outcome = self.execute(invocation, timeout)?;
         use std::io::Write;
+        // The spool carries stdout whole: the separate
+        // capture when the executor kept one (empty
+        // included), else the combined output a fake
+        // executor captured.
+        let spooled = match &outcome.streams {
+            Some(streams) => streams.stdout.clone(),
+            None => outcome.output.clone(),
+        };
         let written = spool
             .lock()
             .map_err(|_| "capture spool lock poisoned".to_owned())
             .and_then(|mut file| {
-                file.write_all(outcome.output.as_bytes())
+                file.write_all(spooled.as_bytes())
                     .map_err(|error| format!("cannot spool captured output: {error}"))
             });
         if let Err(error) = written {
@@ -3993,12 +4002,13 @@ enum OutputChunk {
 fn collect_chunks(
     receiver: &std::sync::mpsc::Receiver<OutputChunk>,
     output: &mut BoundedStepOutput,
-    mut stdout: Option<&mut BoundedStepOutput>,
+    stdout: &mut BoundedStepOutput,
     stderr: &mut BoundedStepOutput,
     readers_done: &mut usize,
     readers: usize,
     wait: std::time::Duration,
     read_error: &mut Option<String>,
+    spooling: bool,
 ) -> bool {
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -4020,14 +4030,7 @@ fn collect_chunks(
             }) => {
                 output.push(&bytes);
                 if is_stdout {
-                    // Stdout retention exists only beside
-                    // a spool; without a declared capture
-                    // the combined output already retains
-                    // these bytes, so no second bounded
-                    // copy is kept and discarded.
-                    if let Some(stdout) = stdout.as_deref_mut() {
-                        stdout.push(&bytes);
-                    }
+                    stdout.push(&bytes);
                 } else {
                     stderr.push(&bytes);
                 }
@@ -4038,12 +4041,14 @@ fn collect_chunks(
             }) => {
                 output.push(message.as_bytes());
                 if is_stdout {
+                    stdout.push(message.as_bytes());
                     // A stdout read failure leaves a
                     // declared spool partial: record it
                     // so the capture does not publish as
                     // whole. Without a spool the note in
-                    // the combined output is the record.
-                    if stdout.is_some() && read_error.is_none() {
+                    // the captured streams is the record
+                    // and no spool error is invented.
+                    if spooling && read_error.is_none() {
                         *read_error = Some(message.trim().to_owned());
                     }
                 } else {
@@ -4150,7 +4155,7 @@ impl SystemExecutor {
                     exit_code: None,
                     signal: None,
                     output: String::new(),
-                    stderr: String::new(),
+                    streams: Some(crate::install::SeparateStreams::empty()),
                     spool_error: None,
                     timed_out: true,
                 });
@@ -4224,13 +4229,15 @@ impl SystemExecutor {
         // Retained output is capped head-and-tail at the
         // shared bound; chunks past it drain and discard
         // so a spewing step cannot grow engine memory or
-        // block on a full pipe.
+        // block on a full pipe. Stdout and stderr are
+        // each retained apart from the combined output;
+        // stdout also spools whole to a declared capture.
         let mut output = BoundedStepOutput::new();
-        // Stdout spools whole to a declared capture;
-        // without one no second bounded retention is
-        // kept beside the combined output. Stderr
-        // retention is reported apart from the combined.
-        let mut stdout = spool.map(|spool| BoundedStepOutput::new().with_spool(spool));
+        let spooling = spool.is_some();
+        let mut stdout = match spool {
+            Some(spool) => BoundedStepOutput::new().with_spool(spool),
+            None => BoundedStepOutput::new(),
+        };
         let mut stderr = BoundedStepOutput::new();
         let mut readers_done = 0usize;
         let mut read_error: Option<String> = None;
@@ -4247,12 +4254,13 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
-                stdout.as_mut(),
+                &mut stdout,
                 &mut stderr,
                 &mut readers_done,
                 readers,
                 collect_wait,
                 &mut read_error,
+                spooling,
             );
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -4273,12 +4281,13 @@ impl SystemExecutor {
                                 collect_chunks(
                                     &receiver,
                                     &mut output,
-                                    stdout.as_mut(),
+                                    &mut stdout,
                                     &mut stderr,
                                     &mut readers_done,
                                     readers,
                                     bounds.drain_grace,
                                     &mut read_error,
+                                    spooling,
                                 );
                                 return Err(process_error(error));
                             }
@@ -4298,12 +4307,13 @@ impl SystemExecutor {
                     collect_chunks(
                         &receiver,
                         &mut output,
-                        stdout.as_mut(),
+                        &mut stdout,
                         &mut stderr,
                         &mut readers_done,
                         readers,
                         bounds.drain_grace,
                         &mut read_error,
+                        spooling,
                     );
                     return Err(process_error(error));
                 }
@@ -4316,12 +4326,13 @@ impl SystemExecutor {
         if !collect_chunks(
             &receiver,
             &mut output,
-            stdout.as_mut(),
+            &mut stdout,
             &mut stderr,
             &mut readers_done,
             readers,
             bounds.drain_grace,
             &mut read_error,
+            spooling,
         ) {
             if let Some(container) = &container {
                 container.remove(false, bounds.remove_wait);
@@ -4330,12 +4341,13 @@ impl SystemExecutor {
             collect_chunks(
                 &receiver,
                 &mut output,
-                stdout.as_mut(),
+                &mut stdout,
                 &mut stderr,
                 &mut readers_done,
                 readers,
                 bounds.drain_grace,
                 &mut read_error,
+                spooling,
             );
         }
         #[cfg(unix)]
@@ -4348,19 +4360,24 @@ impl SystemExecutor {
         // Readers that never confirmed completion may
         // still be writing the spool: the capture is
         // partial and must not publish as whole.
-        if stdout.is_some() && read_error.is_none() && readers_done < readers {
+        if spooling && read_error.is_none() && readers_done < readers {
             read_error =
                 Some("output reader did not confirm completion; capture is partial".to_owned());
         }
+        let spool_error = if spooling {
+            stdout.take_spool_error().or(read_error)
+        } else {
+            None
+        };
         Ok(ProcessOutcome {
             exit_code: status.code(),
             signal,
             output: String::from_utf8_lossy(&output.finish()).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr.finish()).into_owned(),
-            spool_error: stdout
-                .as_mut()
-                .and_then(|stdout| stdout.take_spool_error())
-                .or(read_error),
+            streams: Some(crate::install::SeparateStreams::new(
+                String::from_utf8_lossy(&stdout.finish()).into_owned(),
+                String::from_utf8_lossy(&stderr.finish()).into_owned(),
+            )),
+            spool_error,
             timed_out,
         })
     }
@@ -4691,8 +4708,11 @@ impl StepExecutor for ContainerExecutor {
                         Ok(output) => StepOutcome {
                             exit_code: Some(0),
                             signal: None,
+                            streams: Some(crate::install::SeparateStreams::new(
+                                output.clone(),
+                                String::new(),
+                            )),
                             output,
-                            stderr: String::new(),
                             spool_error: None,
                             timed_out: false,
                             exported_env: Default::default(),
@@ -4700,15 +4720,28 @@ impl StepExecutor for ContainerExecutor {
                         Err(error) => StepOutcome {
                             exit_code: Some(1),
                             signal: None,
+                            streams: None,
                             output: format!("{}: {error}\n", step.id),
                             timed_out: false,
-                            stderr: String::new(),
                             spool_error: None,
                             exported_env: Default::default(),
                         },
                     },
                 )
             });
+        }
+        // A declared stdin payload is fed by the in-root
+        // executor; a container invocation here carries
+        // no stdin, so the declaration refuses by name
+        // instead of running the program without its
+        // input (or smuggling it through argv).
+        if step.stdin.is_some() {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares stdin, which the \
+                 container executor cannot feed; refusing instead of \
+                 running it without its input",
+                step.id
+            )));
         }
         // A host step runs on the engine host; this
         // executor runs every step in a container, so it
@@ -5012,7 +5045,7 @@ impl StepExecutor for ContainerExecutor {
             exit_code: outcome.exit_code,
             signal: outcome.signal,
             output: outcome.output,
-            stderr: outcome.stderr,
+            streams: outcome.streams,
             spool_error: outcome.spool_error.or(spool_error),
             timed_out: outcome.timed_out,
             exported_env: BTreeMap::new(),
@@ -7410,6 +7443,24 @@ mod tests {
         }
     }
 
+    /// An executor whose invocation count stays
+    /// readable after boxing into a container executor,
+    /// so a refusal can pin that nothing was invoked.
+    struct CountingExecutor {
+        invocations: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl ProcessExecutor for CountingExecutor {
+        fn execute(
+            &mut self,
+            _invocation: &Invocation,
+            _timeout: Option<std::time::Duration>,
+        ) -> Result<ProcessOutcome, ProcessError> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Ok(ProcessOutcome::exited(0))
+        }
+    }
+
     #[test]
     fn run_container_records_metrics_and_typed_spawn_failure() {
         let spec = ContainerSpec::new(
@@ -7515,13 +7566,13 @@ mod tests {
         // container executor refuses it instead of
         // substituting the container, and no invocation
         // is constructed.
+        let invocations = std::sync::Arc::new(AtomicUsize::new(0));
         let mut executor = ContainerExecutor::new(
             ContainerEngine::Podman,
             "example.invalid/build:latest",
             root_spec("/srv/root"),
-            Box::new(RecordingExecutor {
-                invocations: Vec::new(),
-                outcome: Ok(ProcessOutcome::exited(0)),
+            Box::new(CountingExecutor {
+                invocations: invocations.clone(),
             }),
         )
         .unwrap();
@@ -7529,6 +7580,78 @@ mod tests {
         let error = executor.run_step(&step, None).unwrap_err();
         assert_eq!(error.kind, crate::install::ExecutorErrorKind::Unsupported);
         assert!(error.message.contains("host"), "{error}");
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn container_executor_refuses_declared_stdin() {
+        // A container invocation carries no stdin: a
+        // step declaring it refuses by name instead of
+        // running without its input, and no invocation
+        // is constructed.
+        let invocations = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(CountingExecutor {
+                invocations: invocations.clone(),
+            }),
+        )
+        .unwrap();
+        let step = Step::build("shell", command()).with_stdin("echo hi\n");
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert_eq!(error.kind, crate::install::ExecutorErrorKind::Unsupported);
+        assert!(error.message.contains("stdin"), "{error}");
+        assert!(error.message.contains("container executor"), "{error}");
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn execute_spooled_spools_captured_stdout_not_combined() {
+        // The default spool carries stdout whole: a
+        // captured empty stdout spools empty, never the
+        // combined output beside it; no separate capture
+        // spools the combined output a fake captured.
+        let root = TempRoot::new("spooled");
+        let invocation = Invocation {
+            program: "tool".to_owned(),
+            args: Vec::new(),
+        };
+        for (streams, output, spooled) in [
+            (
+                Some(crate::install::SeparateStreams::new(
+                    String::new(),
+                    "err\n".to_owned(),
+                )),
+                "err\n",
+                "",
+            ),
+            (None, "combined\n", "combined\n"),
+            (
+                Some(crate::install::SeparateStreams::new(
+                    "out\n".to_owned(),
+                    "err\n".to_owned(),
+                )),
+                "out\nerr\n",
+                "out\n",
+            ),
+        ] {
+            let path = root.0.join("spool");
+            let spool =
+                std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::create(&path).unwrap()));
+            let mut executor = RecordingExecutor {
+                invocations: Vec::new(),
+                outcome: Ok(ProcessOutcome {
+                    output: output.to_owned(),
+                    streams,
+                    ..ProcessOutcome::exited(0)
+                }),
+            };
+            let outcome = executor.execute_spooled(&invocation, None, spool).unwrap();
+            assert_eq!(outcome.spool_error, None);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), spooled);
+        }
     }
 
     #[cfg(unix)]
@@ -9047,12 +9170,13 @@ mod tests {
         let finished = collect_chunks(
             &receiver,
             &mut output,
-            Some(&mut stdout),
+            &mut stdout,
             &mut stderr,
             &mut readers_done,
             1,
             std::time::Duration::from_millis(10),
             &mut None,
+            false,
         );
         assert!(!finished, "queued output reported as drained");
         assert!(
@@ -9085,12 +9209,13 @@ mod tests {
         assert!(collect_chunks(
             &receiver,
             &mut output,
-            Some(&mut stdout),
+            &mut stdout,
             &mut stderr,
             &mut readers_done,
             2,
             std::time::Duration::from_secs(1),
             &mut read_error,
+            true,
         ));
         assert!(
             read_error
@@ -9102,8 +9227,8 @@ mod tests {
         assert!(stderr_text.contains("stderr"), "{stderr_text}");
         assert!(!stderr_text.contains("stdout"), "{stderr_text}");
         // Without a spool, stdout chunks and a stdout
-        // read error land in the combined output alone:
-        // no second retention, no capture error.
+        // read error land in the combined and stdout
+        // retentions, with no capture error.
         let (sender, receiver) = std::sync::mpsc::channel::<OutputChunk>();
         sender
             .send(OutputChunk::Data {
@@ -9118,18 +9243,20 @@ mod tests {
             })
             .unwrap();
         let mut output = BoundedStepOutput::new();
+        let mut stdout = BoundedStepOutput::new();
         let mut stderr = BoundedStepOutput::new();
         let mut readers_done = 0usize;
         let mut read_error = None;
         assert!(collect_chunks(
             &receiver,
             &mut output,
-            None,
+            &mut stdout,
             &mut stderr,
             &mut readers_done,
             1,
             std::time::Duration::from_secs(1),
             &mut read_error,
+            false,
         ));
         assert!(read_error.is_none(), "{read_error:?}");
         let combined = String::from_utf8_lossy(&output.finish()).into_owned();

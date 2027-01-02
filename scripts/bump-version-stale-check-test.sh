@@ -55,7 +55,7 @@ case "$1" in
     mkdir -p "$gen_dir/man" "$gen_dir/completions"
     printf '.TH buildcrab 1 "" "buildcrab %s"\n' "$new" > "$gen_dir/man/buildcrab.1"
     printf '.TH buildcrab-info 1 "" "buildcrab-info %s"\n' "$new" > "$gen_dir/man/buildcrab-info.1"
-    printf '.TH buildcrab-run 1 "" "buildcrab-run %s"\n' "$new" > "$gen_dir/man/buildcrab-run.1"
+    printf '.TH buildcrab-run 1 "" "buildcrab-run %s"\n' "$new" > "$gen_dir/man/buildcrab-run.1"; printf '.TH buildcrab-shell 1 "" "buildcrab-shell %s"\n' "$new" > "$gen_dir/man/buildcrab-shell.1"
     printf '# buildcrab completions\n' > "$gen_dir/completions/buildcrab.bash"
     printf '# buildcrab completions\n' > "$gen_dir/completions/_buildcrab"
     printf '# buildcrab completions\n' > "$gen_dir/completions/buildcrab.fish"
@@ -123,7 +123,7 @@ EOF
   } > "$dir/Cargo.lock"
   printf '.TH buildcrab 1 "" "buildcrab 9.9.9"\n' > "$dir/man/buildcrab.1"
   printf '.TH buildcrab-info 1 "" "buildcrab-info 9.9.9"\n' > "$dir/man/buildcrab-info.1"
-  printf '.TH buildcrab-run 1 "" "buildcrab-run 9.9.9"\n' > "$dir/man/buildcrab-run.1"
+  printf '.TH buildcrab-run 1 "" "buildcrab-run 9.9.9"\n' > "$dir/man/buildcrab-run.1"; printf '.TH buildcrab-shell 1 "" "buildcrab-shell 9.9.9"\n' > "$dir/man/buildcrab-shell.1"
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.bash"
   printf '# buildcrab completions\n' > "$dir/completions/_buildcrab"
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.fish"
@@ -237,7 +237,7 @@ assert_bumped() {
   for member in crates/buildcrab crates/buildcrab-core crates/buildcrab-backends crates/buildcrab-scheduler; do
     grep -F -q 'version.workspace = true' "$dir/$member/Cargo.toml" || { echo "FAIL: $member/Cargo.toml stopped inheriting the workspace version" >&2; failures=1; return; }
   done
-  for page in buildcrab buildcrab-info buildcrab-run; do
+  for page in buildcrab buildcrab-info buildcrab-run buildcrab-shell; do
     grep -F -q "\"$page $version\"" "$dir/man/$page.1" || { echo "FAIL: man/$page.1 does not stamp $version" >&2; failures=1; return; }
   done
   echo "ok: bumped surfaces carry $version"

@@ -1,22 +1,23 @@
 //! buildcrab binary surfaces, shared by the binary and the asset
 //! generator so man pages and completions cannot drift from the CLI.
 //!
-//! Dispatch: a first argv token of `info` or `run` selects the JSON
-//! surface, the hidden `--buildcrab-exec-as` token is the
+//! Dispatch: a first argv token of `info`, `run`, or `shell` selects
+//! the JSON surface, the hidden `--buildcrab-exec-as` token is the
 //! executor's identity-drop helper re-executing this binary, and
 //! the flatpak bwrap shim dispatches on argv0 — all three live in
 //! [`buildcrab_backends::dispatch`], so an embedder binary linking
 //! the backends (geectl) self-executes the identical engine.
 //! Anything else is the OBS-compat surface (obs-build argv
 //! verbatim, no subcommand token), which stays in this crate. A
-//! recipe literally named `info` or `run` builds after a bare
-//! `--` (`buildcrab -- run`): the OBS parser treats `--` as end
-//! of options, so the reserved token reaches it as a positional
-//! recipe. The clap definition in the dispatch module covers the
-//! JSON surface for man pages and completions; OBS-compat argv
-//! is parsed by the quarantined parser in [`obs`], never by clap.
-//! `info`/`run` accept `-h`/`--help` and a `--` separator before
-//! their path arguments, matching the generated man pages.
+//! recipe literally named `info`, `run`, or `shell` builds after
+//! a bare `--` (`buildcrab -- run`): the OBS parser treats `--`
+//! as end of options, so the reserved token reaches it as a
+//! positional recipe. The clap definition in the dispatch module
+//! covers the JSON surface for man pages and completions;
+//! OBS-compat argv is parsed by the quarantined parser in
+//! [`obs`], never by clap. `info`/`run`/`shell` accept
+//! `-h`/`--help` and a `--` separator before their path
+//! arguments, matching the generated man pages.
 
 pub(crate) mod obs;
 
@@ -136,12 +137,13 @@ mod tests {
             ]),
             1
         );
+        assert_eq!(run_cli(&["shell".to_owned(), "a".to_owned()]), 1);
     }
 
     #[test]
     fn json_surface_help_exits_zero_without_writing_files() {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["info", "run"] {
+        for sub in ["info", "run", "shell"] {
             for flag in ["-h", "--help"] {
                 assert_eq!(run_cli(&[sub.to_owned(), flag.to_owned()]), 0);
             }

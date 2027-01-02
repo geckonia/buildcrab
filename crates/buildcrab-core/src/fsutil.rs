@@ -621,6 +621,40 @@ mod tests {
         assert_eq!(unescape_mountinfo("/plain"), "/plain");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_mounts_parses_ids_and_refuses_malformed_ids() {
+        let text = "\
+1 0 0:1 / /root/sys ro,nosuid - sysfs sysfs ro\n\
+2 1 0:2 / /root/sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+        assert_eq!(
+            mountinfo_mounts(text).unwrap(),
+            [
+                MountInfoEntry {
+                    id: 1,
+                    parent_id: 0,
+                    mountpoint: PathBuf::from("/root/sys"),
+                    super_options: "ro".to_owned(),
+                },
+                MountInfoEntry {
+                    id: 2,
+                    parent_id: 1,
+                    mountpoint: PathBuf::from("/root/sys/fs/cgroup"),
+                    super_options: "rw".to_owned(),
+                },
+            ]
+        );
+        // A non-numeric mount or parent id is a
+        // malformed table, not a mount with a guessed
+        // identity.
+        for bad in [
+            "x 0 0:1 / /root/sys ro - sysfs sysfs ro\n",
+            "1 x 0:1 / /root/sys ro - sysfs sysfs ro\n",
+        ] {
+            assert!(mountinfo_mounts(bad).is_err());
+        }
+    }
+
     #[test]
     fn parent_dir_is_the_targets_directory() {
         assert_eq!(parent_dir(Path::new("sub/info.json")), Path::new("sub"));

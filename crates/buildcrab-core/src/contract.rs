@@ -16,6 +16,26 @@
 //! Every type validates on construction and on deserialize, so a
 //! value read from the wire carries the same invariants as a value
 //! built in code.
+//!
+//! Caller shapes and their contract form: no-init is
+//! [`RootPreparation::Reuse`] (or `ReuseTopdir` when the layout
+//! also stands); a preinstall image is
+//! [`BuildRequest::preinstall_image`], extracted into a fresh
+//! root; sccache is the `sccache` required capability with
+//! [`BuildRequest::sccache_store`] and
+//! [`BuildRequest::sccache_create_archive`]; debuginfo is the
+//! `debuginfo` required capability on a backend declaring it;
+//! baselibs generation is [`BuildRequest::baselibs_internal`]
+//! with the `baselibs-internal` capability. Generated
+//! build-requires surface as the `generated-build-requires`
+//! verdict kind with the additional requirements collected as
+//! an artifact. Privileged execution and plain (non-internal)
+//! baselibs have no contract field: builds run unprivileged
+//! inside the caller's isolation, and baselibs generation is
+//! the internal form only, so a request naming either refuses
+//! as an unknown field. A dependency `sysroot` flag is
+//! representable so it refuses by name at init: no backend
+//! installs into a separate sysroot.
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -6877,6 +6897,55 @@ mod tests {
             .unwrap();
         let json = serde_json::to_string(&dep).unwrap();
         assert_eq!(serde_json::from_str::<DependencyRef>(&json).unwrap(), dep);
+    }
+
+    #[test]
+    fn caller_shapes_have_one_contract_form_each() {
+        // No-init, preinstall image, sccache, debuginfo, and
+        // baselibs-internal each travel in exactly one typed
+        // form; privileged and plain baselibs have no field and
+        // refuse as unknown fields naming the shape.
+        // A sccache store travels without reuse, as the image
+        // does below: with reuse the existing cache stands and
+        // the store combination refuses at init.
+        let shaped = request()
+            .with_required_capabilities(vec![
+                "sccache".into(),
+                "debuginfo".into(),
+                "baselibs-internal".into(),
+            ])
+            .unwrap()
+            .with_sccache_store("cache/sccache.tar")
+            .unwrap()
+            .with_sccache_create_archive(true)
+            .with_baselibs_internal(true);
+        let wire: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&shaped).unwrap()).unwrap();
+        let reuse = request().with_root_preparation(RootPreparation::Reuse);
+        let reuse_wire: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&reuse).unwrap()).unwrap();
+        assert_eq!(reuse_wire["root_preparation"], "reuse");
+        // The image extracts into a fresh root, so it travels
+        // without reuse; the combination refuses at init.
+        let image = request()
+            .with_preinstall_image("images/preinstall.tar")
+            .unwrap();
+        let image_wire: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&image).unwrap()).unwrap();
+        assert_eq!(image_wire["preinstall_image"], "images/preinstall.tar");
+        assert_eq!(wire["sccache_store"], "cache/sccache.tar");
+        assert_eq!(wire["sccache_create_archive"], true);
+        assert_eq!(wire["baselibs_internal"], true);
+        assert_eq!(
+            wire["required_capabilities"],
+            serde_json::json!(["sccache", "debuginfo", "baselibs-internal"])
+        );
+        for field in ["privileged", "baselibs", "no_init", "debuginfo"] {
+            let mut refused = wire.clone();
+            refused[field] = serde_json::json!(true);
+            let error = serde_json::from_value::<BuildRequest>(refused).unwrap_err();
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
     }
 
     #[test]

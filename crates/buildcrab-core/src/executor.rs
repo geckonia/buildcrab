@@ -3213,6 +3213,117 @@ fn exec_retry_busy(command: &mut Command, bound: Duration) -> std::io::Error {
     }
 }
 
+/// Decide a fresh procfs/sysfs mount outcome: success
+/// stands, a permission refusal (`EACCES`/`EPERM`, the
+/// rootless container shape where the runtime refuses a
+/// fresh pseudo-filesystem mount but allows binding the
+/// container's own) runs `bind`, and every other refusal
+/// is final. A denied bind keeps both errors so the
+/// refusal names the whole chain; nothing here ever
+/// reports success for an unmounted target.
+#[cfg(target_os = "linux")]
+fn pseudo_fs_outcome(
+    fresh: Result<(), nix::errno::Errno>,
+    bind: impl FnOnce() -> Result<(), nix::errno::Errno>,
+) -> Result<(), (nix::errno::Errno, Option<nix::errno::Errno>)> {
+    match fresh {
+        Ok(()) => Ok(()),
+        Err(error @ (nix::errno::Errno::EACCES | nix::errno::Errno::EPERM)) => {
+            bind().map_err(|bind_error| (error, Some(bind_error)))
+        }
+        Err(error) => Err((error, None)),
+    }
+}
+
+/// Mount the pseudo-filesystem `name` (`label` in
+/// messages) on `target` with `flags`, falling back to
+/// a recursive bind of the container's own `source`
+/// when the fresh mount is refused on permission
+/// grounds. The bind carries the runtime's masked
+/// submounts with it, so the step sees no more of
+/// `/proc` or `/sys` than the container itself does,
+/// and it is accepted only once verified to carry the
+/// same restrictive flags (remounting first when it
+/// does not; a locked-flag mount can refuse the
+/// remount while already carrying them). Any other
+/// refusal, a denied bind, or unverifiable flags
+/// refuse instead of running without the mount.
+/// Whether the mount on `target` carries every
+/// restrictive flag in `flags`, measured with
+/// `statvfs`. An unreadable target carries nothing:
+/// the caller refuses rather than trusting the bind.
+#[cfg(target_os = "linux")]
+fn pseudo_fs_flags_present(target: &Path, flags: nix::mount::MsFlags) -> bool {
+    use nix::mount::MsFlags;
+    use rustix::fs::StatVfsMountFlags;
+    let mut required = StatVfsMountFlags::empty();
+    for (mount_flag, vfs_flag) in [
+        (MsFlags::MS_RDONLY, StatVfsMountFlags::RDONLY),
+        (MsFlags::MS_NOSUID, StatVfsMountFlags::NOSUID),
+        (MsFlags::MS_NODEV, StatVfsMountFlags::NODEV),
+        (MsFlags::MS_NOEXEC, StatVfsMountFlags::NOEXEC),
+    ] {
+        if flags.contains(mount_flag) {
+            required |= vfs_flag;
+        }
+    }
+    rustix::fs::statvfs(target)
+        .map(|vfs| vfs.f_flag.contains(required))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_pseudo_fs(
+    label: &str,
+    name: &str,
+    source: &Path,
+    target: &Path,
+    flags: nix::mount::MsFlags,
+) -> Result<(), String> {
+    use nix::mount::{MsFlags, mount};
+    let fresh = mount(Some(name), target, Some(name), flags, None::<&str>);
+    pseudo_fs_outcome(fresh, || {
+        mount(
+            Some(source),
+            target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )?;
+        if pseudo_fs_flags_present(target, flags) {
+            return Ok(());
+        }
+        mount(
+            None::<&str>,
+            target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags,
+            None::<&str>,
+        )?;
+        if pseudo_fs_flags_present(target, flags) {
+            Ok(())
+        } else {
+            Err(nix::errno::Errno::EPERM)
+        }
+    })
+    .map_err(|(error, bind_error)| match bind_error {
+        Some(bind_error) => format!(
+            "unsupported: mounting {label} on {} denied: {error}; \
+             bind-mounting {} there also denied: {bind_error}; \
+             refusing instead of running without {}",
+            target.display(),
+            source.display(),
+            source.display()
+        ),
+        None => format!(
+            "unsupported: mounting {label} on {} denied: {error}; \
+             refusing instead of running without {}",
+            target.display(),
+            source.display()
+        ),
+    })
+}
+
 /// Mount procfs on `<root>/proc`, sysfs read-only on
 /// `<root>/sys` (flatpak's bubblewrap binds `/sys/block`
 /// and friends from the root), and bind-mount the real
@@ -3222,7 +3333,11 @@ fn exec_retry_busy(command: &mut Command, bound: Duration) -> std::io::Error {
 /// die when the step process exits, so root cleanup never
 /// walks a live procfs. A denied bind refuses the step
 /// instead of running it against plain files with wrong
-/// device semantics.
+/// device semantics. Where a fresh procfs/sysfs mount is
+/// refused on permission grounds, the container's own
+/// `/proc` or `/sys` is bound in instead; any other
+/// refusal, or a denied bind, refuses the step rather
+/// than running it without `/proc` or `/sys`.
 #[cfg(target_os = "linux")]
 fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
     use std::os::unix::fs::FileTypeExt;
@@ -3282,36 +3397,20 @@ fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
              {error}; refusing instead of a root a nested sandbox cannot use"
         )
     })?;
-    let proc = root.join("proc");
-    mount(
-        Some("proc"),
-        &proc,
-        Some("proc"),
+    mount_pseudo_fs(
+        "procfs",
+        "proc",
+        Path::new("/proc"),
+        &root.join("proc"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        None::<&str>,
-    )
-    .map_err(|error| {
-        format!(
-            "unsupported: mounting procfs on {} denied: {error}; \
-             refusing instead of running without /proc",
-            proc.display()
-        )
-    })?;
-    let sys = root.join("sys");
-    mount(
-        Some("sysfs"),
-        &sys,
-        Some("sysfs"),
+    )?;
+    mount_pseudo_fs(
+        "sysfs",
+        "sysfs",
+        Path::new("/sys"),
+        &root.join("sys"),
         MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        None::<&str>,
-    )
-    .map_err(|error| {
-        format!(
-            "unsupported: mounting sysfs on {} denied: {error}; \
-             refusing instead of running without /sys",
-            sys.display()
-        )
-    })?;
+    )?;
     if devtmpfs {
         // Kernel-created nodes with real major/minor:
         // pre-creating partition nodes would guess the
@@ -4295,6 +4394,47 @@ mod tests {
         std::fs::write(root.join("dev/null"), "stale").unwrap();
         prepare_dev_proc_sys(&root).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("dev/null")).unwrap(), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pseudo_fs_bind_fallback_only_on_permission_refusal() {
+        // Rootless container shape: fresh procfs/sysfs is
+        // refused EACCES while binding the container's own
+        // /proc or /sys is allowed. Only that permission
+        // refusal may fall back; any other fresh-mount
+        // failure, or a denied bind, refuses the step
+        // instead of running it without /proc or /sys.
+        use nix::errno::Errno;
+        use std::cell::Cell;
+        for refused in [Errno::EACCES, Errno::EPERM] {
+            let bound = Cell::new(false);
+            pseudo_fs_outcome(Err(refused), || {
+                bound.set(true);
+                Ok(())
+            })
+            .unwrap();
+            assert!(bound.get());
+            let error = pseudo_fs_outcome(Err(refused), || Err(Errno::EINVAL)).unwrap_err();
+            assert_eq!(error, (refused, Some(Errno::EINVAL)));
+        }
+        for refused in [Errno::EINVAL, Errno::ENOENT, Errno::ENOMEM] {
+            let bound = Cell::new(false);
+            let error = pseudo_fs_outcome(Err(refused), || {
+                bound.set(true);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error, (refused, None));
+            assert!(!bound.get());
+        }
+        let bound = Cell::new(false);
+        pseudo_fs_outcome(Ok(()), || {
+            bound.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!bound.get());
     }
 
     #[test]

@@ -149,9 +149,11 @@ pub struct SpecSummary {
 }
 
 impl SpecSummary {
-    /// Package name with the modelled flavor segments
-    /// expanded: `%{?flavor:-%{flavor}}`, `%{flavor}`, and
-    /// `%{?flavor}` against the modelled flavor definition.
+    /// Package name with the modelled segments expanded:
+    /// `%{?flavor:-%{flavor}}`, `%{flavor}`, and `%{?flavor}`
+    /// against the modelled flavor definition, modelled
+    /// literal defines, and `%{name}`/`%name` against the
+    /// expanded main name.
     /// Detection of those exact segments only, never general
     /// macro evaluation: any other macro segment, or a flavor
     /// segment with no modelled definition, fails closed as
@@ -162,6 +164,14 @@ impl SpecSummary {
     /// hand-built summary never expands a macro-bearing flavor
     /// into a package name.
     pub fn expanded_package_name(&self, name: &str) -> Result<String, BackendError> {
+        self.expanded_package_name_inner(name, true)
+    }
+
+    fn expanded_package_name_inner(
+        &self,
+        name: &str,
+        allow_name_segment: bool,
+    ) -> Result<String, BackendError> {
         if !name.contains('%') {
             validate_literal_scalar("package name", name, package_name_grammar()).map_err(
                 |_| {
@@ -193,6 +203,26 @@ impl SpecSummary {
                         .find(|(name, _)| name == ident)
                         .map(|(_, value)| (after, value.clone()))
                 });
+            // The main-name segment, braced or bare: a
+            // subpackage named through `%{name}` (the podman
+            // `%package -n %{name}sh` shape) expands from the
+            // main name, itself expanded without the segment
+            // so a recursive main name fails closed.
+            let name_segment = rest
+                .strip_prefix("%{name}")
+                .or_else(|| {
+                    rest.strip_prefix("%name").filter(|after| {
+                        !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                })
+                .map(|after| {
+                    let value = if allow_name_segment {
+                        self.expanded_package_name_inner(&self.name, false).ok()
+                    } else {
+                        None
+                    };
+                    (after, value)
+                });
             let (segment, prefix, value) =
                 if let Some(after) = rest.strip_prefix("%{?flavor:-%{flavor}}") {
                     (after, "-", self.flavor.clone())
@@ -200,6 +230,8 @@ impl SpecSummary {
                     (after, "", self.flavor.clone())
                 } else if let Some(after) = rest.strip_prefix("%{?flavor}") {
                     (after, "", self.flavor.clone())
+                } else if let Some((after, value)) = name_segment {
+                    (after, "", value)
                 } else if let Some((after, value)) = define_segment {
                     (after, "", Some(value))
                 } else {
@@ -211,9 +243,8 @@ impl SpecSummary {
                 };
             let Some(value) = value else {
                 return Err(BackendError::Unsupported(
-                    "package name carries the flavor macro but the spec carries no \
-                     modelled flavor definition; expected artifact names cannot be \
-                     derived without expansion"
+                    "package name carries macros outside the modelled flavor forms; \
+                     expected artifact names cannot be derived without expansion"
                         .into(),
                 ));
             };
@@ -3103,24 +3134,30 @@ fn text_value(item: &PreambleItem) -> Result<String, BackendError> {
 }
 
 /// One declared input value. Rendering joins literal segments
-/// verbatim, so an escaped `%%{name}` in a URL renders to the
-/// same summary text as the macro `%{name}`; the segment shape
-/// is the only record of which was declared, and the escaped
-/// form is literal percent text that must not expand, so a URL
-/// input carrying it in a literal segment fails closed here.
+/// verbatim, so an escaped `%%{name}` renders to the same
+/// summary text as the macro `%{name}`; the segment shape is
+/// the only record of which was declared, and the escaped form
+/// is literal percent text that must not expand, so an input
+/// carrying it in a literal segment fails closed here. A
+/// percent-encoded octet (`%2e`) is literal URL text, not an
+/// escaped macro, and stays.
 fn input_value(text: &Text) -> Result<String, BackendError> {
     let value = render_text(text)?.trim().to_owned();
     let escaped = text.segments.iter().any(|segment| {
         matches!(
             segment,
             TextSegment::Literal(literal)
-                if literal.contains("%{name}") || literal.contains("%{version}")
+                if literal.contains("%{")
+                    || literal
+                        .as_bytes()
+                        .windows(2)
+                        .any(|pair| pair[0] == b'%'
+                            && (pair[1].is_ascii_alphabetic() || pair[1] == b'_'))
         )
     });
-    if escaped && value.contains("://") {
+    if escaped {
         return Err(BackendError::Unsupported(
-            "macro URL source input is not supported; escaped %%{name}/%%{version} does not expand"
-                .into(),
+            "macro source input is not supported; an escaped macro does not expand".into(),
         ));
     }
     Ok(value)
@@ -3849,6 +3886,29 @@ echo gcc
                 format!("Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n{form}");
             assert!(parse_spec(&spec).is_ok(), "{form:?}");
         }
+    }
+
+    #[test]
+    fn expanded_package_name_expands_main_name_segment() {
+        // The podman shape: %package -n %{name}sh names the
+        // subpackage through the main name.
+        let summary = parse_spec(
+            "Name: podman\nVersion: 1\nRelease: 1\n%package -n %{name}sh\nSummary: sh\n%description -n %{name}sh\nsh\n",
+        )
+        .unwrap();
+        assert_eq!(
+            summary.expanded_package_name("%{name}sh").unwrap(),
+            "podmansh"
+        );
+        assert_eq!(
+            summary.expanded_package_name("%name-sh").unwrap(),
+            "podman-sh"
+        );
+        // A main name that is itself the name segment cannot
+        // recurse: it fails closed.
+        let mut recursive = summary.clone();
+        recursive.name = "%{name}".into();
+        assert!(recursive.expanded_package_name("%{name}sh").is_err());
     }
 
     #[test]

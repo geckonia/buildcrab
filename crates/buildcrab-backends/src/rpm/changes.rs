@@ -607,6 +607,14 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
 ";
 
     #[test]
+    fn escape_changelog_percent_doubles_every_percent() {
+        assert_eq!(escape_changelog_percent(""), "");
+        assert_eq!(escape_changelog_percent("no percent"), "no percent");
+        assert_eq!(escape_changelog_percent("100% done"), "100%% done");
+        assert_eq!(escape_changelog_percent("%% %x %"), "%%%% %%x %%");
+    }
+
+    #[test]
     fn converts_suse_changes_to_rpm_changelog() {
         assert_eq!(
             convert_suse_changes(SAMPLE, false).unwrap(),

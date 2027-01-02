@@ -2,13 +2,21 @@
 yanked = "deny"
 
 [licenses]
+# MPL-2.0 is file-level copyleft: an unmodified MPL-2.0
+# dependency (colored, via alpm-parsers) combines with
+# this Apache-2.0 code without relicensing it, and the
+# MPL-2.0 source stays available from its crate. Zlib is
+# permissive. Both are allowed as licences, not excepted
+# per package.
 allow = [
   "Apache-2.0",
   "BSD-2-Clause",
   "BSD-3-Clause",
   "bzip2-1.0.6",
   "MIT",
+  "MPL-2.0",
   "Unicode-3.0",
+  "Zlib",
 ]
 
 [bans]
@@ -19,13 +27,3 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 
-[[licenses.exceptions]]
-allow = ["MPL-2.0"]
-name = "colored"
-
-# The opensuse-source-validator dependency tree (pgp
-# signature verification) carries this permissive licence,
-# excepted by package rather than allowed tree-wide.
-[[licenses.exceptions]]
-allow = ["Zlib"]
-name = "zlib-rs"

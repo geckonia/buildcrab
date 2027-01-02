@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use buildcrab_core::backend::{BackendError, InputSource};
 use buildcrab_core::contract::BuildRequest;
+use buildcrab_core::engine::declared_url_file_name;
 
 use crate::rpm::config::RpmConfig;
 use crate::rpm::spec::SpecSummary;
@@ -194,29 +195,15 @@ impl StagedReport {
 fn destination_name(origin: &InputSource) -> Option<String> {
     let name = match origin {
         InputSource::File(path) => path.file_name()?.to_str()?.to_owned(),
-        // The destination is the fragment's last segment
-        // when the URL carries one (`.../v1.tar.gz#/name-1.tar.gz`
-        // is the rpm rename form: rpmbuild reads the source
-        // under the fragment name), else the URL path's last
-        // segment. A query is not part of the file name.
-        InputSource::Url(url) => {
-            let parsed = url::Url::parse(url).ok()?;
-            match parsed
-                .fragment()
-                .filter(|fragment| fragment.starts_with('/') && fragment.len() > 1)
-            {
-                Some(fragment) => fragment
-                    .rsplit('/')
-                    .next()
-                    .filter(|segment| !segment.is_empty())?
-                    .to_owned(),
-                None => parsed
-                    .path_segments()?
-                    .next_back()
-                    .filter(|segment| !segment.is_empty())?
-                    .to_owned(),
-            }
-        }
+        // The shared declared-URL extraction: the fragment's
+        // last segment when the URL carries a rename
+        // fragment (`.../v1.tar.gz#/name-1.tar.gz` is the rpm
+        // rename form: rpmbuild reads the source under the
+        // fragment name), else the URL path's last segment.
+        // Pairing a present source-tree file uses the same
+        // extraction; the literal check below is the staging
+        // rule on top of it.
+        InputSource::Url(url) => declared_url_file_name(url)?,
         InputSource::Generated => return None,
     };
     literal_name(name)
@@ -543,6 +530,20 @@ mod tests {
                 "{url}"
             );
         }
+        // The pairing/staging distinction, on the shared
+        // extraction: a percent-bearing file name pairs
+        // with the present source-tree file of that name,
+        // but it is not a literal RPM staging destination.
+        assert_eq!(
+            declared_url_file_name("https://example.invalid/a%20b.tar.gz").as_deref(),
+            Some("a%20b.tar.gz")
+        );
+        assert_eq!(
+            destination_name(&InputSource::Url(
+                "https://example.invalid/a%20b.tar.gz".to_owned()
+            )),
+            None
+        );
     }
 
     #[test]

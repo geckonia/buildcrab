@@ -98,7 +98,7 @@ pub(crate) fn run_run(request_path: &Path, verdict_path: &Path, registry: &Regis
                         .and_then(|recipe| registry.detect_selection(recipe).ok().flatten()),
                 }
                 .and_then(|selected| selected.backend().declare(&request).ok())
-                .map(|declaration| {
+                .and_then(|declaration| {
                     engine::pair_source_tree_url_inputs(&request, &declaration, request.sources())
                 })
                 .unwrap_or(request);
@@ -414,6 +414,12 @@ mod tests {
             !text.contains("no materialized file"),
             "URL source not paired with present file: {text}"
         );
+        // Positive proof pairing ran: a declaration failure
+        // skips pairing and its unrelated diagnostic would
+        // pass the negative assertion above, so the verdict
+        // must have reached the build stage, as the claimed
+        // request below does.
+        assert_eq!(value["stage"], "build", "{text}");
     }
 
     #[cfg(feature = "rpm")]

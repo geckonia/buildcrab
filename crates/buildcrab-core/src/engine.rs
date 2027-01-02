@@ -71,18 +71,27 @@ pub fn info(registry: &Registry) -> Result<Info, BackendError> {
 /// (source view) and the JSON surface (request sources) pair
 /// through here, so a declared URL stages identically on
 /// either.
+///
+/// Returns the replacement request only when pairing added
+/// an input; `None` means unchanged and the caller retains
+/// its original request, so a declaration with no pairable
+/// URL clones neither the request nor its materialized list.
 pub fn pair_source_tree_url_inputs(
     request: &BuildRequest,
     declaration: &Declaration,
     sources: &Path,
-) -> BuildRequest {
-    let mut materialized: Vec<MaterializedInput> = request.materialized_inputs().to_vec();
-    let mut added = false;
+) -> Option<BuildRequest> {
+    let mut materialized: Option<Vec<MaterializedInput>> = None;
     for input in &declaration.inputs {
         let InputSource::Url(url) = &input.source else {
             continue;
         };
-        if materialized.iter().any(|entry| entry.url() == url) {
+        let already = request
+            .materialized_inputs()
+            .iter()
+            .chain(materialized.iter().flatten())
+            .any(|entry| entry.url() == url);
+        if already {
             continue;
         }
         let Some(name) = declared_url_file_name(url) else {
@@ -92,14 +101,13 @@ pub fn pair_source_tree_url_inputs(
         if file.is_file()
             && let Ok(entry) = MaterializedInput::new(url.clone(), file)
         {
-            materialized.push(entry);
-            added = true;
+            materialized
+                .get_or_insert_with(|| request.materialized_inputs().to_vec())
+                .push(entry);
         }
     }
-    if added && let Ok(updated) = request.clone().with_materialized_inputs(materialized) {
-        return updated;
-    }
-    request.clone()
+    materialized
+        .and_then(|materialized| request.clone().with_materialized_inputs(materialized).ok())
 }
 
 /// The source-tree file name a declared URL names: the
@@ -3612,7 +3620,8 @@ mod tests {
             ],
             ..Declaration::default()
         };
-        let paired = pair_source_tree_url_inputs(&request, &declaration, &sources);
+        let paired = pair_source_tree_url_inputs(&request, &declaration, &sources)
+            .expect("present files pair");
         let urls: Vec<&str> = paired
             .materialized_inputs()
             .iter()
@@ -3642,10 +3651,22 @@ mod tests {
                 .unwrap(),
             ])
             .unwrap();
-        let paired = pair_source_tree_url_inputs(&request, &declaration, &sources);
+        let paired = pair_source_tree_url_inputs(&request, &declaration, &sources)
+            .expect("the unpaired URL still pairs");
         assert_eq!(paired.materialized_inputs()[0].file(), explicit);
         assert_eq!(paired.materialized_inputs().len(), 2);
         assert_eq!(declared_url_file_name("https://example.invalid/"), None);
+        // Nothing pairable is no replacement at all: the
+        // caller retains its original request.
+        let absent = Declaration {
+            inputs: vec![Input {
+                name: "Source".into(),
+                source: InputSource::Url("https://example.invalid/absent-1.tar.gz".into()),
+            }],
+            ..Declaration::default()
+        };
+        assert!(pair_source_tree_url_inputs(&request, &absent, &sources).is_none());
+        assert!(pair_source_tree_url_inputs(&request, &Declaration::default(), &sources).is_none());
     }
 
     fn make_fixture() -> Fixture {

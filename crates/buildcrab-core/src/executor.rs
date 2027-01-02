@@ -3235,25 +3235,12 @@ fn pseudo_fs_outcome(
     }
 }
 
-/// Mount the pseudo-filesystem `name` (`label` in
-/// messages) on `target` with `flags`, falling back to
-/// a recursive bind of the container's own `source`
-/// when the fresh mount is refused on permission
-/// grounds. The bind carries the runtime's masked
-/// submounts with it, so the step sees no more of
-/// `/proc` or `/sys` than the container itself does,
-/// and it is accepted only once verified to carry the
-/// same restrictive flags (remounting first when it
-/// does not; a locked-flag mount can refuse the
-/// remount while already carrying them). Any other
-/// refusal, a denied bind, or unverifiable flags
-/// refuse instead of running without the mount.
 /// Whether the mount on `target` carries every
 /// restrictive flag in `flags`, measured with
 /// `statvfs`. An unreadable target carries nothing:
 /// the caller refuses rather than trusting the bind.
 #[cfg(target_os = "linux")]
-fn pseudo_fs_flags_present(target: &Path, flags: nix::mount::MsFlags) -> bool {
+fn mount_flags_present(target: &Path, flags: nix::mount::MsFlags) -> bool {
     use nix::mount::MsFlags;
     use rustix::fs::StatVfsMountFlags;
     let mut required = StatVfsMountFlags::empty();
@@ -3272,6 +3259,70 @@ fn pseudo_fs_flags_present(target: &Path, flags: nix::mount::MsFlags) -> bool {
         .unwrap_or(false)
 }
 
+/// Decide the remount after a bind: flags already
+/// present stand without a remount (a locked-flag
+/// mount can refuse the remount while already
+/// carrying them, the rootless container shape);
+/// missing flags run `remount`, which reports
+/// whether the flags are present afterwards, and
+/// still-missing flags refuse instead of running
+/// against a mount without them.
+#[cfg(target_os = "linux")]
+fn remount_for_flags(
+    present: bool,
+    remount: impl FnOnce() -> Result<bool, nix::errno::Errno>,
+) -> Result<(), nix::errno::Errno> {
+    if present {
+        return Ok(());
+    }
+    if remount()? {
+        Ok(())
+    } else {
+        Err(nix::errno::Errno::EPERM)
+    }
+}
+
+/// Bind `source` on `target` (recursively when
+/// `recursive`) and accept it only once verified to
+/// carry every restrictive flag in `flags`,
+/// remounting first when it does not. A denied bind
+/// or remount, or unverifiable flags, refuse.
+#[cfg(target_os = "linux")]
+fn bind_with_flags(
+    source: &Path,
+    target: &Path,
+    flags: nix::mount::MsFlags,
+    recursive: bool,
+) -> Result<(), nix::errno::Errno> {
+    use nix::mount::{MsFlags, mount};
+    let mut bind_flags = MsFlags::MS_BIND;
+    if recursive {
+        bind_flags |= MsFlags::MS_REC;
+    }
+    mount(Some(source), target, None::<&str>, bind_flags, None::<&str>)?;
+    remount_for_flags(mount_flags_present(target, flags), || {
+        mount(
+            None::<&str>,
+            target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags,
+            None::<&str>,
+        )?;
+        Ok(mount_flags_present(target, flags))
+    })
+}
+
+/// Mount the pseudo-filesystem `name` (`label` in
+/// messages) on `target` with `flags`, falling back to
+/// a recursive bind of the container's own `source`
+/// when the fresh mount is refused on permission
+/// grounds. The bind carries the runtime's masked
+/// submounts with it, so the step sees no more of
+/// `/proc` or `/sys` than the container itself does,
+/// and it is accepted only once verified to carry the
+/// same restrictive flags. Any other refusal, a
+/// denied bind, or unverifiable flags refuse instead
+/// of running without the mount.
 #[cfg(target_os = "linux")]
 fn mount_pseudo_fs(
     label: &str,
@@ -3280,48 +3331,26 @@ fn mount_pseudo_fs(
     target: &Path,
     flags: nix::mount::MsFlags,
 ) -> Result<(), String> {
-    use nix::mount::{MsFlags, mount};
+    use nix::mount::mount;
     let fresh = mount(Some(name), target, Some(name), flags, None::<&str>);
-    pseudo_fs_outcome(fresh, || {
-        mount(
-            Some(source),
-            target,
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REC,
-            None::<&str>,
-        )?;
-        if pseudo_fs_flags_present(target, flags) {
-            return Ok(());
-        }
-        mount(
-            None::<&str>,
-            target,
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags,
-            None::<&str>,
-        )?;
-        if pseudo_fs_flags_present(target, flags) {
-            Ok(())
-        } else {
-            Err(nix::errno::Errno::EPERM)
-        }
-    })
-    .map_err(|(error, bind_error)| match bind_error {
-        Some(bind_error) => format!(
-            "unsupported: mounting {label} on {} denied: {error}; \
+    pseudo_fs_outcome(fresh, || bind_with_flags(source, target, flags, true)).map_err(
+        |(error, bind_error)| match bind_error {
+            Some(bind_error) => format!(
+                "unsupported: mounting {label} on {} denied: {error}; \
              bind-mounting {} there also denied: {bind_error}; \
              refusing instead of running without {}",
-            target.display(),
-            source.display(),
-            source.display()
-        ),
-        None => format!(
-            "unsupported: mounting {label} on {} denied: {error}; \
+                target.display(),
+                source.display(),
+                source.display()
+            ),
+            None => format!(
+                "unsupported: mounting {label} on {} denied: {error}; \
              refusing instead of running without {}",
-            target.display(),
-            source.display()
-        ),
-    })
+                target.display(),
+                source.display()
+            ),
+        },
+    )
 }
 
 /// Mount procfs on `<root>/proc`, sysfs read-only on
@@ -3337,7 +3366,10 @@ fn mount_pseudo_fs(
 /// refused on permission grounds, the container's own
 /// `/proc` or `/sys` is bound in instead; any other
 /// refusal, or a denied bind, refuses the step rather
-/// than running it without `/proc` or `/sys`.
+/// than running it without `/proc` or `/sys`. The
+/// device-node binds are likewise accepted only once
+/// verified nosuid/noexec, remounting first when the
+/// bind does not already carry them.
 #[cfg(target_os = "linux")]
 fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
     use std::os::unix::fs::FileTypeExt;
@@ -3465,22 +3497,12 @@ fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
                 source.display()
             ));
         }
-        mount(
-            Some(&source),
+        bind_with_flags(
+            &source,
             &target,
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
+            MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+            false,
         )
-        .and_then(|()| {
-            mount(
-                None::<&str>,
-                &target,
-                None::<&str>,
-                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
-                None::<&str>,
-            )
-        })
         .map_err(|error| {
             format!(
                 "unsupported: bind-mounting {} on {} denied: {error}; \
@@ -4435,6 +4457,48 @@ mod tests {
         })
         .unwrap();
         assert!(!bound.get());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_remount_only_when_flags_missing() {
+        // Locked-flag shape shared by the proc/sys bind
+        // fallback and the device-node binds: flags the
+        // bind already carries stand without a remount
+        // the locked mount can refuse; missing flags
+        // remount once and refuse when still missing or
+        // the remount itself is denied.
+        use nix::errno::Errno;
+        use std::cell::Cell;
+        let remounted = Cell::new(false);
+        remount_for_flags(true, || {
+            remounted.set(true);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!remounted.get());
+        let remounted = Cell::new(false);
+        remount_for_flags(false, || {
+            remounted.set(true);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(remounted.get());
+        assert_eq!(
+            remount_for_flags(false, || Ok(false)).unwrap_err(),
+            Errno::EPERM
+        );
+        assert_eq!(
+            remount_for_flags(false, || Err(Errno::EINVAL)).unwrap_err(),
+            Errno::EINVAL
+        );
+        // An unreadable target carries nothing, so the
+        // caller remounts and then refuses rather than
+        // trusting the bind.
+        assert!(!mount_flags_present(
+            Path::new("/nonexistent-buildcrab-target"),
+            nix::mount::MsFlags::MS_NOSUID
+        ));
     }
 
     #[test]

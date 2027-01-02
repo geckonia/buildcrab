@@ -22,6 +22,7 @@
 //! at the dispatch boundary; it never exits 101.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use buildcrab_core::backend::{BackendError, Registry};
@@ -140,17 +141,35 @@ fn path_args(args: &[OsString], count: usize) -> Option<Vec<PathBuf>> {
     Some(rest.iter().map(PathBuf::from).collect())
 }
 
-fn subcommand_help(name: &str) -> i32 {
+/// A diagnostic on stderr that can never panic the public
+/// entry point when stderr itself is unwritable.
+fn diagnostic(message: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
+/// Subcommand help to `out`: a failed write (a full disk, a
+/// closed pipe) is a failure code, never a panic, and help
+/// promises no verdict on either path.
+fn subcommand_help<W: std::io::Write>(name: &str, out: &mut W) -> i32 {
     let mut cli = Cli::command();
-    if let Some(sub) = cli.find_subcommand_mut(name) {
-        let _ = sub.write_long_help(&mut std::io::stdout());
-        println!();
+    let Some(sub) = cli.find_subcommand_mut(name) else {
+        return 1;
+    };
+    match sub
+        .write_long_help(out)
+        .and_then(|()| writeln!(out))
+        .and_then(|()| out.flush())
+    {
+        Ok(()) => 0,
+        Err(error) => {
+            diagnostic(&format!("buildcrab: cannot write {name} help: {error}"));
+            1
+        }
     }
-    0
 }
 
 fn usage(shape: &str) -> Surface {
-    eprintln!("usage: buildcrab {shape}");
+    diagnostic(&format!("usage: buildcrab {shape}"));
     Surface::Done(1)
 }
 
@@ -158,7 +177,10 @@ fn dispatch(args: &[OsString]) -> Option<Surface> {
     match args.first().map(OsString::as_os_str) {
         Some(first) if first == "info" => {
             if args.len() == 2 && is_help(&args[1]) {
-                return Some(Surface::Done(subcommand_help("info")));
+                return Some(Surface::Done(subcommand_help(
+                    "info",
+                    &mut std::io::stdout().lock(),
+                )));
             }
             Some(match path_args(&args[1..], 1) {
                 Some(paths) => Surface::Info(paths.into_iter().next().expect("count checked")),
@@ -167,7 +189,10 @@ fn dispatch(args: &[OsString]) -> Option<Surface> {
         }
         Some(first) if first == "run" => {
             if args.len() == 2 && is_help(&args[1]) {
-                return Some(Surface::Done(subcommand_help("run")));
+                return Some(Surface::Done(subcommand_help(
+                    "run",
+                    &mut std::io::stdout().lock(),
+                )));
             }
             Some(match path_args(&args[1..], 2) {
                 Some(paths) => {
@@ -192,13 +217,34 @@ fn dispatch(args: &[OsString]) -> Option<Surface> {
 /// shapes directly.
 pub const SELF_EXEC_TOKEN: &str = "__buildcrab-engine";
 
+/// The engine surfaces a prefixed call may name, for the
+/// diagnostic when it names none of them.
+const ENGINE_USAGE: &str = "usage: buildcrab __buildcrab-engine info <info.json>\n       buildcrab __buildcrab-engine run <request.json> <verdict.json>";
+
 /// Embedder entry: own only the self-exec token, the
 /// identity-drop helper token and the bwrap shim shape.
 /// Bare `info`/`run` stays the embedder's own CLI surface,
 /// unlike [`run_dispatch_os`] for the standalone binary.
 pub fn run_embedder_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
+    run_embedder_dispatch_os_to(program, args, &mut std::io::stderr().lock())
+}
+
+fn run_embedder_dispatch_os_to<W: std::io::Write>(
+    program: &OsStr,
+    args: &[OsString],
+    usage_out: &mut W,
+) -> Option<i32> {
     if args.first().is_some_and(|arg| arg == SELF_EXEC_TOKEN) {
-        return run_dispatch_os(program, &args[1..]).or(Some(1));
+        return match run_dispatch_os(program, &args[1..]) {
+            Some(code) => Some(code),
+            None => {
+                // The prefixed call named no engine surface:
+                // say what it expects. Unprefixed argv stays
+                // the embedder's and is never diagnosed here.
+                let _ = writeln!(usage_out, "{ENGINE_USAGE}");
+                Some(1)
+            }
+        };
     }
     if let Some(code) = bwrap_shim::run_if_shim(program, args) {
         return Some(code);
@@ -220,27 +266,31 @@ pub fn run_dispatch_os(program: &OsStr, args: &[OsString]) -> Option<i32> {
     if let Some(code) = executor::run_exec_helper(args) {
         return Some(code);
     }
-    let surface = dispatch(args)?;
-    // Resolve the verdict path before execution so even a panic
-    // can write the promised verdict: `run` names it in argv;
-    // `info` and help promise no verdict at all.
-    let verdict_path = match &surface {
-        Surface::Run { verdict, .. } => Some(verdict.clone()),
+    // Resolve the promised verdict path from the argv shape
+    // before anything runs, so even a panic can write it:
+    // `run` names it in argv; `info` and help promise no
+    // verdict at all.
+    let verdict_path = match args.first().map(OsString::as_os_str) {
+        Some(first) if first == "run" => {
+            path_args(&args[1..], 2).map(|paths| paths.into_iter().nth(1).expect("count checked"))
+        }
         _ => None,
     };
-    // A panic anywhere in execution becomes a refusal verdict
-    // on the promised surface and exit 1, never exit 101.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(surface)));
-    Some(match result {
+    // Dispatch and execution share one panic boundary: a
+    // panic anywhere in either becomes a refusal verdict on
+    // the promised surface and exit 1, never exit 101.
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(args).map(execute)));
+    match result {
         Ok(code) => code,
         Err(_) => {
-            eprintln!("buildcrab: internal error; refusing");
+            diagnostic("buildcrab: internal error; refusing");
             if let Some(path) = &verdict_path {
                 json::write_refusal_verdict(path, "internal error; refusing");
             }
-            1
+            Some(1)
         }
-    })
+    }
 }
 
 fn execute(surface: Surface) -> i32 {
@@ -250,7 +300,9 @@ fn execute(surface: Surface) -> i32 {
     let registry = match registry() {
         Ok(registry) => registry,
         Err(error) => {
-            eprintln!("buildcrab: cannot build backend registry: {error}");
+            diagnostic(&format!(
+                "buildcrab: cannot build backend registry: {error}"
+            ));
             if let Surface::Run { verdict, .. } = &surface {
                 json::write_refusal_verdict(
                     verdict,
@@ -264,5 +316,79 @@ fn execute(surface: Surface) -> i32 {
         Surface::Info(path) => json::run_info(&path, &registry),
         Surface::Run { request, verdict } => json::run_run(&request, &verdict, &registry),
         Surface::Done(code) => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(28))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(28))
+        }
+    }
+
+    struct FlushFailingWriter;
+
+    impl std::io::Write for FlushFailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(28))
+        }
+    }
+
+    #[test]
+    fn subcommand_help_write_failure_is_a_code_not_a_panic() {
+        for name in ["info", "run"] {
+            assert_eq!(subcommand_help(name, &mut FailingWriter), 1, "{name}");
+            assert_eq!(subcommand_help(name, &mut FlushFailingWriter), 1, "{name}");
+            let mut out = Vec::new();
+            assert_eq!(subcommand_help(name, &mut out), 0, "{name}");
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(name), "{text}");
+        }
+    }
+
+    #[test]
+    fn prefixed_call_without_a_surface_refuses_with_usage() {
+        assert!(ENGINE_USAGE.contains("info <info.json>"), "{ENGINE_USAGE}");
+        assert!(
+            ENGINE_USAGE.contains("run <request.json> <verdict.json>"),
+            "{ENGINE_USAGE}"
+        );
+        for tokens in [vec![SELF_EXEC_TOKEN], vec![SELF_EXEC_TOKEN, "frobnicate"]] {
+            let argv: Vec<OsString> = tokens.iter().map(OsString::from).collect();
+            let mut usage = Vec::new();
+            assert_eq!(
+                run_embedder_dispatch_os_to(OsStr::new("geectl"), &argv, &mut usage),
+                Some(1),
+                "{tokens:?}"
+            );
+            let usage = String::from_utf8(usage).unwrap();
+            assert!(usage.contains("info <info.json>"), "{usage}");
+            assert!(
+                usage.contains("run <request.json> <verdict.json>"),
+                "{usage}"
+            );
+        }
+        // Unprefixed embedder argv is not the engine's to
+        // diagnose: it falls through untouched and silent.
+        let argv = vec![OsString::from("frobnicate")];
+        let mut usage = Vec::new();
+        assert_eq!(
+            run_embedder_dispatch_os_to(OsStr::new("geectl"), &argv, &mut usage),
+            None
+        );
+        assert!(usage.is_empty(), "{usage:?}");
     }
 }

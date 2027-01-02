@@ -76,7 +76,7 @@ pub fn run_cli_os(args: &[OsString]) -> i32 {
 /// becomes a refusal verdict and exit 1, never exit 101.
 fn run_obs(args: &[OsString]) -> i32 {
     if let Some(message) = obs_refusal(args) {
-        eprintln!("buildcrab: {message}");
+        obs::diagnostic(&format!("buildcrab: {message}"));
         obs::write_env_refusal(&message, ErrorKind::InvalidRequest);
         return 1;
     }
@@ -84,24 +84,14 @@ fn run_obs(args: &[OsString]) -> i32 {
         .iter()
         .map(|arg| arg.to_str().expect("checked UTF-8").to_owned())
         .collect();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let registry = match registry() {
-            Ok(registry) => registry,
-            Err(error) => {
-                eprintln!("buildcrab: cannot build backend registry: {error}");
-                obs::write_env_refusal(
-                    &format!("cannot build backend registry: {error}"),
-                    ErrorKind::Engine,
-                );
-                return 1;
-            }
-        };
-        obs::run(&text, &registry)
-    }));
+    // The OBS surface builds its registry only for a parsed
+    // build, so help never reaches a verdict write through
+    // registry construction or a failed help write.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| obs::run(&text)));
     match result {
         Ok(code) => code,
         Err(_) => {
-            eprintln!("buildcrab: internal error; refusing");
+            obs::diagnostic("buildcrab: internal error; refusing");
             obs::write_env_refusal("internal error; refusing", ErrorKind::Engine);
             1
         }

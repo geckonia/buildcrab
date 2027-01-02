@@ -323,6 +323,7 @@ mod tests {
         assert_eq!(names.len(), if cfg!(unix) { 2 } else { 1 }, "{names:?}");
     }
 
+    #[cfg(feature = "rpm")]
     #[test]
     fn run_build_attempts_and_reports_verdict() {
         let dir = tempfile::tempdir().unwrap();
@@ -356,6 +357,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rpm")]
     #[test]
     fn run_claimed_request_reaches_build_step_execution() {
         // The claimed rpm plan's build step declares a login

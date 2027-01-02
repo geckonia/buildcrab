@@ -69,7 +69,7 @@ preinstallimage = ["dispatch"]
 obs-harness = ["obs-conversion"]
 
 [dependencies]
-buildcrab-core = { version = "0.1.2", path = "../buildcrab-core" }
+buildcrab-core = { version = "0.1.3", path = "../buildcrab-core" }
 # The dispatch CLI definition (info/run help, man pages,
 # completions) lives with the dispatch it describes, so an
 # embedder self-executing the engine and the standalone

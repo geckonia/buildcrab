@@ -1949,8 +1949,8 @@ fn apply_reproducible_profile(
 /// `optflags`/payload/`source_date_epoch`/
 /// `_buildtime` undefine, and a `source_date_epoch` or
 /// `_buildtime` definition inconsistent with the declared
-/// epoch. Consistent, equivalent-spelling, or unthreaded
-/// literal definitions pass. Only the plausible
+/// epoch. Consistent, equivalent-spelling, unthreaded,
+/// or fixed-thread literal definitions pass. Only the plausible
 /// line shapes are judged (`%define`, `%global`,
 /// `%undefine`, and the braced colon and whitespace
 /// spellings, every complete directive in a line, with
@@ -2363,49 +2363,97 @@ pub(crate) fn macro_override_names(
 
 #[cfg(feature = "rpm")]
 /// Macro-family inputs from the caller's macro
-/// environment: the literal `%pythons` build set and
-/// `%primary_python` flavor, judged in rpm's precedence
-/// order (backend config, distro macros, caller defines).
-/// A non-literal or undefined value drops the input, so
-/// `%python_subpackages` refuses instead of guessing.
+/// environment: the literal `%pythons` build set, the
+/// `%primary_python` flavor, and every `skip_*` state,
+/// judged in rpm's precedence order (backend config,
+/// distro macros, caller defines). A non-literal,
+/// continued, bare, or undefined value drops the input
+/// it overrides, so a stale lower layer never stands
+/// and `%python_subpackages` refuses instead of
+/// guessing; a defined `skip_<flavor>` excludes that
+/// flavor and an undefined one accounts for the name.
 fn macro_family_inputs(
     request: &BuildRequest,
     config: &RpmConfig,
 ) -> Result<MacroFamilyInputs, BackendError> {
     let mut values: [Option<String>; 2] = [None, None];
-    let mut apply = |set: &MacroSet| {
+    let mut skip_states: Vec<(String, bool)> = Vec::new();
+    fn record_skip(skip_states: &mut Vec<(String, bool)>, name: String, defined: bool) {
+        if let Some(state) = skip_states.iter_mut().find(|(seen, _)| *seen == name) {
+            state.1 = defined;
+        } else {
+            skip_states.push((name, defined));
+        }
+    }
+    let apply = |set: &MacroSet,
+                 values: &mut [Option<String>; 2],
+                 skip_states: &mut Vec<(String, bool)>| {
         for (slot, name) in values.iter_mut().zip(["pythons", "primary_python"]) {
             if set.is_undefined(name) {
                 *slot = None;
             } else if let Some(value) = set.get(name) {
                 *slot = Some(value.to_owned());
+            } else if set.is_defined(name) {
+                // Defined without a single-line literal
+                // value (a continued definition): the
+                // lower layer is overridden, not retained.
+                *slot = None;
             }
         }
+        let mut candidates: Vec<String> = Vec::new();
+        for name in set
+            .definitions()
+            .into_iter()
+            .map(|(name, _)| name)
+            .chain(set.undefines())
+        {
+            if name.starts_with("skip_") && !candidates.contains(&name) {
+                candidates.push(name);
+            }
+        }
+        for name in candidates {
+            let defined = set.is_defined(&name);
+            record_skip(skip_states, name, defined);
+        }
     };
-    apply(config.macros());
+    apply(config.macros(), &mut values, &mut skip_states);
     for (key, setting) in request.distro().settings() {
         if key == "macros" && !setting.iter().all(|value| value.trim_ascii().is_empty()) {
-            apply(&MacroSet::parse_rpmmacros(&format!(
-                "{}\n",
-                setting.join("\n")
-            ))?);
+            apply(
+                &MacroSet::parse_rpmmacros(&format!("{}\n", setting.join("\n")))?,
+                &mut values,
+                &mut skip_states,
+            );
         }
     }
     for define in request.defines() {
+        // A bare caller define defines the name to the
+        // empty string, as `apply_request_values`
+        // applies it: it clears the slot it overrides.
         let (name, value) = match define.split_once([' ', '\t']) {
             Some((name, value)) => (name, value.trim_ascii()),
-            None => continue,
+            None => (define.as_str(), ""),
         };
+        let base = name.split('(').next().unwrap_or(name);
         for (slot, wanted) in values.iter_mut().zip(["pythons", "primary_python"]) {
-            if name == wanted {
-                *slot = Some(value.to_owned());
+            if base == wanted {
+                *slot = Some(if base == name {
+                    value.to_owned()
+                } else {
+                    // A parametric definition carries no
+                    // literal flavor value.
+                    String::new()
+                });
             }
         }
+        if base.starts_with("skip_") {
+            record_skip(&mut skip_states, base.to_owned(), true);
+        }
     }
-    Ok(MacroFamilyInputs::from_macro_values(
-        values[0].as_deref(),
-        values[1].as_deref(),
-    ))
+    Ok(
+        MacroFamilyInputs::from_macro_values(values[0].as_deref(), values[1].as_deref())
+            .with_skip_states(skip_states),
+    )
 }
 
 #[cfg(feature = "rpm")]
@@ -6713,6 +6761,68 @@ data:
                 "{stamp} does not win in:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn macro_family_inputs_judge_layers_and_skips() {
+        use buildcrab_core::contract::DistroConfig;
+        let mut config = RpmConfig::default();
+        config
+            .macros_mut()
+            .define("pythons", "python311 python313")
+            .unwrap();
+        config
+            .macros_mut()
+            .define("primary_python", "python313")
+            .unwrap();
+        config.macros_mut().define("skip_python311", "1").unwrap();
+        let inputs = macro_family_inputs(&request(), &config).unwrap();
+        assert_eq!(
+            inputs.pythons(),
+            Some(["python311".to_owned(), "python313".to_owned()].as_slice())
+        );
+        assert_eq!(inputs.primary_python(), Some("python313"));
+        assert_eq!(inputs.skipped_flavors(), ["python311"]);
+        // A bare caller define clears the flavor slot it
+        // overrides instead of retaining the lower layer.
+        let bare = request().with_defines(vec!["pythons".into()]).unwrap();
+        assert_eq!(macro_family_inputs(&bare, &config).unwrap().pythons(), None);
+        // A continued distro definition likewise drops
+        // the slot, and a distro undefine accounts for a
+        // skip name without excluding the flavor.
+        let continued = request().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    vec![
+                        "%pythons python311 \\".into(),
+                        "python313".into(),
+                        "%undefine skip_python311".into(),
+                    ],
+                )
+                .unwrap(),
+        );
+        let inputs = macro_family_inputs(&continued, &config).unwrap();
+        assert_eq!(inputs.pythons(), None);
+        assert!(inputs.skipped_flavors().is_empty());
+        assert!(
+            inputs
+                .accounted_skip_names()
+                .iter()
+                .any(|name| name == "skip_python311")
+        );
+        // A caller skip define excludes its flavor beside
+        // the config skip.
+        let caller_skip = request()
+            .with_defines(vec!["skip_python313 1".into()])
+            .unwrap();
+        assert_eq!(
+            macro_family_inputs(&caller_skip, &config)
+                .unwrap()
+                .skipped_flavors(),
+            ["python311", "python313"]
+        );
     }
 
     #[test]

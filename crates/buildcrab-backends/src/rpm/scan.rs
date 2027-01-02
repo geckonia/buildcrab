@@ -773,6 +773,20 @@ struct Taint {
 }
 
 impl Taint {
+    fn any(self) -> bool {
+        self.changelog
+            || self.package
+            || self.include
+            || self.side_changelog
+            || self.side_package
+            || self.side_include
+            || self.defines
+            || self.newline_changelog
+            || self.newline_package
+            || self.newline_include
+            || self.newline_ending
+    }
+
     fn or(&mut self, other: Taint) {
         self.changelog |= other.changelog;
         self.package |= other.package;
@@ -1787,6 +1801,11 @@ struct Scanner {
     /// untouched name and an explicitly undefined one both
     /// read open.
     overridden_names: HashSet<String>,
+    /// The caller-environment subset of `overridden_names`,
+    /// seeded before the scan and never mutated by it: a
+    /// spec definition is judged by its tracked body, a
+    /// caller definition has no body to judge.
+    caller_overridden_names: HashSet<String>,
     /// Unmodelled generation may have defined any name, so
     /// no family expansion is trusted past it.
     any_name_overridden: bool,
@@ -2822,6 +2841,9 @@ pub(crate) fn scan_spec_for_arch<'a>(
     scanner.request_arch = request_arch.map(str::to_owned);
     scanner
         .overridden_names
+        .extend(overridden_names.iter().cloned());
+    scanner
+        .caller_overridden_names
         .extend(overridden_names.iter().cloned());
     let mut lines = Vec::with_capacity(physical.len());
     let mut include_present = false;
@@ -3932,6 +3954,7 @@ impl Scanner {
             build_arch_pending: false,
             build_arch: None,
             overridden_names: HashSet::new(),
+            caller_overridden_names: HashSet::new(),
             any_name_overridden: false,
             defined_after_spliced: HashSet::new(),
             replacement_uncertain_names: HashSet::new(),
@@ -4385,6 +4408,62 @@ impl Scanner {
         self.mark_replacement(&name);
     }
 
+    /// Whether every macro reference inside a modelled
+    /// family argument expands to a single modelled
+    /// token: a tracked body must itself be one token
+    /// whose references are likewise safe, a tainted,
+    /// parametric, or caller-overridden name refuses, and
+    /// an untracked name stands for a system/tag value
+    /// (`%{name}`, `%{?psuffix}`) unless it is a provided
+    /// builtin or section/directive word. The argument
+    /// grammar alone does not prove the inner expansion,
+    /// so an unsafe reference unmodels the invocation.
+    fn modelled_family_argument_safe(&self, argument: &str) -> bool {
+        self.modelled_refs_safe(
+            &crate::rpm::macro_families::argument_refs(argument),
+            &mut Vec::new(),
+        )
+    }
+
+    fn modelled_refs_safe(&self, refs: &[String], visited: &mut Vec<String>) -> bool {
+        refs.iter().all(|name| {
+            if visited.contains(name)
+                || self.any_name_overridden
+                || self.caller_overridden_names.contains(name)
+                || self.tainted.get(name).is_some_and(|taint| taint.any())
+                || self
+                    .parametric_bodies
+                    .get(name)
+                    .is_some_and(|bodies| bodies.iter().any(|body| body.is_some()))
+            {
+                return false;
+            }
+            match self.bodies.get(name) {
+                Some(bodies) => {
+                    visited.push(name.clone());
+                    let safe = bodies.iter().all(|body| {
+                        let body = body.trim();
+                        body.is_empty()
+                            || (crate::rpm::macro_families::modelled_path_token(body)
+                                && self.modelled_refs_safe(
+                                    &crate::rpm::macro_families::argument_refs(body),
+                                    visited,
+                                ))
+                    });
+                    visited.pop();
+                    safe
+                }
+                None => {
+                    !(provided_macro(name)
+                        && !CONFIG_DEFINED.contains(&name.as_str())
+                        && !TAG_DEFINED.contains(&name.as_str()))
+                        && !is_section_header(name)
+                        && !is_directive_target_exact(name)
+                }
+            }
+        })
+    }
+
     /// Whether expanding `text` may generate a line that
     /// registers a tag, source, or patch, replacing a
     /// tracked body of the class (1), or may define any
@@ -4604,6 +4683,7 @@ impl Scanner {
                         && !self.bodies.contains_key(name)
                         && (argument.is_some_and(|argument| {
                             crate::rpm::macro_families::modelled_parametric(name, argument)
+                                && self.modelled_family_argument_safe(argument)
                         }) || (argument.is_none()
                             && crate::rpm::macro_families::STORED_DEFINITION_MACROS
                                 .contains(&name)))
@@ -8934,6 +9014,7 @@ impl Scanner {
                 && !self.defined.contains(name)
                 && argument.is_some_and(|argument| {
                     crate::rpm::macro_families::modelled_parametric(name, argument)
+                        && self.modelled_family_argument_safe(argument)
                 }) =>
             {
                 // A modelled macro family (systemd, ruby,

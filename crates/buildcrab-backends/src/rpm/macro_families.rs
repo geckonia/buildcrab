@@ -16,14 +16,24 @@
 /// defines `%pythons` literally.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MacroFamilyInputs {
-    pub pythons: Option<Vec<String>>,
-    pub primary_python: Option<String>,
+    pythons: Option<Vec<String>>,
+    primary_python: Option<String>,
+    /// Flavors a `skip_<flavor>` definition in the caller
+    /// environment excludes from the generated set.
+    skipped_flavors: Vec<String>,
+    /// Every `skip_*` name the caller environment judged,
+    /// defined or undefined, so derivation can refuse a
+    /// caller skip no input accounts for.
+    accounted_skip_names: Vec<String>,
 }
 
 impl MacroFamilyInputs {
     /// Inputs from literal macro values; a value that is
     /// not a literal flavor list is dropped, so the family
-    /// that needs it refuses instead of guessing.
+    /// that needs it refuses instead of guessing. The
+    /// fields stay private behind this constructor (and
+    /// [`Self::with_skip_states`]), so no construction
+    /// path carries an unvalidated flavor list.
     pub fn from_macro_values(pythons: Option<&str>, primary_python: Option<&str>) -> Self {
         Self {
             pythons: pythons.and_then(parse_flavor_list),
@@ -31,7 +41,48 @@ impl MacroFamilyInputs {
                 .map(str::trim)
                 .filter(|flavor| is_python_flavor(flavor))
                 .map(str::to_owned),
+            skipped_flavors: Vec::new(),
+            accounted_skip_names: Vec::new(),
         }
+    }
+
+    /// Record the caller environment's final `skip_*`
+    /// states in precedence order: a defined
+    /// `skip_<flavor>` excludes that flavor, an undefined
+    /// one accounts for the name without excluding it.
+    pub fn with_skip_states(mut self, states: impl IntoIterator<Item = (String, bool)>) -> Self {
+        for (name, defined) in states {
+            let Some(flavor) = name.strip_prefix("skip_").map(str::to_owned) else {
+                continue;
+            };
+            if !self.accounted_skip_names.contains(&name) {
+                self.accounted_skip_names.push(name);
+            }
+            if defined && is_python_flavor(&flavor) {
+                if !self.skipped_flavors.contains(&flavor) {
+                    self.skipped_flavors.push(flavor);
+                }
+            } else {
+                self.skipped_flavors.retain(|f| f != &flavor);
+            }
+        }
+        self
+    }
+
+    pub fn pythons(&self) -> Option<&[String]> {
+        self.pythons.as_deref()
+    }
+
+    pub fn primary_python(&self) -> Option<&str> {
+        self.primary_python.as_deref()
+    }
+
+    pub(crate) fn skipped_flavors(&self) -> &[String] {
+        &self.skipped_flavors
+    }
+
+    pub(crate) fn accounted_skip_names(&self) -> &[String] {
+        &self.accounted_skip_names
     }
 }
 
@@ -118,6 +169,10 @@ pub fn modelled_parametric(name: &str, argument: &str) -> bool {
     if argument.contains('\n') {
         return false;
     }
+    // The colon parametric spelling (`%{ruby:>= 2.0}`,
+    // `%{systemd_post:demo.service}`) carries the same
+    // argument after the colon as the whitespace form.
+    let argument = argument.strip_prefix(':').unwrap_or(argument).trim_start();
     if DEPENDENCY_MACROS.contains(&name) {
         return modelled_dependency_argument(name, argument);
     }
@@ -131,7 +186,18 @@ pub fn modelled_parametric(name: &str, argument: &str) -> bool {
 /// and simple macro references (`%{name}`, `%{?name}`,
 /// `%name`) embedded. Generation, shell, quoting, and
 /// section text never validate.
-fn modelled_token(token: &str) -> bool {
+pub(crate) fn modelled_token(token: &str) -> bool {
+    modelled_token_chars(token, b"-._+~:@")
+}
+
+/// A path token (`%{_tmpfilesdir}/demo.conf`): the
+/// modelled-token grammar with `/` admitted, for the
+/// tmpfiles/sysusers file arguments.
+pub(crate) fn modelled_path_token(token: &str) -> bool {
+    modelled_token_chars(token, b"-._+~:@/")
+}
+
+fn modelled_token_chars(token: &str, punctuation: &[u8]) -> bool {
     if token.is_empty() {
         return false;
     }
@@ -139,7 +205,7 @@ fn modelled_token(token: &str) -> bool {
     while let Some(index) = rest.find('%') {
         if !rest[..index]
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._+~:@".contains(&byte))
+            .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
         {
             return false;
         }
@@ -168,7 +234,48 @@ fn modelled_token(token: &str) -> bool {
         }
     }
     rest.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-._+~:@".contains(&byte))
+        .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+}
+
+/// The macro names a modelled argument references
+/// (`%{name}`, `%{?name}`, `%{!?name}`, `%name`), in
+/// order. The caller judges each against tracked
+/// definitions, taint, and caller overrides: the token
+/// grammar alone does not prove what an inner reference
+/// expands to. Escaped percent pairs reference nothing.
+pub(crate) fn argument_refs(argument: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    let mut rest = argument;
+    while let Some(index) = rest.find('%') {
+        rest = &rest[index + 1..];
+        if let Some(after) = rest.strip_prefix('%') {
+            rest = after;
+            continue;
+        }
+        if let Some(inner) = rest.strip_prefix('{') {
+            let inner = inner
+                .strip_prefix("!?")
+                .or_else(|| inner.strip_prefix("?!"))
+                .or_else(|| inner.strip_prefix('?'))
+                .unwrap_or(inner);
+            let Some((name, after)) = inner.split_once('}') else {
+                break;
+            };
+            if is_macro_ident(name) {
+                refs.push(name.to_owned());
+            }
+            rest = after;
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if is_macro_ident(&rest[..end]) {
+                refs.push(rest[..end].to_owned());
+            }
+            rest = &rest[end..];
+        }
+    }
+    refs
 }
 
 fn is_macro_ident(name: &str) -> bool {
@@ -198,7 +305,12 @@ fn modelled_dependency_argument(name: &str, argument: &str) -> bool {
         // `%{ruby >= 2.0}`: an optional bound on the
         // interpreter the family names itself.
         "ruby" | "rubydevel" => match tokens.as_slice() {
-            [version] => modelled_version(version),
+            [version] => {
+                modelled_version(version)
+                    || ["<=", ">=", "!=", "<", ">", "="].iter().any(|operator| {
+                        version.strip_prefix(operator).is_some_and(modelled_version)
+                    })
+            }
             [operator, version] => is_operator(operator) && modelled_version(version),
             _ => false,
         },
@@ -229,15 +341,32 @@ fn modelled_scriptlet_argument(name: &str, argument: &str) -> bool {
             _ => false,
         };
     }
-    // Unit names with optional `--flag` options; at least
-    // one unit, as the macros themselves require.
+    if matches!(name, "tmpfiles_create_package" | "sysusers_create_package") {
+        // File paths, the canonical invocation shape
+        // (`%{tmpfiles_create_package
+        // %{_tmpfilesdir}/demo.conf}`), optionally behind
+        // `-n <package>`.
+        let paths = match tokens.as_slice() {
+            ["-n", package, paths @ ..] if modelled_token(package) => paths,
+            paths => paths,
+        };
+        return !paths.is_empty() && paths.iter().all(|path| modelled_path_token(path));
+    }
+    // Unit names with optional `--flag` / `--flag=value`
+    // options; at least one unit, as the macros
+    // themselves require.
     let mut units = 0;
     for token in tokens {
         if let Some(flag) = token.strip_prefix("--") {
+            let (flag, value) = match flag.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (flag, None),
+            };
             if flag.is_empty()
                 || !flag
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                || value.is_some_and(|value| !modelled_path_token(value))
             {
                 return false;
             }
@@ -263,6 +392,21 @@ pub fn python_generated_packages(
     pythons: &[String],
     primary_python: Option<&str>,
 ) -> Option<Vec<String>> {
+    // The flavor inputs validate here whatever path
+    // constructed them: an empty, duplicated, or
+    // non-flavor build set, or a non-flavor primary,
+    // derives nothing instead of duplicate or
+    // path-unsafe package names.
+    if pythons.is_empty()
+        || !pythons.iter().all(|flavor| is_python_flavor(flavor))
+        || pythons
+            .iter()
+            .enumerate()
+            .any(|(index, flavor)| pythons[..index].contains(flavor))
+        || primary_python.is_some_and(|primary| !is_python_flavor(primary))
+    {
+        return None;
+    }
     let (prefix, module) = main_name.split_once('-')?;
     if module.is_empty() || module.contains('%') || !is_python_flavor(prefix) {
         return None;
@@ -296,6 +440,16 @@ pub(crate) fn is_dependency_family(name: &str) -> bool {
     DEPENDENCY_MACROS.contains(&name)
 }
 
+/// Whether `name` is any modelled family macro, whose
+/// bare reference inside another family argument is not
+/// a plain value token.
+pub(crate) fn is_family_name(name: &str) -> bool {
+    DEPENDENCY_MACROS.contains(&name)
+        || SCRIPTLET_MACROS.contains(&name)
+        || STORED_DEFINITION_MACROS.contains(&name)
+        || name == "python_subpackages"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +466,7 @@ mod tests {
             ("python_module", "python-foo < 2"),
             ("python_dist_name", "foo-bar"),
             ("python3_dist", "foo"),
+            ("ruby", ":>= 2.0"),
         ] {
             assert!(modelled_parametric(name, argument), "{name} {argument}");
         }
@@ -337,6 +492,9 @@ mod tests {
             ("service_del_preun", "%{name}.service"),
             ("ldconfig_scriptlets", ""),
             ("ldconfig_scriptlets", "-n libdemo%{?psuffix}4"),
+            ("tmpfiles_create_package", "%{_tmpfilesdir}/demo.conf"),
+            ("sysusers_create_package", "%{_sysusersdir}/%{name}.conf"),
+            ("systemd_post", "--preset-mode=enable-only demo.service"),
         ] {
             assert!(modelled_parametric(name, argument), "{name} {argument}");
         }
@@ -357,9 +515,9 @@ mod tests {
             Some("python311 python312 python313"),
             Some("python313"),
         );
-        let pythons = inputs.pythons.as_deref().unwrap();
+        let pythons = inputs.pythons().unwrap();
         assert_eq!(
-            python_generated_packages("python-demo", pythons, inputs.primary_python.as_deref()),
+            python_generated_packages("python-demo", pythons, inputs.primary_python()),
             Some(vec![
                 "python311-demo".into(),
                 "python312-demo".into(),
@@ -367,7 +525,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            python_generated_packages("python3-demo", pythons, inputs.primary_python.as_deref()),
+            python_generated_packages("python3-demo", pythons, inputs.primary_python()),
             Some(vec!["python311-demo".into(), "python312-demo".into()])
         );
         assert_eq!(
@@ -384,5 +542,24 @@ mod tests {
         assert_eq!(parse_flavor_list("python311 %{pythons}"), None);
         assert_eq!(parse_flavor_list("python311 python311"), None);
         assert_eq!(parse_flavor_list(""), None);
+        // Flavor inputs validate at generation whatever
+        // path constructed them: duplicates, path-unsafe
+        // or non-flavor names, an empty set, and a
+        // non-flavor primary derive nothing.
+        for pythons in [
+            vec!["python311".into(), "python311".into()],
+            vec!["../evil".into(), "python311".into()],
+            vec![],
+        ] {
+            assert_eq!(
+                python_generated_packages("python-demo", &pythons, None),
+                None,
+                "{pythons:?}"
+            );
+        }
+        assert_eq!(
+            python_generated_packages("python3-demo", &["python311".into()], Some("../evil"),),
+            None
+        );
     }
 }

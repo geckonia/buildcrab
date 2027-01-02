@@ -3218,14 +3218,14 @@ fn exec_retry_busy(command: &mut Command, bound: Duration) -> std::io::Error {
 /// rootless container shape where the runtime refuses a
 /// fresh pseudo-filesystem mount but allows binding the
 /// container's own) runs `bind`, and every other refusal
-/// is final. A denied bind keeps both errors so the
+/// is final. A failed bind keeps both errors so the
 /// refusal names the whole chain; nothing here ever
 /// reports success for an unmounted target.
 #[cfg(target_os = "linux")]
-fn pseudo_fs_outcome(
+fn pseudo_fs_outcome<E>(
     fresh: Result<(), nix::errno::Errno>,
-    bind: impl FnOnce() -> Result<(), nix::errno::Errno>,
-) -> Result<(), (nix::errno::Errno, Option<nix::errno::Errno>)> {
+    bind: impl FnOnce() -> Result<(), E>,
+) -> Result<(), (nix::errno::Errno, Option<E>)> {
     match fresh {
         Ok(()) => Ok(()),
         Err(error @ (nix::errno::Errno::EACCES | nix::errno::Errno::EPERM)) => {
@@ -3235,122 +3235,342 @@ fn pseudo_fs_outcome(
     }
 }
 
-/// Whether the mount on `target` carries every
-/// restrictive flag in `flags`, measured with
-/// `statvfs`. An unreadable target carries nothing:
-/// the caller refuses rather than trusting the bind.
+/// Why a flag-verified bind was refused. A denied bind,
+/// a denied remount, and a mount tree that still does
+/// not carry the restrictive flags after remounting are
+/// different failures and are reported as such; a
+/// failed verification never masquerades as a syscall
+/// error.
 #[cfg(target_os = "linux")]
-fn mount_flags_present(target: &Path, flags: nix::mount::MsFlags) -> bool {
-    use nix::mount::MsFlags;
-    use rustix::fs::StatVfsMountFlags;
-    let mut required = StatVfsMountFlags::empty();
-    for (mount_flag, vfs_flag) in [
-        (MsFlags::MS_RDONLY, StatVfsMountFlags::RDONLY),
-        (MsFlags::MS_NOSUID, StatVfsMountFlags::NOSUID),
-        (MsFlags::MS_NODEV, StatVfsMountFlags::NODEV),
-        (MsFlags::MS_NOEXEC, StatVfsMountFlags::NOEXEC),
-    ] {
-        if flags.contains(mount_flag) {
-            required |= vfs_flag;
-        }
-    }
-    rustix::fs::statvfs(target)
-        .map(|vfs| vfs.f_flag.contains(required))
-        .unwrap_or(false)
+#[derive(Debug, PartialEq, Eq)]
+enum BindFlagsError {
+    Bind(nix::errno::Errno),
+    Remount(nix::errno::Errno),
+    VerificationFailed,
 }
 
-/// Decide the remount after a bind: flags already
-/// present stand without a remount (a locked-flag
-/// mount can refuse the remount while already
-/// carrying them, the rootless container shape);
-/// missing flags run `remount`, which reports
-/// whether the flags are present afterwards, and
-/// still-missing flags refuse instead of running
-/// against a mount without them.
+/// The restrictive mount flags this helper can verify,
+/// paired with their `statvfs` counterparts.
 #[cfg(target_os = "linux")]
-fn remount_for_flags(
-    present: bool,
-    remount: impl FnOnce() -> Result<bool, nix::errno::Errno>,
-) -> Result<(), nix::errno::Errno> {
-    if present {
+const RESTRICTIVE_FLAGS: [(nix::mount::MsFlags, rustix::fs::StatVfsMountFlags); 4] = [
+    (
+        nix::mount::MsFlags::MS_RDONLY,
+        rustix::fs::StatVfsMountFlags::RDONLY,
+    ),
+    (
+        nix::mount::MsFlags::MS_NOSUID,
+        rustix::fs::StatVfsMountFlags::NOSUID,
+    ),
+    (
+        nix::mount::MsFlags::MS_NODEV,
+        rustix::fs::StatVfsMountFlags::NODEV,
+    ),
+    (
+        nix::mount::MsFlags::MS_NOEXEC,
+        rustix::fs::StatVfsMountFlags::NOEXEC,
+    ),
+];
+
+/// The `statvfs` flags a bind must carry for `flags`,
+/// or `None` when `flags` asks for anything this
+/// helper cannot verify (an unmapped bit, or nothing
+/// at all): an unverifiable requirement refuses
+/// instead of passing on the subset it can check.
+#[cfg(target_os = "linux")]
+fn required_statvfs_flags(flags: nix::mount::MsFlags) -> Option<rustix::fs::StatVfsMountFlags> {
+    let mut required = rustix::fs::StatVfsMountFlags::empty();
+    let mut mapped = nix::mount::MsFlags::empty();
+    for (mount_flag, vfs_flag) in RESTRICTIVE_FLAGS {
+        if flags.contains(mount_flag) {
+            required |= vfs_flag;
+            mapped |= mount_flag;
+        }
+    }
+    if mapped.is_empty() || flags != mapped {
+        return None;
+    }
+    Some(required)
+}
+
+/// The restrictive flags a remount of a mount already
+/// carrying `actual` must request: the required
+/// `flags` plus every restrictive flag already
+/// present, so remounting a masked read-only
+/// submount for the remaining flags never clears its
+/// read-only (a recursive remount would, which is
+/// why each mount is remounted on its own).
+#[cfg(target_os = "linux")]
+fn remount_flags(
+    flags: nix::mount::MsFlags,
+    actual: rustix::fs::StatVfsMountFlags,
+) -> nix::mount::MsFlags {
+    let mut remount = flags;
+    for (mount_flag, vfs_flag) in RESTRICTIVE_FLAGS {
+        if actual.contains(vfs_flag) {
+            remount |= mount_flag;
+        }
+    }
+    remount
+}
+
+/// Mount points at or below `target` in mountinfo
+/// `text`, deepest first. `None` when the table is
+/// malformed, `target` itself is not a mount point,
+/// or one mount point is stacked over another: a
+/// hidden lower mount cannot be measured through its
+/// path, so the tree cannot be verified whole.
+#[cfg(target_os = "linux")]
+fn mount_tree_points(text: &str, target: &Path) -> Option<Vec<PathBuf>> {
+    let entries = crate::fsutil::mountinfo_entries(text).ok()?;
+    let mut points: Vec<PathBuf> = entries
+        .into_iter()
+        .map(|(mountpoint, _)| mountpoint)
+        .filter(|mountpoint| mountpoint.starts_with(target))
+        .collect();
+    if !points.iter().any(|mountpoint| mountpoint == target) {
+        return None;
+    }
+    points.sort_by_key(|mountpoint| std::cmp::Reverse(mountpoint.components().count()));
+    let mut seen = std::collections::BTreeSet::new();
+    if points.iter().any(|mountpoint| !seen.insert(mountpoint)) {
+        return None;
+    }
+    Some(points)
+}
+
+/// The mount points a bind on `target` must verify:
+/// the whole imported tree for a recursive bind
+/// (every submount the bind carried in, masked
+/// submounts included), the target alone otherwise.
+/// `None` when the tree cannot be enumerated.
+#[cfg(target_os = "linux")]
+fn bind_mount_points(target: &Path, recursive: bool) -> Option<Vec<PathBuf>> {
+    if !recursive {
+        return Some(vec![target.to_path_buf()]);
+    }
+    let target = target.canonicalize().ok()?;
+    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mount_tree_points(&text, &target)
+}
+
+/// Mount points in `points` whose measured flags
+/// (`None` for an unreadable mount) do not carry
+/// every flag in `required`. Extra restrictive flags
+/// pass: a masked read-only submount under a
+/// read-write procfs requirement is stricter than
+/// required, not a failure.
+#[cfg(target_os = "linux")]
+fn mounts_missing_flags(
+    points: &[(PathBuf, Option<rustix::fs::StatVfsMountFlags>)],
+    required: rustix::fs::StatVfsMountFlags,
+) -> Vec<PathBuf> {
+    points
+        .iter()
+        .filter(|(_, actual)| actual.is_none_or(|actual| !actual.contains(required)))
+        .map(|(mountpoint, _)| mountpoint.clone())
+        .collect()
+}
+
+/// Measure every mount point in the bind tree on
+/// `target` with `statvfs`.
+#[cfg(target_os = "linux")]
+fn measure_mount_tree(
+    target: &Path,
+    recursive: bool,
+) -> Option<Vec<(PathBuf, Option<rustix::fs::StatVfsMountFlags>)>> {
+    Some(
+        bind_mount_points(target, recursive)?
+            .into_iter()
+            .map(|mountpoint| {
+                let actual = rustix::fs::statvfs(&mountpoint).map(|vfs| vfs.f_flag).ok();
+                (mountpoint, actual)
+            })
+            .collect(),
+    )
+}
+
+/// Accept the bind on `target` only once every mount
+/// in its tree is verified to carry every restrictive
+/// flag in `flags`. Mounts already carrying them
+/// stand without a remount (a locked-flag mount can
+/// refuse the remount while already carrying them,
+/// the rootless container shape); each mount missing
+/// flags is remounted on its own, preserving the
+/// restrictive flags it already has, and the whole
+/// tree is measured again. An unreadable mount, an
+/// unenumerable tree, or flags still missing after
+/// remounting refuse as a failed verification.
+#[cfg(target_os = "linux")]
+fn ensure_bind_flags(
+    target: &Path,
+    flags: nix::mount::MsFlags,
+    recursive: bool,
+) -> Result<(), BindFlagsError> {
+    use nix::mount::{MsFlags, mount};
+    let Some(required) = required_statvfs_flags(flags) else {
+        return Err(BindFlagsError::VerificationFailed);
+    };
+    let Some(measured) = measure_mount_tree(target, recursive) else {
+        return Err(BindFlagsError::VerificationFailed);
+    };
+    if measured.iter().any(|(_, actual)| actual.is_none()) {
+        return Err(BindFlagsError::VerificationFailed);
+    }
+    let missing = mounts_missing_flags(&measured, required);
+    if missing.is_empty() {
         return Ok(());
     }
-    if remount()? {
+    for mountpoint in &missing {
+        let actual = measured
+            .iter()
+            .find(|(point, _)| point == mountpoint)
+            .and_then(|(_, actual)| *actual)
+            .unwrap_or_else(rustix::fs::StatVfsMountFlags::empty);
+        mount(
+            None::<&str>,
+            mountpoint,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | remount_flags(flags, actual),
+            None::<&str>,
+        )
+        .map_err(BindFlagsError::Remount)?;
+    }
+    let Some(measured) = measure_mount_tree(target, recursive) else {
+        return Err(BindFlagsError::VerificationFailed);
+    };
+    if mounts_missing_flags(&measured, required).is_empty() {
         Ok(())
     } else {
-        Err(nix::errno::Errno::EPERM)
+        Err(BindFlagsError::VerificationFailed)
     }
 }
 
 /// Bind `source` on `target` (recursively when
-/// `recursive`) and accept it only once verified to
-/// carry every restrictive flag in `flags`,
-/// remounting first when it does not. A denied bind
-/// or remount, or unverifiable flags, refuse.
+/// `recursive`) and accept it only once the whole
+/// imported tree is verified to carry every
+/// restrictive flag in `flags`, remounting the mounts
+/// that do not. A denied bind or remount, or
+/// unverifiable flags, refuse.
 #[cfg(target_os = "linux")]
 fn bind_with_flags(
     source: &Path,
     target: &Path,
     flags: nix::mount::MsFlags,
     recursive: bool,
-) -> Result<(), nix::errno::Errno> {
+) -> Result<(), BindFlagsError> {
     use nix::mount::{MsFlags, mount};
     let mut bind_flags = MsFlags::MS_BIND;
     if recursive {
         bind_flags |= MsFlags::MS_REC;
     }
-    mount(Some(source), target, None::<&str>, bind_flags, None::<&str>)?;
-    remount_for_flags(mount_flags_present(target, flags), || {
-        mount(
-            None::<&str>,
-            target,
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags,
-            None::<&str>,
-        )?;
-        Ok(mount_flags_present(target, flags))
-    })
+    mount(Some(source), target, None::<&str>, bind_flags, None::<&str>)
+        .map_err(BindFlagsError::Bind)?;
+    ensure_bind_flags(target, flags, recursive)
 }
 
-/// Mount the pseudo-filesystem `name` (`label` in
-/// messages) on `target` with `flags`, falling back to
-/// a recursive bind of the container's own `source`
-/// when the fresh mount is refused on permission
-/// grounds. The bind carries the runtime's masked
-/// submounts with it, so the step sees no more of
-/// `/proc` or `/sys` than the container itself does,
-/// and it is accepted only once verified to carry the
-/// same restrictive flags. Any other refusal, a
-/// denied bind, or unverifiable flags refuse instead
-/// of running without the mount.
+/// One pseudo-filesystem mount in the build root:
+/// the fresh mount and, when it is refused on
+/// permission grounds, the recursive bind of the
+/// container's own tree that replaces it.
 #[cfg(target_os = "linux")]
-fn mount_pseudo_fs(
-    label: &str,
-    name: &str,
-    source: &Path,
-    target: &Path,
+struct PseudoFsMount {
+    label: &'static str,
+    name: &'static str,
+    source: PathBuf,
+    target: PathBuf,
     flags: nix::mount::MsFlags,
-) -> Result<(), String> {
+    recursive: bool,
+}
+
+/// The procfs and sysfs mounts for `root`: procfs
+/// nosuid/nodev/noexec, sysfs read-only on top of
+/// those, both falling back to a recursive bind of
+/// the container's own `/proc` or `/sys`.
+#[cfg(target_os = "linux")]
+fn pseudo_fs_mounts(root: &Path) -> [PseudoFsMount; 2] {
+    use nix::mount::MsFlags;
+    [
+        PseudoFsMount {
+            label: "procfs",
+            name: "proc",
+            source: PathBuf::from("/proc"),
+            target: root.join("proc"),
+            flags: MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            recursive: true,
+        },
+        PseudoFsMount {
+            label: "sysfs",
+            name: "sysfs",
+            source: PathBuf::from("/sys"),
+            target: root.join("sys"),
+            flags: MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            recursive: true,
+        },
+    ]
+}
+
+/// Mount one pseudo-filesystem, falling back to a
+/// recursive bind of the container's own tree when
+/// the fresh mount is refused on permission grounds.
+/// The bind carries the runtime's masked submounts
+/// with it, so the step sees no more of `/proc` or
+/// `/sys` than the container itself does, and it is
+/// accepted only once every mount in the imported
+/// tree is verified to carry the same restrictive
+/// flags. Any other refusal, a denied bind or
+/// remount, or unverifiable flags refuse instead of
+/// running without the mount.
+#[cfg(target_os = "linux")]
+fn mount_pseudo_fs(spec: &PseudoFsMount) -> Result<(), String> {
     use nix::mount::mount;
-    let fresh = mount(Some(name), target, Some(name), flags, None::<&str>);
-    pseudo_fs_outcome(fresh, || bind_with_flags(source, target, flags, true)).map_err(
-        |(error, bind_error)| match bind_error {
-            Some(bind_error) => format!(
-                "unsupported: mounting {label} on {} denied: {error}; \
+    let fresh = mount(
+        Some(spec.name),
+        &spec.target,
+        Some(spec.name),
+        spec.flags,
+        None::<&str>,
+    );
+    pseudo_fs_outcome(fresh, || {
+        bind_with_flags(&spec.source, &spec.target, spec.flags, spec.recursive)
+    })
+    .map_err(|(error, bind_error)| match bind_error {
+        Some(BindFlagsError::Bind(bind_error)) => format!(
+            "unsupported: mounting {} on {} denied: {error}; \
              bind-mounting {} there also denied: {bind_error}; \
              refusing instead of running without {}",
-                target.display(),
-                source.display(),
-                source.display()
-            ),
-            None => format!(
-                "unsupported: mounting {label} on {} denied: {error}; \
+            spec.label,
+            spec.target.display(),
+            spec.source.display(),
+            spec.source.display()
+        ),
+        Some(BindFlagsError::Remount(remount_error)) => format!(
+            "unsupported: mounting {} on {} denied: {error}; \
+             bind-mounting {} there succeeded but remounting it to carry \
+             the restrictive flags was denied: {remount_error}; \
              refusing instead of running without {}",
-                target.display(),
-                source.display()
-            ),
-        },
-    )
+            spec.label,
+            spec.target.display(),
+            spec.source.display(),
+            spec.source.display()
+        ),
+        Some(BindFlagsError::VerificationFailed) => format!(
+            "unsupported: mounting {} on {} denied: {error}; \
+             bind-mounting {} there succeeded but its mount tree could \
+             not be verified to carry the restrictive flags; \
+             refusing instead of running without {}",
+            spec.label,
+            spec.target.display(),
+            spec.source.display(),
+            spec.source.display()
+        ),
+        None => format!(
+            "unsupported: mounting {} on {} denied: {error}; \
+             refusing instead of running without {}",
+            spec.label,
+            spec.target.display(),
+            spec.source.display()
+        ),
+    })
 }
 
 /// Mount procfs on `<root>/proc`, sysfs read-only on
@@ -3429,20 +3649,9 @@ fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
              {error}; refusing instead of a root a nested sandbox cannot use"
         )
     })?;
-    mount_pseudo_fs(
-        "procfs",
-        "proc",
-        Path::new("/proc"),
-        &root.join("proc"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-    )?;
-    mount_pseudo_fs(
-        "sysfs",
-        "sysfs",
-        Path::new("/sys"),
-        &root.join("sys"),
-        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-    )?;
+    for spec in pseudo_fs_mounts(root) {
+        mount_pseudo_fs(&spec)?;
+    }
     if devtmpfs {
         // Kernel-created nodes with real major/minor:
         // pre-creating partition nodes would guess the
@@ -3503,13 +3712,27 @@ fn mount_root_proc(root: &Path, devtmpfs: bool) -> Result<(), String> {
             MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
             false,
         )
-        .map_err(|error| {
-            format!(
+        .map_err(|error| match error {
+            BindFlagsError::Bind(error) => format!(
                 "unsupported: bind-mounting {} on {} denied: {error}; \
                  refusing instead of a plain file",
                 source.display(),
                 target.display()
-            )
+            ),
+            BindFlagsError::Remount(error) => format!(
+                "unsupported: bind-mounting {} on {} succeeded but \
+                 remounting it to carry the restrictive flags was \
+                 denied: {error}; refusing instead of a plain file",
+                source.display(),
+                target.display()
+            ),
+            BindFlagsError::VerificationFailed => format!(
+                "unsupported: bind-mounting {} on {} succeeded but the \
+                 mount could not be verified to carry the restrictive \
+                 flags; refusing instead of a plain file",
+                source.display(),
+                target.display()
+            ),
         })?;
     }
     Ok(())
@@ -4433,7 +4656,7 @@ mod tests {
             let bound = Cell::new(false);
             pseudo_fs_outcome(Err(refused), || {
                 bound.set(true);
-                Ok(())
+                Ok::<(), Errno>(())
             })
             .unwrap();
             assert!(bound.get());
@@ -4444,7 +4667,7 @@ mod tests {
             let bound = Cell::new(false);
             let error = pseudo_fs_outcome(Err(refused), || {
                 bound.set(true);
-                Ok(())
+                Ok::<(), Errno>(())
             })
             .unwrap_err();
             assert_eq!(error, (refused, None));
@@ -4453,7 +4676,7 @@ mod tests {
         let bound = Cell::new(false);
         pseudo_fs_outcome(Ok(()), || {
             bound.set(true);
-            Ok(())
+            Ok::<(), Errno>(())
         })
         .unwrap();
         assert!(!bound.get());
@@ -4461,44 +4684,174 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bind_remount_only_when_flags_missing() {
-        // Locked-flag shape shared by the proc/sys bind
-        // fallback and the device-node binds: flags the
-        // bind already carries stand without a remount
-        // the locked mount can refuse; missing flags
-        // remount once and refuse when still missing or
-        // the remount itself is denied.
-        use nix::errno::Errno;
-        use std::cell::Cell;
-        let remounted = Cell::new(false);
-        remount_for_flags(true, || {
-            remounted.set(true);
-            Ok(true)
-        })
+    fn bind_flag_mapping_and_verification_fail_closed() {
+        // Each restrictive mount flag maps to its own
+        // statvfs counterpart, missing one of several
+        // fails, and a requirement this helper cannot
+        // verify (unmapped bit, or nothing) refuses
+        // instead of passing on the checked subset.
+        use nix::mount::MsFlags;
+        use rustix::fs::StatVfsMountFlags;
+        for (mount_flag, vfs_flag) in [
+            (MsFlags::MS_RDONLY, StatVfsMountFlags::RDONLY),
+            (MsFlags::MS_NOSUID, StatVfsMountFlags::NOSUID),
+            (MsFlags::MS_NODEV, StatVfsMountFlags::NODEV),
+            (MsFlags::MS_NOEXEC, StatVfsMountFlags::NOEXEC),
+        ] {
+            assert_eq!(required_statvfs_flags(mount_flag), Some(vfs_flag));
+        }
+        let required = required_statvfs_flags(
+            MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        )
         .unwrap();
-        assert!(!remounted.get());
-        let remounted = Cell::new(false);
-        remount_for_flags(false, || {
-            remounted.set(true);
-            Ok(true)
-        })
-        .unwrap();
-        assert!(remounted.get());
+        let top = PathBuf::from("/root/sys");
+        let all = StatVfsMountFlags::RDONLY
+            | StatVfsMountFlags::NOSUID
+            | StatVfsMountFlags::NODEV
+            | StatVfsMountFlags::NOEXEC;
+        assert!(mounts_missing_flags(&[(top.clone(), Some(all))], required).is_empty());
+        for dropped in [
+            StatVfsMountFlags::RDONLY,
+            StatVfsMountFlags::NOSUID,
+            StatVfsMountFlags::NODEV,
+            StatVfsMountFlags::NOEXEC,
+        ] {
+            assert_eq!(
+                mounts_missing_flags(&[(top.clone(), Some(all - dropped))], required),
+                vec![top.clone()]
+            );
+        }
+        // An unreadable mount carries nothing.
         assert_eq!(
-            remount_for_flags(false, || Ok(false)).unwrap_err(),
-            Errno::EPERM
+            mounts_missing_flags(&[(top.clone(), None)], required),
+            vec![top]
+        );
+        assert_eq!(required_statvfs_flags(MsFlags::empty()), None);
+        assert_eq!(
+            required_statvfs_flags(MsFlags::MS_NOSUID | MsFlags::MS_BIND),
+            None
         );
         assert_eq!(
-            remount_for_flags(false, || Err(Errno::EINVAL)).unwrap_err(),
-            Errno::EINVAL
+            ensure_bind_flags(
+                Path::new("/nonexistent-buildcrab-target"),
+                MsFlags::MS_NOSUID | MsFlags::MS_BIND,
+                false,
+            ),
+            Err(BindFlagsError::VerificationFailed)
         );
-        // An unreadable target carries nothing, so the
-        // caller remounts and then refuses rather than
-        // trusting the bind.
-        assert!(!mount_flags_present(
-            Path::new("/nonexistent-buildcrab-target"),
-            nix::mount::MsFlags::MS_NOSUID
-        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recursive_bind_tree_verifies_every_submount() {
+        // The bind is recursive, so acceptance covers
+        // the whole imported tree: a read-only top
+        // mount over a read-write cgroup submount is
+        // not verified, while a masked read-only
+        // submount under a read-write procfs
+        // requirement is stricter than required and
+        // passes. Stacked mount points and a missing
+        // top mount cannot be verified at all.
+        use nix::mount::MsFlags;
+        use rustix::fs::StatVfsMountFlags;
+        let text = "\
+1 0 0:1 / /root/sys rw,nosuid,nodev,noexec - sysfs sysfs ro\n\
+2 1 0:2 / /root/sys/fs/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup rw\n\
+3 0 0:3 / /root/proc rw,nosuid,nodev,noexec - proc proc rw\n\
+4 3 0:4 /null /root/proc/kcore ro,nosuid,nodev,noexec - devtmpfs devtmpfs rw\n\
+5 0 0:5 / /elsewhere rw - tmpfs tmpfs rw\n";
+        let sys_points = mount_tree_points(text, Path::new("/root/sys")).unwrap();
+        assert_eq!(
+            sys_points,
+            [
+                PathBuf::from("/root/sys/fs/cgroup"),
+                PathBuf::from("/root/sys")
+            ]
+        );
+        let sys_required = required_statvfs_flags(
+            MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        )
+        .unwrap();
+        let restrictive =
+            StatVfsMountFlags::NOSUID | StatVfsMountFlags::NODEV | StatVfsMountFlags::NOEXEC;
+        assert_eq!(
+            mounts_missing_flags(
+                &[
+                    (
+                        PathBuf::from("/root/sys"),
+                        Some(restrictive | StatVfsMountFlags::RDONLY)
+                    ),
+                    (PathBuf::from("/root/sys/fs/cgroup"), Some(restrictive)),
+                ],
+                sys_required,
+            ),
+            [PathBuf::from("/root/sys/fs/cgroup")]
+        );
+        let proc_required =
+            required_statvfs_flags(MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC)
+                .unwrap();
+        assert!(
+            mounts_missing_flags(
+                &[
+                    (PathBuf::from("/root/proc"), Some(restrictive)),
+                    (
+                        PathBuf::from("/root/proc/kcore"),
+                        Some(restrictive | StatVfsMountFlags::RDONLY)
+                    ),
+                ],
+                proc_required,
+            )
+            .is_empty()
+        );
+        // Remounting the masked submount preserves its
+        // read-only instead of clearing it.
+        assert_eq!(
+            remount_flags(
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                restrictive | StatVfsMountFlags::RDONLY,
+            ),
+            MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC
+        );
+        let stacked = "\
+1 0 0:1 / /root/sys ro - sysfs sysfs ro\n\
+2 1 0:2 / /root/sys rw - tmpfs tmpfs rw\n";
+        assert_eq!(mount_tree_points(stacked, Path::new("/root/sys")), None);
+        assert_eq!(mount_tree_points(text, Path::new("/root/missing")), None);
+        assert_eq!(mount_tree_points("garbage\n", Path::new("/root/sys")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pseudo_fs_wiring_binds_recursively_with_restrictive_flags() {
+        // The fallback wiring itself: procfs and sysfs
+        // bind the container's own tree recursively,
+        // sysfs read-only, both nosuid/nodev/noexec.
+        use nix::mount::MsFlags;
+        let [proc_mount, sys_mount] = pseudo_fs_mounts(Path::new("/root"));
+        assert_eq!(proc_mount.source, Path::new("/proc"));
+        assert_eq!(proc_mount.target, Path::new("/root/proc"));
+        assert_eq!(
+            proc_mount.flags,
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC
+        );
+        assert!(proc_mount.recursive);
+        assert_eq!(sys_mount.source, Path::new("/sys"));
+        assert_eq!(sys_mount.target, Path::new("/root/sys"));
+        assert_eq!(
+            sys_mount.flags,
+            MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC
+        );
+        assert!(sys_mount.recursive);
+        // A failed verification is its own outcome,
+        // never a synthesized syscall error.
+        assert_ne!(
+            BindFlagsError::VerificationFailed,
+            BindFlagsError::Bind(nix::errno::Errno::EPERM)
+        );
+        assert_ne!(
+            BindFlagsError::VerificationFailed,
+            BindFlagsError::Remount(nix::errno::Errno::EPERM)
+        );
     }
 
     #[test]

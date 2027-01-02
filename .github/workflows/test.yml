@@ -73,9 +73,25 @@ jobs:
       # that feature set alone, so the conversion cannot
       # silently regrow a backend parser dependency.
       - name: Check the slim obs-conversion surface
+        if: ${{ !cancelled() }}
         run: |
           cargo clippy --locked -p buildcrab-backends --no-default-features --features obs-conversion --all-targets -- -D warnings
           cargo test --locked -p buildcrab-backends --no-default-features --features obs-conversion
+      # One feature per backend is the advertised surface:
+      # each backend alone, the slim surfaces alone, and no
+      # features at all must compile, so a helper using an
+      # optional dependency unconditionally, or a helper
+      # compiled for a backend that never uses it, fails
+      # here instead of in a consumer build.
+      - name: Check the backend feature matrix
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          for feature in rpm deb arch apk flatpak docker kiwi productcompose preinstallimage obs-conversion dispatch obs-harness; do
+            cargo check --locked -q -p buildcrab-backends --all-targets --no-default-features --features "$feature"
+          done
+          cargo check --locked -q -p buildcrab-backends --all-targets --no-default-features
       # rust-deny and assets-drift run as steps here instead of
       # their own jobs. !cancelled() keeps both reporting when
       # an earlier leg fails; the rust-checks cache above is

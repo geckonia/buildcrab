@@ -72,6 +72,22 @@ pub enum Command {
 
 /// Registry with every compiled-in recipe backend.
 pub fn registry() -> Result<Registry, BackendError> {
+    // With no backend feature compiled in, nothing registers
+    // and the binding is never mutated.
+    #[cfg_attr(
+        not(any(
+            feature = "rpm",
+            feature = "deb",
+            feature = "arch",
+            feature = "apk",
+            feature = "flatpak",
+            feature = "docker",
+            feature = "kiwi",
+            feature = "productcompose",
+            feature = "preinstallimage"
+        )),
+        allow(unused_mut)
+    )]
     let mut registry = Registry::new();
     #[cfg(feature = "rpm")]
     registry.register(Box::new(crate::RpmBackend::new()))?;

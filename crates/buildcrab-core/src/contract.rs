@@ -264,11 +264,6 @@ fn opaque_colons_valid(value: &str) -> bool {
     }
 }
 
-/// Opaque dependency-name form (`pkgconfig(...)`, `/bin/sh`,
-/// `perl(strict)`, sonames, `python3:any`): bounded, no
-/// whitespace/control, and no URL/credential shape: no `@`
-/// (userinfo), and colons only in the name forms
-/// [`opaque_colons_valid`] admits.
 /// Solver-origin label form: bounded, no whitespace/control,
 /// and no URL/credential shape. Colons are admitted — OBS
 /// project names (`openSUSE:Factory:ARM`) carry several.
@@ -291,6 +286,11 @@ fn validate_origin(value: &str) -> Result<(), ContractError> {
     }
 }
 
+/// Opaque dependency-name form (`pkgconfig(...)`, `/bin/sh`,
+/// `perl(strict)`, sonames, `python3:any`): bounded, no
+/// whitespace/control, and no URL/credential shape: no `@`
+/// (userinfo), and colons only in the name forms
+/// [`opaque_colons_valid`] admits.
 pub(crate) fn validate_opaque_name(field: &'static str, value: &str) -> Result<(), ContractError> {
     if value.is_empty() {
         return Err(ContractError::EmptyField { field });

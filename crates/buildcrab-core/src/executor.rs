@@ -3179,6 +3179,12 @@ fn exec_helper(args: &[OsString]) -> i32 {
 /// The full bound stands even under a shorter step
 /// timeout: this runs in the spawned helper, and the
 /// parent's deadline kill enforces the timeout over it.
+/// A failed exec leaves SIGPIPE at its default
+/// disposition (`CommandExt::exec` resets it for the
+/// program being execed), so this must never run in the
+/// engine process: the helper reports the error and
+/// exits, and a later write to a closed pipe in the
+/// engine would kill it instead of returning EPIPE.
 #[cfg(target_os = "linux")]
 fn exec_retry_busy(command: &mut Command, bound: Duration) -> std::io::Error {
     use std::os::unix::process::CommandExt;
@@ -4905,9 +4911,45 @@ mod tests {
         );
     }
 
+    /// `exec_retry_busy` resets SIGPIPE to its default
+    /// disposition even when the exec fails, which is
+    /// process-global: calling it in the test process
+    /// leaves every later test writing to a closed pipe
+    /// killed by SIGPIPE instead of seeing EPIPE. The
+    /// shapes therefore run in a child test process, as
+    /// the closed-standard-descriptor shape does.
+    /// Returns true in the child, where the assertions
+    /// run; the parent spawns the child and checks it.
+    #[cfg(target_os = "linux")]
+    fn exec_retry_busy_child(test_name: &str) -> bool {
+        if std::env::var_os("BUILDCRAB_EXEC_RETRY_CHILD").is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(test_name)
+            .arg("--exact")
+            .arg("--test-threads=1")
+            .env("BUILDCRAB_EXEC_RETRY_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn exec_retry_busy_surfaces_busy_after_bound_and_other_errors_at_once() {
+        if !exec_retry_busy_child(
+            "executor::tests::\
+             exec_retry_busy_surfaces_busy_after_bound_and_other_errors_at_once",
+        ) {
+            return;
+        }
         // The helper's exec cannot succeed in-process, so
         // this pins the two returning shapes: busy held past
         // the bound surfaces as ExecutableFileBusy after it,
@@ -5004,6 +5046,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn exec_retry_busy_huge_bound_does_not_overflow() {
+        if !exec_retry_busy_child("executor::tests::exec_retry_busy_huge_bound_does_not_overflow") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let mut command = Command::new(dir.path().join("missing"));
         let error = exec_retry_busy(&mut command, Duration::MAX);

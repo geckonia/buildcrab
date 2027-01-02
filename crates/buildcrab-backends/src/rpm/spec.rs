@@ -316,7 +316,10 @@ struct Partial {
     /// A bare `%python_subpackages` statement: whether it
     /// sits inside a conditional, and how many family
     /// definitions preceded it.
-    python_subpackages: Option<(bool, usize)>,
+    python_subpackages: Option<(bool, usize, bool)>,
+    /// A main `BuildArch:` after the statement: generated
+    /// packages precede it and do not inherit it.
+    build_arch_after_python_subpackages: bool,
     /// A `%{?sle15_python_module_pythons}` stored-definition
     /// statement before any `%python_subpackages`: how many
     /// family definitions preceded it. Its expansion
@@ -1503,7 +1506,13 @@ fn parse_spec_inner(
         &partial.excluded_patches,
     )?;
 
-    if let Some((conditional, definitions_before)) = partial.python_subpackages {
+    if let Some((conditional, definitions_before, name_seen)) = partial.python_subpackages {
+        if !name_seen || partial.build_arch_after_python_subpackages {
+            return Err(BackendError::Unsupported(
+                "unsupported construct: %python_subpackages before Name: or                  BuildArch: after it; refusing"
+                    .into(),
+            ));
+        }
         derive_python_subpackages(
             source,
             &name,
@@ -3010,6 +3019,7 @@ fn scan_body_segments(body: &str, segments: &mut BodySegments) {
                 | "else"
                 | "endif"
         ) || section_header(name).is_some()
+            || is_family_name(name)
         {
             segments.side_effect = true;
         } else {
@@ -3043,7 +3053,8 @@ fn scan_braced_segment(inner: &str, segments: &mut BodySegments) {
         if matches!(
             name,
             "define" | "global" | "undefine" | "lua" | "load" | "include" | "expand"
-        ) {
+        ) || is_family_name(name)
+        {
             segments.side_effect = true;
         } else if !inner.starts_with("!?") && !inner.starts_with("?!") {
             // `%{name}` and `%{?name}` expand the body;
@@ -3071,7 +3082,8 @@ fn scan_braced_segment(inner: &str, segments: &mut BodySegments) {
         if matches!(
             name,
             "define" | "global" | "undefine" | "lua" | "load" | "include" | "expand"
-        ) {
+        ) || is_family_name(name)
+        {
             segments.side_effect = true;
             return;
         }
@@ -3623,6 +3635,7 @@ fn modelled_bare_statement(
             partial.python_subpackages = Some((
                 partial.conditional_depth > 0,
                 partial.family_definitions.len(),
+                partial.name.is_some(),
             ));
             return true;
         }
@@ -4506,6 +4519,9 @@ fn walk_preamble(
                     partial.packages[index].3 |= conditional;
                 }
                 None => {
+                    if partial.python_subpackages.is_some() {
+                        partial.build_arch_after_python_subpackages = true;
+                    }
                     partial.build_arch.extend(arches);
                     partial.build_arch_conditional |= conditional;
                 }
@@ -6969,6 +6985,17 @@ echo gcc
             format!("{python_head}%python_subpackages foo\n%description\nx\n"),
             format!("{python_head}%description\nx\n%if 1\n%python_subpackages\n%endif\n"),
             format!("{python_head}%package sub\nSummary: sub\n%python_subpackages\n"),
+            format!(
+                "%define helper Summary: %python_subpackages\n{python_head}%helper\n%description\nx\n"
+            ),
+            format!(
+                "%define helper Summary: %{{?sle15_python_module_pythons}}\n{python_head}%helper\n%python_subpackages\n%description\nx\n"
+            ),
+            "%python_subpackages\nName: python-demo\nVersion: 1\nRelease: 1\nSummary: x\nLicense: MIT\n%description\nx\n"
+                .to_owned(),
+            format!(
+                "{python_head}%python_subpackages\nBuildArch: noarch\n%description\nx\n"
+            ),
         ] {
             assert!(
                 parse_spec_with_macro_inputs(&spec, &inputs).is_err(),

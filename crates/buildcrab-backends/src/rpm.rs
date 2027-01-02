@@ -2489,9 +2489,13 @@ fn check_build_arch(
 /// carry credentials. A percent-encoded octet stays literal
 /// URL text, unless the whole bare identifier is a modelled
 /// segment: a hex-leading define (`%deadbeef`, `%abc_version`)
-/// is a macro, not an octet. The version check refuses any
-/// `%` outright: the scalar grammar permits macro segments
-/// in the tag, and a spliced `%2e`-style segment would
+/// is a macro, not an octet. A hex-leading define the
+/// summary knows but does not model refuses the same way,
+/// judged through `defined_macros`, instead of slipping
+/// through as an octet plus literal tail. The version
+/// check refuses any `%` outright: the scalar grammar
+/// permits macro segments in the tag, and a spliced
+/// `%2e`-style segment would
 /// otherwise pass as a literal percent triplet. A define
 /// value is already judged a literal by the modelled-define
 /// bound; it is rechecked here because the summary is
@@ -2575,6 +2579,12 @@ fn expand_modelled_source_macros(
             expanded.push_str(&segment);
             rest = &rest[1 + ident_len..];
             continue;
+        }
+        // A defined but unmodelled macro refuses before the
+        // octet reading: a hex-leading define (`%deadbeef`)
+        // must not slip through as `%de` plus literal tail.
+        if summary.defined_macros.iter().any(|name| name == ident) {
+            return Err(unsupported());
         }
         // Percent-encoded octet: literal URL text.
         if rest.len() >= 3
@@ -4767,15 +4777,27 @@ stray prose
             plan.entries
         );
         // An unmodelled define (repeated definition) and an
-        // unknown bare macro still fail closed in a URL.
+        // unknown bare macro still fail closed in a URL. A
+        // hex-leading unmodelled define refuses too: it must
+        // not slip through as a percent-encoded octet plus
+        // literal tail (`%deadbeef` as `%de` + `adbeef`),
+        // whether the whole identifier is long, carries an
+        // underscore tail, or is exactly the octet pair.
         for spec in [
             "%define cpan_name CGI\n%define cpan_name Other\nName: perl-CGI\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{cpan_name}.tar.gz\n",
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%other/demo.tar.gz\n",
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%namesake.tar.gz\n",
+            "%define deadbeef demo\n%define deadbeef other\nName: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%deadbeef.tar.gz\n",
+            "%define abc_version 2.0\n%define abc_version 3.0\nName: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%abc_version.tar.gz\n",
+            "%define de short\n%define de other\nName: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%de.tar.gz\n",
         ] {
             let summary = parse_spec(spec).unwrap();
             assert!(
                 RpmBackend::new().declaration(&request(), &summary).is_err(),
+                "{spec}"
+            );
+            assert!(
+                staging_plan(&RpmConfig::default(), &request(), &summary).is_err(),
                 "{spec}"
             );
         }

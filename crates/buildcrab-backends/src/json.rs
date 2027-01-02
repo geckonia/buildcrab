@@ -89,19 +89,42 @@ pub(crate) fn run_run(request_path: &Path, verdict_path: &Path, registry: &Regis
                 // its rename fragment declares, numbered
                 // `Source0:` and unnumbered `Source:` alike.
                 // A declaration refusal skips pairing; the
-                // engine then reports it as before.
-                let request = match request.backend() {
+                // engine then reports it as before. A pairing
+                // contract error (the materialized-input bound
+                // above all) refuses here with its reason:
+                // retaining the original request would lose
+                // why pairing failed and misreport the URL as
+                // merely unmaterialized.
+                let declaration = match request.backend() {
                     Some(id) => registry.select(id),
                     None => request
                         .recipe()
                         .to_str()
                         .and_then(|recipe| registry.detect_selection(recipe).ok().flatten()),
                 }
-                .and_then(|selected| selected.backend().declare(&request).ok())
-                .and_then(|declaration| {
-                    engine::pair_source_tree_url_inputs(&request, &declaration, request.sources())
-                })
-                .unwrap_or(request);
+                .and_then(|selected| selected.backend().declare(&request).ok());
+                let paired = match &declaration {
+                    Some(declaration) => engine::pair_source_tree_url_inputs(
+                        &request,
+                        declaration,
+                        request.sources(),
+                    ),
+                    None => Ok(None),
+                };
+                let request = match paired {
+                    Ok(Some(paired)) => paired,
+                    Ok(None) => request,
+                    Err(error) => {
+                        return finish_run(
+                            verdict_path,
+                            Verdict::stable_refusal(
+                                engine::ENGINE_VERSION,
+                                ErrorKind::InvalidRequest,
+                                format!("pairing declared URL inputs failed: {error}"),
+                            ),
+                        );
+                    }
+                };
                 let layout = request.root_layout();
                 let (uid, gid) = match request.build_user() {
                     Some(user) => (user.uid(), user.gid()),
@@ -130,6 +153,12 @@ pub(crate) fn run_run(request_path: &Path, verdict_path: &Path, registry: &Regis
             Verdict::stable_refusal(engine::ENGINE_VERSION, ErrorKind::InvalidRequest, message)
         }
     };
+    finish_run(verdict_path, verdict)
+}
+
+/// Write the run verdict and map it to the surface exit
+/// code: 0 iff the verdict outcome is success.
+fn finish_run(verdict_path: &Path, verdict: Verdict) -> i32 {
     let success = verdict.is_success();
     match write_json(verdict_path, &verdict) {
         Ok(()) => {
@@ -420,6 +449,59 @@ mod tests {
         // must have reached the build stage, as the claimed
         // request below does.
         assert_eq!(value["stage"], "build", "{text}");
+    }
+
+    #[cfg(feature = "rpm")]
+    #[test]
+    fn run_pairing_at_materialized_input_bound_refuses_with_reason() {
+        // 4096 explicit materialized inputs plus one
+        // pairable declared URL: pairing would break the
+        // contract bound, so the verdict carries that
+        // reason instead of retaining the original request
+        // and reporting the URL as merely unmaterialized.
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1.2\nRelease: 1\nSummary: demo\nLicense: MIT\nSource: https://example.invalid/demo-1.2.tar.gz\n\n%description\ndemo\n\n%files\n",
+        )
+        .unwrap();
+        fs::write(sources.join("demo-1.2.tar.gz"), "tarball\n").unwrap();
+        let materialized_inputs: Vec<serde_json::Value> = (0..4096)
+            .map(|index| {
+                serde_json::json!({
+                    "url": format!("https://example.invalid/input-{index}.tar.gz"),
+                    "file": sources.join("demo-1.2.tar.gz"),
+                })
+            })
+            .collect();
+        let request = serde_json::json!({
+            "contract_version": 1,
+            "backend": "rpm",
+            "recipe": "demo.spec",
+            "sources": sources,
+            "arch": "x86_64",
+            "distro": {"id": "openSUSE:Factory"},
+            "root_layout": {"root": dir.path().join("root")},
+            "materialized_inputs": materialized_inputs,
+        });
+        let request_path = dir.path().join("request.json");
+        fs::write(&request_path, request.to_string()).unwrap();
+        let verdict_path = dir.path().join("verdict.json");
+        assert_eq!(
+            run_run(&request_path, &verdict_path, &registry().unwrap()),
+            1
+        );
+        let text = fs::read_to_string(&verdict_path).unwrap();
+        assert!(
+            text.contains("pairing declared URL inputs failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("must carry at most 4096 materialized inputs"),
+            "{text}"
+        );
     }
 
     #[cfg(feature = "rpm")]

@@ -6510,12 +6510,24 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // source-view file it names, so the engine stages it
     // instead of refusing a URL input with no materialized
     // file. A URL naming no present file stays unpaired and
-    // the engine refuses it as before.
-    if let Ok(declaration) = selected.backend().declare(&request)
-        && let Some(paired) =
-            engine::pair_source_tree_url_inputs(&request, &declaration, &view.path)
-    {
-        request = paired;
+    // the engine refuses it as before. A pairing contract
+    // error (the materialized-input bound above all) is an
+    // init refusal with its reason: retaining the original
+    // request would lose why pairing failed.
+    if let Ok(declaration) = selected.backend().declare(&request) {
+        match engine::pair_source_tree_url_inputs(&request, &declaration, &view.path) {
+            Ok(Some(paired)) => request = paired,
+            Ok(None) => {}
+            Err(error) => {
+                return init_failure(
+                    args,
+                    &context,
+                    &recipe.file_name,
+                    Some(recipe.build_type),
+                    &format!("pairing declared URL inputs failed: {error}"),
+                );
+            }
+        }
     }
     if let Err(error) = validate_backend_init(&request, &selected) {
         return init_failure(

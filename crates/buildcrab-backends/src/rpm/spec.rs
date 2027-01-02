@@ -36,7 +36,10 @@
 
 use buildcrab_core::backend::{BackendError, Dependency};
 use opensuse_spec_model::capability::{DependencyTag, RichDependency, split_dependency_list};
-use opensuse_spec_model::document::{macro_spans, parse_tag_line};
+use opensuse_spec_model::document::{
+    LineKind as DocumentLineKind, macro_spans, parse_document, parse_tag_line,
+};
+use opensuse_spec_model::spec::{ParserDirectiveKind, SectionKind};
 use opensuse_spec_model::spec::{
     TagNumber, is_macro_name, is_rpm_whitespace, is_separator_whitespace, numbered_tag_definition,
     parse_macro_definition_argument, skip_define_options,
@@ -1201,8 +1204,15 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
             carried_warnings.push(warning);
         }
     }
-    let warnings = carried_warnings;
+    finish_summary(partial, &scan, source, carried_warnings)
+}
 
+fn finish_summary(
+    partial: Partial,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+    source: &str,
+    warnings: Vec<String>,
+) -> Result<SpecSummary, BackendError> {
     let mut missing = Vec::new();
     for (tag, value) in [
         ("Name", &partial.name),
@@ -1372,8 +1382,8 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         version,
         release,
         epoch: partial.epoch,
-        flavor: modelled_literal_define(source, &scan, "flavor"),
-        defines: modelled_literal_defines(source, &scan),
+        flavor: modelled_literal_define(source, scan, "flavor"),
+        defines: modelled_literal_defines(source, scan),
         build_arch: partial.build_arch,
         // The scan judges guard certainty for the target;
         // AST depth alone re-marks certainly-taken guards.
@@ -1391,6 +1401,477 @@ pub(crate) fn parse_spec_for_arch_and_overrides(
         include_present: scan.include_present,
         warnings,
     })
+}
+
+/// Document-walk summary beside the rpm-spec AST walk: the
+/// consumer-prep dual-run path for replacing rpm-spec with
+/// the shared spec model. Same scan, refusal and assembly;
+/// only the declaration walk differs. Warnings are not
+/// carried: grammar diagnostics are geectl #1652.
+pub fn parse_spec_document(source: &str) -> Result<SpecSummary, BackendError> {
+    if nesting_past_bound(source) {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: macro nesting past 512".into(),
+        ));
+    }
+    let scan = crate::rpm::scan::scan_spec_for_arch(source, None, &[]);
+    refuse_declaration_grammar_gaps(source, &scan)?;
+    let normalized = normalize_legacy_dependency_spellings(source, &scan);
+    // Logical-line join for backslash continuations until
+    // the spec-model logical-value leaf (geectl #1651).
+    let normalized = normalized.replace("\\\n", " ");
+    let mut partial = Partial::default();
+    walk_document(&normalized, &mut partial)?;
+    finish_summary(partial, &scan, source, Vec::new())
+}
+
+fn document_dependencies(tag: &str, value: &str) -> Result<Vec<Dependency>, BackendError> {
+    if value.trim().is_empty() {
+        return Err(BackendError::InvalidRecipe(format!("Empty tag: {tag}:")));
+    }
+    let dep_tag = DependencyTag::from_name(tag);
+    let entries: Vec<String> = split_dependency_list(value.trim())
+        .into_iter()
+        .filter(|e| !e.trim().is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Err(BackendError::InvalidRecipe(format!("Empty tag: {tag}:")));
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return Err(BackendError::InvalidRecipe(format!(
+                    "{tag}: dependency does not parse"
+                )));
+            }
+            let parsed = RichDependency::parse_tagged(dep_tag, entry).ok_or_else(|| {
+                BackendError::InvalidRecipe(format!("{tag}: dependency does not parse"))
+            })?;
+            Ok(match parsed {
+                RichDependency::Capability(cap) => Dependency {
+                    name: cap.name,
+                    constraint: match (cap.op, cap.evr) {
+                        (Some(op), Some(evr)) => Some(format!("{op} {evr}")),
+                        _ => None,
+                    },
+                },
+                RichDependency::MacroCapability(cap) => Dependency {
+                    name: cap.name,
+                    constraint: match (cap.op, cap.evr) {
+                        (Some(op), Some(evr)) => Some(format!("{op} {evr}")),
+                        _ => None,
+                    },
+                },
+                other => Dependency {
+                    name: other.to_string(),
+                    constraint: None,
+                },
+            })
+        })
+        .collect()
+}
+
+fn walk_document(source: &str, partial: &mut Partial) -> Result<(), BackendError> {
+    let document = parse_document(source);
+    if !document.unclosed_conditionals.is_empty() {
+        return Err(BackendError::InvalidRecipe(
+            "unterminated conditional".into(),
+        ));
+    }
+    let mut package: Option<usize> = None;
+    for line in &document.lines {
+        if !line.context_exact {
+            return Err(BackendError::Unsupported(
+                "unsupported construct: inexact document context; refusing".into(),
+            ));
+        }
+        if line.macro_depth > 0 || line.continued {
+            continue;
+        }
+        if line.conditional_issue.is_some() {
+            return Err(BackendError::InvalidRecipe(
+                "unmatched conditional directive".into(),
+            ));
+        }
+        partial.conditional_depth = line.conditional_depth();
+        if matches!(
+            line.section.map(|s| s.kind),
+            Some(SectionKind::SourceList | SectionKind::PatchList)
+        ) && !matches!(&line.kind, DocumentLineKind::Section(_))
+            && !line.text.trim().is_empty()
+            && !line.text.trim_start().starts_with('#')
+        {
+            let value = line.text.trim().to_owned();
+            refuse_lua_input(&value)?;
+            if line.section.map(|s| s.kind) == Some(SectionKind::SourceList) {
+                let label = format!("sourcelist{}", partial.source_list);
+                partial.source_list += 1;
+                partial.inputs.push(SpecInput { label, value });
+            } else {
+                let label = format!("patchlist{}", partial.patch_list);
+                partial.patch_list += 1;
+                partial.inputs.push(SpecInput { label, value });
+            }
+            continue;
+        }
+        match &line.kind {
+            DocumentLineKind::Section(section) => match section.kind {
+                SectionKind::Package => {
+                    let args = section.args.trim();
+                    let tokens: Vec<&str> = args.split_whitespace().collect();
+                    let (relative, declared) = match tokens.as_slice() {
+                        [name] if !name.starts_with('-') => (true, (*name).to_owned()),
+                        ["-n", name] => (false, (*name).to_owned()),
+                        [flag] if flag.starts_with("-n") && flag.len() > 2 => {
+                            (false, flag[2..].to_owned())
+                        }
+                        _ => {
+                            return Err(BackendError::Unsupported(
+                                "unsupported construct: %package arguments".into(),
+                            ));
+                        }
+                    };
+                    validate_literal_scalar(
+                        "%package name",
+                        &declared,
+                        ScalarGrammar::PackageName {
+                            absolute: !relative,
+                        },
+                    )?;
+                    if !path_safe_token(&declared) {
+                        return Err(BackendError::InvalidRecipe(
+                            "%package name must be a single path-safe token".into(),
+                        ));
+                    }
+                    package = Some(partial.packages.len());
+                    partial.packages.push((
+                        relative,
+                        declared,
+                        Vec::new(),
+                        false,
+                        partial.conditional_depth > 0,
+                    ));
+                }
+                SectionKind::GenerateBuildRequires => {
+                    partial.dynamic_build_requires = true;
+                    package = None;
+                }
+                _ => package = None,
+            },
+            DocumentLineKind::ParserDirective(directive) if line.in_preamble() => {
+                match directive.kind {
+                    ParserDirectiveKind::Define | ParserDirectiveKind::Global => {
+                        if let Some((name, body)) = parse_definition_text(directive.args) {
+                            partial.macro_definitions.push(MacroDefinition {
+                                name,
+                                class: classify_macro_body(&body),
+                                conditional: partial.conditional_depth > 0,
+                                guard: false,
+                            });
+                        }
+                    }
+                    ParserDirectiveKind::Undefine => {
+                        if let Some(name) = directive.args.split_whitespace().next() {
+                            partial.macro_definitions.push(MacroDefinition {
+                                name: name.to_owned(),
+                                class: MacroClass::Undefine,
+                                conditional: partial.conditional_depth > 0,
+                                guard: false,
+                            });
+                        }
+                    }
+                    ParserDirectiveKind::Include => {
+                        let label = format!("include{}", partial.includes);
+                        partial.includes += 1;
+                        partial.inputs.push(SpecInput {
+                            label,
+                            value: directive.args.trim().to_owned(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            DocumentLineKind::Tag(tag) if line.in_preamble() => {
+                let value = strip_trailing_comment(tag.value.trim()).to_owned();
+                if value.is_empty() {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "Empty tag: {}:",
+                        tag.name
+                    )));
+                }
+                let name = tag.name.to_ascii_lowercase();
+                let declaration = matches!(
+                    name.as_str(),
+                    "name"
+                        | "version"
+                        | "release"
+                        | "epoch"
+                        | "buildarch"
+                        | "exclusivearch"
+                        | "excludearch"
+                        | "exclusiveos"
+                        | "excludeos"
+                        | "buildrequires"
+                        | "buildconflicts"
+                        | "buildprereq"
+                        | "source"
+                        | "patch"
+                        | "icon"
+                        | "nosource"
+                        | "nopatch"
+                        | "buildsystem"
+                        | "buildoption"
+                );
+                if declaration && tag.qualifier.is_some() {
+                    return Err(BackendError::Unsupported(format!(
+                        "unsupported construct: qualified {}: tag",
+                        tag.name
+                    )));
+                }
+                if declaration
+                    && !matches!(name.as_str(), "source" | "patch" | "nosource" | "nopatch")
+                    && !matches!(tag.number, TagNumber::Bare)
+                {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "numbered {}: tag is not a declaration tag",
+                        tag.name
+                    )));
+                }
+                let number = match tag.number {
+                    TagNumber::Bare => None,
+                    TagNumber::Numbered(n) => Some(n.parse().map_err(|_| {
+                        BackendError::InvalidRecipe(format!("{}: bad number", tag.name))
+                    })?),
+                    TagNumber::Macro => {
+                        return Err(BackendError::Unsupported(format!(
+                            "unsupported construct: macro-numbered {}: tag",
+                            tag.name
+                        )));
+                    }
+                };
+                match name.as_str() {
+                    "name" if package.is_none() => {
+                        validate_literal_scalar(
+                            "Name",
+                            &value,
+                            ScalarGrammar::PackageName { absolute: true },
+                        )?;
+                        set_scalar(&mut partial.name, "Name", value)?;
+                    }
+                    "version" if package.is_none() => {
+                        validate_literal_scalar("Version", &value, ScalarGrammar::VersionRelease)?;
+                        set_scalar(&mut partial.version, "Version", value)?;
+                    }
+                    "release" if package.is_none() => {
+                        validate_literal_scalar("Release", &value, ScalarGrammar::VersionRelease)?;
+                        set_scalar(&mut partial.release, "Release", value)?;
+                    }
+                    "epoch" if package.is_none() => {
+                        validate_literal_scalar("Epoch", &value, ScalarGrammar::Epoch)?;
+                        set_scalar(&mut partial.epoch, "Epoch", value)?;
+                    }
+                    "name" => {
+                        return Err(BackendError::InvalidRecipe(
+                            "Name: tag inside a %package body duplicates the main package name"
+                                .into(),
+                        ));
+                    }
+                    "version" | "release" | "epoch" => {
+                        return Err(BackendError::Unsupported(format!(
+                            "unsupported construct: {}: tag inside a %package body",
+                            tag.name
+                        )));
+                    }
+                    "buildarch" => {
+                        refuse_lua_input(&value)?;
+                        let arches: Vec<String> =
+                            value.split_whitespace().map(str::to_owned).collect();
+                        let conditional = partial.conditional_depth > 0;
+                        match package {
+                            Some(index) => {
+                                partial.packages[index].2.extend(arches);
+                                partial.packages[index].3 |= conditional;
+                            }
+                            None => {
+                                partial.build_arch.extend(arches);
+                                partial.build_arch_conditional |= conditional;
+                            }
+                        }
+                    }
+                    "exclusivearch" if package.is_none() => partial
+                        .exclusive_arch
+                        .extend(value.split_whitespace().map(str::to_owned)),
+                    "excludearch" if package.is_none() => partial
+                        .exclude_arch
+                        .extend(value.split_whitespace().map(str::to_owned)),
+                    "exclusiveos" | "excludeos" => {
+                        let values: Vec<String> =
+                            value.split_whitespace().map(str::to_owned).collect();
+                        if values.iter().any(|v| v.contains('%')) {
+                            return Err(BackendError::Unsupported(format!(
+                                "unsupported construct: {}: tag carries macros",
+                                tag.name
+                            )));
+                        }
+                        if name == "exclusiveos" {
+                            partial.exclusive_os.extend(values);
+                        } else {
+                            partial.exclude_os.extend(values);
+                        }
+                    }
+                    "buildrequires" | "buildprereq" => partial
+                        .build_requires
+                        .extend(document_dependencies(tag.name, &value)?),
+                    "buildconflicts" => partial
+                        .build_conflicts
+                        .extend(document_dependencies(tag.name, &value)?),
+                    "source" | "patch" | "icon" => {
+                        let label = match (name.as_str(), number) {
+                            ("source", Some(n)) => format!("Source{n}"),
+                            ("source", None) => "Source".into(),
+                            ("patch", Some(n)) => format!("Patch{n}"),
+                            ("patch", None) => "Patch".into(),
+                            _ => "Icon".into(),
+                        };
+                        refuse_lua_input(&value)?;
+                        partial.inputs.push(SpecInput { label, value });
+                    }
+                    "nosource" => match number {
+                        Some(n) => partial.excluded_sources.push(n),
+                        None => exclusion_value("NoSource", &value, &mut partial.excluded_sources)?,
+                    },
+                    "nopatch" => match number {
+                        Some(n) => partial.excluded_patches.push(n),
+                        None => exclusion_value("NoPatch", &value, &mut partial.excluded_patches)?,
+                    },
+                    "buildsystem" | "buildoption" => {
+                        return Err(BackendError::Unsupported(format!(
+                            "unsupported construct: {}: tag; the declarative buildsystem \
+                         generates build scripts and dependencies",
+                            tag.name
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            DocumentLineKind::Body => {
+                // %sourcelist / %patchlist entries.
+                match line.section.map(|s| s.kind) {
+                    Some(SectionKind::SourceList) if !line.text.trim().is_empty() => {
+                        let label = format!("sourcelist{}", partial.source_list);
+                        partial.source_list += 1;
+                        partial.inputs.push(SpecInput {
+                            label,
+                            value: line.text.trim().to_owned(),
+                        });
+                    }
+                    Some(SectionKind::PatchList) if !line.text.trim().is_empty() => {
+                        let label = format!("patchlist{}", partial.patch_list);
+                        partial.patch_list += 1;
+                        partial.inputs.push(SpecInput {
+                            label,
+                            value: line.text.trim().to_owned(),
+                        });
+                    }
+                    _ if line.in_preamble() && !line.text.trim().is_empty() => {
+                        if !line.text.trim_start().starts_with('%') {
+                            return Err(BackendError::InvalidRecipe(
+                                "unrecognised line in preamble".into(),
+                            ));
+                        }
+                        if let Some(statement) = bare_statement_from_line(line.text)
+                            && !modelled_bare_statement(partial, source, &statement)
+                        {
+                            return Err(BackendError::Unsupported(format!(
+                                "bare top-level macro statement not supported: %{}",
+                                statement.name
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            DocumentLineKind::Directive(_) if line.in_preamble() => {
+                if let Some(statement) = bare_statement_from_line(line.text)
+                    && !modelled_bare_statement(partial, source, &statement)
+                {
+                    return Err(BackendError::Unsupported(format!(
+                        "bare top-level macro statement not supported: %{}",
+                        statement.name
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    // OS restrictions, judged as the AST walk judges them.
+    let names_linux = |values: &[String]| values.iter().any(|v| v.eq_ignore_ascii_case("linux"));
+    if !partial.exclusive_os.is_empty() && !names_linux(&partial.exclusive_os) {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: ExclusiveOS: tag excludes the Linux target OS".into(),
+        ));
+    }
+    if names_linux(&partial.exclude_os) {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: ExcludeOS: tag excludes the Linux target OS".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn strip_trailing_comment(value: &str) -> &str {
+    let mut depth = 0i32;
+    let bytes = value.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'#' if depth <= 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+                return value[..i].trim_end();
+            }
+            _ => {}
+        }
+    }
+    value
+}
+
+fn refuse_lua_input(value: &str) -> Result<(), BackendError> {
+    if value.contains("%{lua:")
+        || value.contains("%{gsub")
+        || value.contains("%{rep")
+        || value.contains("%{sub")
+    {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: Lua in declaration value".into(),
+        ));
+    }
+    if value.contains("://") && (value.contains("%%{name}") || value.contains("%%{version}")) {
+        return Err(BackendError::Unsupported(
+            "macro URL source input is not supported; escaped %%{name}/%%{version} does not expand"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn exclusion_value(tag: &str, value: &str, excluded: &mut Vec<u32>) -> Result<(), BackendError> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return match value.parse() {
+            Ok(number) => {
+                excluded.push(number);
+                Ok(())
+            }
+            Err(_) => Err(BackendError::InvalidRecipe(format!("{tag}: bad number"))),
+        };
+    }
+    if value.contains('%') {
+        return Err(BackendError::Unsupported(format!(
+            "{tag}: value carries macros; the exclusion cannot be resolved without expansion"
+        )));
+    }
+    Err(BackendError::InvalidRecipe(format!("{tag}: bad number")))
 }
 
 /// Split a trigger header at its standalone `--`

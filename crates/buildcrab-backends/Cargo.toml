@@ -123,3 +123,7 @@ required-features = ["rpm"]
 [[test]]
 name = "obs_conversion"
 required-features = ["obs-conversion"]
+
+[[example]]
+name = "spec-dual-run"
+required-features = ["rpm"]

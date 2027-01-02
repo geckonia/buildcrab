@@ -25,11 +25,19 @@
 
 use crate::{valid_debian_version, valid_package_name};
 
-use super::escape_changelog_percent;
 use opensuse_source_validator::changelog::stock::{
     StockHeading, is_stock_rule, is_stock_weekday, parse_stock_heading, parse_stock_time,
     render_stock_date, stock_date_epoch, stock_month_number, stock_zone_offset_seconds,
 };
+
+/// The one changelog `%` rule, shared by the `.changes`
+/// converter (which escapes) and the stamp validator (which
+/// refuses anything unescaped): a literal `%` is written `%%`,
+/// so rpm macro expansion cannot read changelog text as a
+/// macro or a forged spec section.
+pub fn escape_changelog_percent(text: &str) -> String {
+    text.replace('%', "%%")
+}
 
 /// Convert SUSE `.changes` text to rpm `%changelog` body text.
 /// With `email_only`, a `Name <mail>` heading keeps only the

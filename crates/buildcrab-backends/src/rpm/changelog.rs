@@ -24,17 +24,10 @@
 
 use buildcrab_core::backend::BackendError;
 
+#[cfg(test)]
+use crate::rpm::changes::escape_changelog_percent;
 use crate::rpm::scan::{Hazard, HazardKind, LineKind, scan_spec};
 use crate::rpm::spec::modelled_stored_definition_line;
-
-/// The one changelog `%` rule, shared by the `.changes`
-/// converter (which escapes) and the stamp validator (which
-/// refuses anything unescaped): a literal `%` is written `%%`,
-/// so rpm macro expansion cannot read changelog text as a
-/// macro or a forged spec section.
-pub fn escape_changelog_percent(text: &str) -> String {
-    text.replace('%', "%%")
-}
 
 /// Return `spec` with its `%changelog` section replaced by
 /// `changelog` (rpm changelog body text: `* Www Mmm D YYYY who`

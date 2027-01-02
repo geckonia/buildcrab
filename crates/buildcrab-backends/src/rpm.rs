@@ -10,76 +10,112 @@
 //!
 //! Embedded shell is an explicit allowlist, not a default:
 //! the stock hook runner (hooks are root scripts by
-//! definition), [`genbuildreqs::PROBE_SCRIPT`] (typed
+//! definition), `genbuildreqs::PROBE_SCRIPT` (typed
 //! static/probe argv slices orchestrated in-root; the
 //! filter/diff/publish judgement needs a composable
 //! executor subcommand operation to move host-side
 //! without weakening its parent-binding and exit-11
-//! semantics), [`baselibs::BASELIBS_GENERATION_SCRIPT`]
+//! semantics), `baselibs::BASELIBS_GENERATION_SCRIPT`
 //! (payload transform over root `rpm`/`rpm2cpio`/`cpio`/
 //! `rpmbuild`; plan-time validation is typed, the
 //! in-root generation is not), and
-//! [`modulemd::MODULEMD_STAMP_SCRIPT`] (template and
+//! `modulemd::MODULEMD_STAMP_SCRIPT` (template and
 //! validation are typed host-side; the stamp scans the
 //! final RPM tree in-root). Everything else in the rpm
 //! plan is typed argv or a declared capture. A new
 //! `/bin/sh` step outside this list is a design change,
 //! not a convenience.
 
+#[cfg(feature = "rpm")]
 pub mod artifacts;
+#[cfg(feature = "rpm")]
 pub mod baselibs;
+#[cfg(feature = "rpm")]
 pub mod build;
+#[cfg(feature = "obs-conversion")]
 pub mod buildconfig;
+#[cfg(feature = "rpm")]
 pub mod changelog;
+#[cfg(feature = "obs-conversion")]
 pub mod changes;
+#[cfg(feature = "obs-conversion")]
 pub mod config;
+#[cfg(feature = "rpm")]
 pub mod failure;
+#[cfg(feature = "rpm")]
 pub mod genbuildreqs;
+#[cfg(feature = "rpm")]
 pub mod modulemd;
+#[cfg(feature = "obs-conversion")]
 pub mod obs_conversion;
+#[cfg(feature = "rpm")]
 pub mod plan;
+#[cfg(feature = "rpm")]
 pub(crate) mod scan;
+#[cfg(feature = "rpm")]
 pub mod spec;
 
+#[cfg(feature = "rpm")]
 use std::collections::BTreeMap;
+#[cfg(feature = "rpm")]
 use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "rpm")]
 use std::sync::Arc;
 
+#[cfg(feature = "rpm")]
 use buildcrab_core::artifacts::ArtifactSpec;
+#[cfg(feature = "rpm")]
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Claimed, ConfigFile, Declaration, Dependency,
     FailureClassification, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
     StagingSource, recipe_inside_sources, validate_dependency_flags, validate_request_fields,
 };
+#[cfg(feature = "rpm")]
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
+#[cfg(feature = "rpm")]
 use buildcrab_core::install::{InstallPlan, MissingProgram, OutputCapture, Step};
+#[cfg(feature = "rpm")]
 use buildcrab_core::metrics::Metrics;
+#[cfg(feature = "rpm")]
 use buildcrab_core::runner::{PosixPath, StepText};
 
+#[cfg(feature = "rpm")]
 use super::{
     BuildflagContext, BuildflagPolicy, package_identity, release_template_matches,
     validate_buildflags, validate_declared_source_url, validate_metadata,
 };
 
+#[cfg(feature = "rpm")]
 pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
     expected_artifacts, parse_rpm_file_name, scan_artifacts,
 };
+#[cfg(feature = "rpm")]
 pub use baselibs::{
     BASELIBS_GENERATION_SCRIPT, BaselibsPackage, baselibs_generation, validate_baselibs_internal,
     validate_baselibs_internal_recipe,
 };
+#[cfg(feature = "rpm")]
 pub use build::{RpmbuildInvocation, is_spec_recipe, rpmbuild_command, rpmbuild_command_for_stage};
+#[cfg(feature = "obs-conversion")]
 pub use buildconfig::{
     BuildConfig, SolverHints, Substitute, apply_buildconfig, parse_buildconfig,
     parse_buildconfig_for_arch,
 };
-pub use changelog::{escape_changelog_percent, stamp_changelog};
+#[cfg(feature = "rpm")]
+pub use changelog::stamp_changelog;
+#[cfg(feature = "obs-conversion")]
+pub use changes::escape_changelog_percent;
+#[cfg(feature = "obs-conversion")]
 pub use config::{BuildMode, MacroDefine, MacroSet, RpmConfig, Stage, Verbosity};
+#[cfg(feature = "rpm")]
 pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbuild};
+#[cfg(feature = "rpm")]
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
+#[cfg(feature = "rpm")]
 pub use spec::{SpecInput, SpecPackage, SpecSummary, parse_spec, parse_spec_for_arch};
 
+#[cfg(feature = "rpm")]
 /// Read the spec source as UTF-8 text, refusing legacy
 /// bytes. Stock evidence: rpm itself refuses non-UTF-8
 /// Summary/Description/Changelog text (`invalid utf-8
@@ -101,6 +137,7 @@ fn read_spec_source(path: &Path) -> Result<String, BackendError> {
     })
 }
 
+#[cfg(feature = "rpm")]
 /// The rpm/spec backend.
 #[derive(Debug)]
 pub struct RpmBackend {
@@ -108,12 +145,14 @@ pub struct RpmBackend {
     metrics: Arc<Metrics>,
 }
 
+#[cfg(feature = "rpm")]
 impl Default for RpmBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "rpm")]
 impl RpmBackend {
     pub fn new() -> Self {
         Self::with_config(RpmConfig::default())
@@ -1447,6 +1486,7 @@ impl RpmBackend {
     }
 }
 
+#[cfg(feature = "rpm")]
 /// Apply the request values this backend advertises support
 /// for — metadata stamps, changelog text, distro settings,
 /// defines, release, build-condition features — to
@@ -1631,6 +1671,7 @@ fn apply_request_values(
     Ok((distro_optflags, effective_release))
 }
 
+#[cfg(feature = "rpm")]
 /// Native-CPU optflags spellings: each makes the CPU
 /// baseline ambient host state, so each refuses under the
 /// reproducible profile wherever a walked definition
@@ -1653,6 +1694,7 @@ fn apply_request_values(
 /// it.
 const NATIVE_OPTFLAGS: [&str; 3] = ["-march=native", "-mtune=native", "-mcpu=native"];
 
+#[cfg(feature = "rpm")]
 /// The native optflag `value` carries, if any. A substring
 /// match, so an expansion default such as
 /// `%{?native:-march=native}` judges too, not only a bare
@@ -1663,6 +1705,7 @@ fn native_optflag(value: &str) -> Option<&'static str> {
         .find(|flag| value.contains(flag))
 }
 
+#[cfg(feature = "rpm")]
 /// The CPU flag `value` carries that refuses under the
 /// profile, if any: a literal native flag, or an
 /// expansion-valued one (`-march=%{cpu}`, `-march=%cpu`,
@@ -1705,6 +1748,7 @@ fn refused_cpu_flag(value: &str) -> Option<String> {
     None
 }
 
+#[cfg(feature = "rpm")]
 /// Judge one payload compression value from `source`: a
 /// single literal token whose thread flag can be pinned.
 /// Returns the pinned value. A macro-expansion or
@@ -1727,6 +1771,7 @@ fn judge_payload_value(source: &str, name: &str, value: &str) -> Result<String, 
     })
 }
 
+#[cfg(feature = "rpm")]
 /// Judge one epoch-carrying macro value (`source_date_epoch`
 /// or the manual `_buildtime` override) from `source`
 /// against the declared epoch beside it in the build
@@ -1751,6 +1796,7 @@ fn judge_epoch_macro_value(
     )))
 }
 
+#[cfg(feature = "rpm")]
 /// Apply the rpm reproducible profile to `config`: judge
 /// distro/caller values first, then define the profile
 /// macros last so they win. A profile macro undefined or
@@ -1869,6 +1915,7 @@ fn apply_reproducible_profile(
     Ok(())
 }
 
+#[cfg(feature = "rpm")]
 /// Judge recipe macro definitions against the reproducible
 /// profile. A spec `%define`/`%global` of a profile macro
 /// to a non-profile value, or a `%undefine` of one, refuses
@@ -1988,6 +2035,7 @@ fn validate_spec_reproducible_profile(source: &str, epoch: u64) -> Result<(), Ba
     Ok(())
 }
 
+#[cfg(feature = "rpm")]
 /// Stock `substitutedeps` replaces `@OBS_PACKAGE@` in the
 /// recipe with the OBS package name and dies when the token
 /// is present with no package set; `@BUILD_FLAVOR@` is
@@ -2011,6 +2059,7 @@ fn substitute_recipe_tokens(source: &str, request: &BuildRequest) -> Result<Stri
     Ok(source)
 }
 
+#[cfg(feature = "rpm")]
 /// The `%directive` name a trimmed spec line carries, if any.
 fn spec_directive(trimmed: &str) -> Option<&str> {
     let rest = trimmed.strip_prefix('%')?;
@@ -2023,6 +2072,7 @@ fn spec_directive(trimmed: &str) -> Option<&str> {
     Some(&rest[..name_len])
 }
 
+#[cfg(feature = "rpm")]
 /// Spec section directives: the preamble ends at the first
 /// one. Classification is the shared model's, exact and
 /// case-insensitive (`scan::section_header`); a glued
@@ -2031,6 +2081,7 @@ fn is_spec_section(name: &str) -> bool {
     scan::section_header(name).is_some()
 }
 
+#[cfg(feature = "rpm")]
 /// Rewrite the main `Release:` line in the spec preamble to
 /// the stamped release. Macro directives (`%define`,
 /// `%global`, `%bcond`/`%bcond_with`, conditional macro blocks) are
@@ -2139,6 +2190,7 @@ fn stamp_release(source: &str, release: &str) -> Result<String, BackendError> {
     Ok(stamped)
 }
 
+#[cfg(feature = "rpm")]
 fn dedup_dependencies(dependencies: &[Dependency]) -> Vec<Dependency> {
     let mut deduped: Vec<Dependency> = Vec::new();
     for dependency in dependencies {
@@ -2149,6 +2201,7 @@ fn dedup_dependencies(dependencies: &[Dependency]) -> Vec<Dependency> {
     deduped
 }
 
+#[cfg(feature = "rpm")]
 /// Changelog prose diagnostics pass: unexpected changelog
 /// lines, malformed changelog headers, and implausible
 /// changelog dates judge text no declaration, staging, or
@@ -2166,6 +2219,7 @@ fn changelog_prose_warning(warning: &str) -> bool {
         })
 }
 
+#[cfg(feature = "rpm")]
 /// Validation shared by declaration, staging, and expected
 /// artifacts: recipe path, request tokens, parser warnings,
 /// input classification, and arch restrictions. Every entry
@@ -2243,6 +2297,7 @@ pub(crate) fn validate_declaration(
     check_arch_restrictions(request, summary, config)
 }
 
+#[cfg(feature = "rpm")]
 /// Macro names the caller's environment defines or
 /// undefines: backend config macros, distro `macros`
 /// settings, and caller defines -- the same set
@@ -2277,6 +2332,7 @@ pub(crate) fn macro_override_names(
     Ok(names)
 }
 
+#[cfg(feature = "rpm")]
 /// Every name shadowing the standard arch-family
 /// expansion for this request: spec definitions plus the
 /// caller/distro/config overrides.
@@ -2290,6 +2346,7 @@ pub(crate) fn arch_shadowed_names(
     Ok(names)
 }
 
+#[cfg(feature = "rpm")]
 /// Whether one arch-restriction value matches `arch`:
 /// a literal arch name, or a standard arch-family macro
 /// (`%ix86`, `%{arm}`, ...) expanded through the shared
@@ -2325,6 +2382,7 @@ pub(crate) fn arch_value_matches(
     )
 }
 
+#[cfg(feature = "rpm")]
 /// Literal and arch-family restrictions are enforced; a
 /// restriction only an unmodelled macro could satisfy or
 /// violate cannot be verified from the summary and fails
@@ -2382,6 +2440,7 @@ fn check_arch_restrictions(
     Ok(())
 }
 
+#[cfg(feature = "rpm")]
 fn check_build_arch(
     arch: &str,
     tag: &str,
@@ -2417,6 +2476,7 @@ fn check_build_arch(
     Ok(())
 }
 
+#[cfg(feature = "rpm")]
 /// Expand exactly the modelled `%{name}` and `%{version}`
 /// segments in a declared source URL, from the summary's
 /// literal name (modelled flavor included) and version.
@@ -2473,6 +2533,7 @@ fn expand_modelled_url_macros(summary: &SpecSummary, value: &str) -> Result<Stri
     Ok(expanded)
 }
 
+#[cfg(feature = "rpm")]
 /// Classify one declared input value: an `http`/`https`/`ftp`
 /// URL the engine materializes host-side, or a file confined to
 /// the source tree. Anything else fails closed. A macro URL
@@ -2555,6 +2616,7 @@ pub(crate) fn input_source(
     Ok(InputSource::File(sources.join(cleaned)))
 }
 
+#[cfg(feature = "rpm")]
 /// One file under a layout directory as executor argv
 /// text plus its already-absolute flag, through the shared
 /// layout conversion: a non-UTF-8 or host-shaped directory
@@ -2568,6 +2630,7 @@ fn executor_join(directory: &Path, file_name: &str) -> Result<(String, bool), Ba
     ))
 }
 
+#[cfg(feature = "rpm")]
 /// The missing-rpmcrab policy for the distro being
 /// built: enforced where the distro provisions rpmcrab,
 /// a graceful noted skip where it carries no such
@@ -2594,6 +2657,7 @@ fn rpmcrab_missing_program(config: &RpmConfig, request: &BuildRequest) -> Missin
     }
 }
 
+#[cfg(feature = "rpm")]
 /// The rpm `_topdir` implied by the contract layout: `SOURCES`,
 /// `BUILD`, `RPMS`, and `SRPMS` are siblings under it. A layout
 /// that does not have that shape cannot drive `rpmbuild` through
@@ -2622,6 +2686,7 @@ fn topdir_from_layout(request: &BuildRequest) -> Result<PathBuf, BackendError> {
     })
 }
 
+#[cfg(feature = "rpm")]
 impl RecipeBackend for RpmBackend {
     fn id(&self) -> &'static str {
         "rpm"
@@ -2885,6 +2950,7 @@ impl RecipeBackend for RpmBackend {
     }
 }
 
+#[cfg(feature = "rpm")]
 #[cfg(test)]
 mod tests {
     use super::*;

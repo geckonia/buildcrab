@@ -25,9 +25,9 @@ use crate::backend::{
     validate_backend_init_snapshot,
 };
 use crate::contract::{
-    ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MaterializedInput,
-    MetricCounter, RetryHint, RootPreparation, Stage, StageResult, StagingMode, Verdict,
-    is_unsafe_build_root, validate_declared_url,
+    ArtifactManifest, ArtifactRef, BuildRequest, ContractError, ErrorKind, ExecutionMode, Info,
+    MaterializedInput, MetricCounter, RetryHint, RootPreparation, Stage, StageResult, StagingMode,
+    Verdict, is_unsafe_build_root, validate_declared_url,
 };
 use crate::install::{
     ExecutorErrorKind, ExecutorFields, StepExecutor, StepReport, StepsError, execute_steps,
@@ -73,14 +73,20 @@ pub fn info(registry: &Registry) -> Result<Info, BackendError> {
 /// either.
 ///
 /// Returns the replacement request only when pairing added
-/// an input; `None` means unchanged and the caller retains
-/// its original request, so a declaration with no pairable
-/// URL clones neither the request nor its materialized list.
+/// an input; `Ok(None)` means unchanged and the caller
+/// retains its original request, so a declaration with no
+/// pairable URL clones neither the request nor its
+/// materialized list. A pairing that would break the
+/// request contract -- the materialized-input bound, a
+/// declared URL or present file the contract rejects --
+/// is `Err`, never `Ok(None)`: the caller surfaces the
+/// contract error instead of keeping the original request
+/// and losing why pairing failed.
 pub fn pair_source_tree_url_inputs(
     request: &BuildRequest,
     declaration: &Declaration,
     sources: &Path,
-) -> Option<BuildRequest> {
+) -> Result<Option<BuildRequest>, ContractError> {
     let mut materialized: Option<Vec<MaterializedInput>> = None;
     for input in &declaration.inputs {
         let InputSource::Url(url) = &input.source else {
@@ -98,16 +104,20 @@ pub fn pair_source_tree_url_inputs(
             continue;
         };
         let file = sources.join(&name);
-        if file.is_file()
-            && let Ok(entry) = MaterializedInput::new(url.clone(), file)
-        {
+        if file.is_file() {
+            let entry = MaterializedInput::new(url.clone(), file)?;
             materialized
                 .get_or_insert_with(|| request.materialized_inputs().to_vec())
                 .push(entry);
         }
     }
-    materialized
-        .and_then(|materialized| request.clone().with_materialized_inputs(materialized).ok())
+    match materialized {
+        None => Ok(None),
+        Some(materialized) => request
+            .clone()
+            .with_materialized_inputs(materialized)
+            .map(Some),
+    }
 }
 
 /// The source-tree file name a declared URL names: the
@@ -3621,6 +3631,7 @@ mod tests {
             ..Declaration::default()
         };
         let paired = pair_source_tree_url_inputs(&request, &declaration, &sources)
+            .unwrap()
             .expect("present files pair");
         let urls: Vec<&str> = paired
             .materialized_inputs()
@@ -3652,6 +3663,7 @@ mod tests {
             ])
             .unwrap();
         let paired = pair_source_tree_url_inputs(&request, &declaration, &sources)
+            .unwrap()
             .expect("the unpaired URL still pairs");
         assert_eq!(paired.materialized_inputs()[0].file(), explicit);
         assert_eq!(paired.materialized_inputs().len(), 2);
@@ -3665,8 +3677,41 @@ mod tests {
             }],
             ..Declaration::default()
         };
-        assert!(pair_source_tree_url_inputs(&request, &absent, &sources).is_none());
-        assert!(pair_source_tree_url_inputs(&request, &Declaration::default(), &sources).is_none());
+        assert!(
+            pair_source_tree_url_inputs(&request, &absent, &sources)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pair_source_tree_url_inputs(&request, &Declaration::default(), &sources)
+                .unwrap()
+                .is_none()
+        );
+        // A request already at the materialized-input bound
+        // plus one pairable URL is a contract error, not an
+        // unchanged request: the caller must see why pairing
+        // failed instead of retaining the original request.
+        let full = request
+            .clone()
+            .with_materialized_inputs(
+                (0..4096)
+                    .map(|index| {
+                        MaterializedInput::new(
+                            format!("https://example.invalid/input-{index}.tar.gz"),
+                            explicit.clone(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let error = pair_source_tree_url_inputs(&full, &declaration, &sources).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must carry at most 4096 materialized inputs"),
+            "{error}"
+        );
     }
 
     fn make_fixture() -> Fixture {

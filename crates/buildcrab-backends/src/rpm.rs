@@ -2487,12 +2487,15 @@ fn check_build_arch(
 /// percents, and a macro-bearing name or version -- fails
 /// closed; the value is never named in an error, as it may
 /// carry credentials. A percent-encoded octet stays literal
-/// URL text. The version check refuses any `%` outright: the
-/// scalar grammar permits macro segments in the tag, and a
-/// spliced `%2e`-style segment would otherwise pass as a
-/// literal percent triplet. A define value is already judged
-/// a literal by the modelled-define bound; it is rechecked
-/// here because the summary is public.
+/// URL text, unless the whole bare identifier is a modelled
+/// segment: a hex-leading define (`%deadbeef`, `%abc_version`)
+/// is a macro, not an octet. The version check refuses any
+/// `%` outright: the scalar grammar permits macro segments
+/// in the tag, and a spliced `%2e`-style segment would
+/// otherwise pass as a literal percent triplet. A define
+/// value is already judged a literal by the modelled-define
+/// bound; it is rechecked here because the summary is
+/// public.
 fn expand_modelled_source_macros(
     summary: &SpecSummary,
     value: &str,
@@ -2546,6 +2549,33 @@ fn expand_modelled_source_macros(
             rest = after;
             continue;
         }
+        // Bare segment `%<ident>`: the whole identifier is
+        // the macro name, so `%namesake` is not `%name`. A
+        // modelled segment wins over the percent-encoded
+        // octet reading below, so a hex-leading define
+        // (`%deadbeef`) expands instead of staying literal.
+        let ident_len = rest[1..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len() - 1);
+        if ident_len == 0 {
+            return Err(unsupported());
+        }
+        let ident = &rest[1..1 + ident_len];
+        let segment = match ident {
+            "name" => Some(name_value(summary)?),
+            "version" => Some(version_value(summary)?),
+            _ => summary
+                .defines
+                .iter()
+                .find(|(name, _)| name == ident)
+                .map(|(_, value)| define_value(value))
+                .transpose()?,
+        };
+        if let Some(segment) = segment {
+            expanded.push_str(&segment);
+            rest = &rest[1 + ident_len..];
+            continue;
+        }
         // Percent-encoded octet: literal URL text.
         if rest.len() >= 3
             && rest.as_bytes()[1].is_ascii_hexdigit()
@@ -2555,25 +2585,7 @@ fn expand_modelled_source_macros(
             rest = &rest[3..];
             continue;
         }
-        // Bare segment `%<ident>`: the whole identifier is
-        // the macro name, so `%namesake` is not `%name`.
-        let ident_len = rest[1..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len() - 1);
-        if ident_len == 0 {
-            return Err(unsupported());
-        }
-        let ident = &rest[1..1 + ident_len];
-        let segment = match ident {
-            "name" => name_value(summary)?,
-            "version" => version_value(summary)?,
-            _ => match summary.defines.iter().find(|(name, _)| name == ident) {
-                Some((_, value)) => define_value(value)?,
-                None => return Err(unsupported()),
-            },
-        };
-        expanded.push_str(&segment);
-        rest = &rest[1 + ident_len..];
+        return Err(unsupported());
     }
     expanded.push_str(rest);
     Ok(expanded)
@@ -2582,10 +2594,11 @@ fn expand_modelled_source_macros(
 #[cfg(feature = "rpm")]
 /// Classify one declared input value: an `http`/`https`/`ftp`
 /// URL the engine materializes host-side, or a file confined to
-/// the source tree. Anything else fails closed. A macro URL
-/// expands only the modelled name/version segments (the
+/// the source tree. Anything else fails closed. A macro
+/// source expands only the modelled segments -- name,
+/// version, and literal defines, braced or bare (the
 /// contract URL form rejects `%{`); the materialized and
-/// staged form is the literal URL.
+/// staged form is the literal value.
 pub(crate) fn input_source(
     sources: &Path,
     summary: &SpecSummary,
@@ -4725,6 +4738,34 @@ stray prose
                 .any(|path| path.ends_with("demo-1.7.tar.gz")),
             "{destinations:?}"
         );
+        // A hex-leading bare define is a macro, not a
+        // percent-encoded octet: `%deadbeef`, `%abc_version`,
+        // and the two-letter `%de` expand in URL and file
+        // inputs alike, while a genuine octet (`%20`) in the
+        // same URL stays literal URL text.
+        let summary = parse_spec(
+            "%define deadbeef demo\n%define abc_version 2.0\n%define de short\nName: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%deadbeef-%abc_version%20demo.tar.gz\nSource1: %de-%deadbeef.tar.xz\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert!(
+            declaration.inputs.iter().any(|input| matches!(
+                &input.source,
+                InputSource::Url(url)
+                    if url == "https://example.invalid/demo-2.0%20demo.tar.gz"
+            )),
+            "{:?}",
+            declaration.inputs
+        );
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        assert!(
+            plan.entries.iter().any(|entry| entry
+                .destination
+                .as_ref()
+                .is_some_and(|path| path.ends_with("short-demo.tar.xz"))),
+            "{:?}",
+            plan.entries
+        );
         // An unmodelled define (repeated definition) and an
         // unknown bare macro still fail closed in a URL.
         for spec in [
@@ -4857,14 +4898,19 @@ stray prose
                 "{source}: {error}"
             );
         }
-        // Escaped %%{name}/%%{version} is literal percent text,
-        // not a macro: it never expands, in any input kind.
+        // An escaped macro (%%{name}, %%{version}, %%name) is
+        // literal percent text, not a macro: it never expands,
+        // in any input kind.
         for spec in [
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%%{name}.tar.gz\n",
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%%{version}.tar.gz\n",
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}%%{version}.tar.gz\n",
             "Name: demo\nVersion: 1\nRelease: 1\nPatch0: https://example.invalid/%%{name}.patch\n",
             "Name: demo\nVersion: 1\nRelease: 1\n%sourcelist\nhttps://example.invalid/%%{name}.tar.gz\n",
+            // Escaped bare macros refuse the same way, in a
+            // URL and in a file input, hex-leading included.
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%%name.tar.gz\n",
+            "%define deadbeef demo\nName: demo\nVersion: 1\nRelease: 1\nSource0: %%deadbeef.tar.gz\n",
         ] {
             let error = parse_spec(spec).unwrap_err();
             assert!(

@@ -137,6 +137,17 @@ mod tests {
     /// column both derive from this one expression.
     const REQUEST_CAP: usize = 16 * 1024 * 1024;
 
+    #[cfg(all(
+        feature = "rpm",
+        feature = "deb",
+        feature = "arch",
+        feature = "apk",
+        feature = "flatpak",
+        feature = "docker",
+        feature = "kiwi",
+        feature = "productcompose",
+        feature = "preinstallimage"
+    ))]
     #[test]
     fn info_writes_discovery_json() {
         let dir = tempfile::tempdir().unwrap();

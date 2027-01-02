@@ -5,7 +5,7 @@
 
 use std::ffi::{OsStr, OsString};
 
-use buildcrab_backends::dispatch::run_dispatch_os;
+use buildcrab_backends::dispatch::{SELF_EXEC_TOKEN, run_dispatch_os, run_embedder_dispatch_os};
 
 fn args(tokens: &[&str]) -> Vec<OsString> {
     tokens.iter().map(OsString::from).collect()
@@ -75,5 +75,37 @@ fn dispatch_leaves_foreign_argv_to_the_embedder() {
     assert_eq!(
         run_dispatch_os(OsStr::new("geectl"), &args(&["--help"])),
         None
+    );
+}
+
+#[test]
+fn embedder_dispatch_owns_token_helper_and_shim_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("info.json");
+    assert_eq!(
+        run_embedder_dispatch_os(
+            OsStr::new("geectl"),
+            &args(&[SELF_EXEC_TOKEN, "info", path.to_str().unwrap()]),
+        ),
+        Some(0)
+    );
+    assert!(path.is_file());
+    // Bare info/run is the embedder's surface, not the engine's.
+    assert_eq!(
+        run_embedder_dispatch_os(OsStr::new("geectl"), &args(&["info", "x.json"])),
+        None
+    );
+    assert_eq!(
+        run_embedder_dispatch_os(OsStr::new("geectl"), &args(&["--buildcrab-exec-as"])),
+        Some(125)
+    );
+    assert_eq!(
+        run_embedder_dispatch_os(OsStr::new("geectl"), &args(&["local-build"])),
+        None
+    );
+    // Token with no engine surface refuses, never falls through.
+    assert_eq!(
+        run_embedder_dispatch_os(OsStr::new("geectl"), &args(&[SELF_EXEC_TOKEN])),
+        Some(1)
     );
 }

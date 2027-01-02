@@ -11,6 +11,37 @@ description = "Recipe backends for the buildcrab build engine"
 workspace = true
 
 [features]
+default = [
+    "rpm",
+    "deb",
+    "arch",
+    "apk",
+    "flatpak",
+    "docker",
+    "kiwi",
+    "productcompose",
+    "preinstallimage",
+]
+# One feature per recipe backend. An embedder that only
+# builds rpm (geectl self-exec) links `rpm` alone and
+# carries none of the other backends' parser trees
+# (alpm/tree-sitter for arch, deb822 for deb, roxmltree
+# for kiwi); the standalone binary takes the default.
+rpm = ["dep:debversion"]
+deb = ["dep:cpio", "dep:deb822-lossless", "dep:debversion"]
+arch = [
+    "dep:alpm-srcinfo",
+    "dep:alpm-types",
+    "dep:alpm-types-srcinfo",
+    "dep:tree-sitter",
+    "dep:tree-sitter-bash",
+]
+apk = []
+flatpak = []
+docker = []
+kiwi = ["dep:roxmltree"]
+productcompose = []
+preinstallimage = []
 # Harness-only corpus auxiliary macro judgement, forwarded
 # by the binary crate's obs-harness feature. Never a
 # default: a shipped consumer judges no harness data.
@@ -23,24 +54,24 @@ buildcrab-core = { version = "0.1.2", path = "../buildcrab-core" }
 # embedder self-executing the engine and the standalone
 # binary render the same surface.
 clap = { version = "4", features = ["derive"] }
-alpm-srcinfo = "0.7"
-alpm-types = "0.14"
+alpm-srcinfo = { version = "0.7", optional = true }
+alpm-types = { version = "0.14", optional = true }
 # alpm-srcinfo 0.7 still depends on alpm-types 0.13; the alias names
 # that side of the boundary in arch.rs until a srcinfo release
 # targets alpm-types 0.14, then both lines collapse to one.
-alpm-types-srcinfo = { package = "alpm-types", version = "0.13" }
-cpio = "0.5"
-deb822-lossless = { version = "0.5", default-features = false }
-debversion = { version = "0.5", default-features = false }
+alpm-types-srcinfo = { package = "alpm-types", version = "0.13", optional = true }
+cpio = { version = "0.5", optional = true }
+deb822-lossless = { version = "0.5", default-features = false, optional = true }
+debversion = { version = "0.5", default-features = false, optional = true }
 opensuse-source-validator.workspace = true
 opensuse-spec-model.workspace = true
 regex = "1"
 rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] }
-roxmltree = "0.21"
+roxmltree = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tree-sitter = "0.27"
-tree-sitter-bash = "0.25"
+tree-sitter = { version = "0.27", optional = true }
+tree-sitter-bash = { version = "0.25", optional = true }
 url = "2.5"
 yaml_serde = "0.10"
 

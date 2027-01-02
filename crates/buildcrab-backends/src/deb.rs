@@ -133,11 +133,12 @@ use opensuse_spec_model::baselibs::{
 };
 
 use super::{
-    OpenRegularError, ZeroEpoch, check_unique, open_regular, provider_declaration_check,
-    provider_dirs_step, provider_local_packages, provider_mode_requested, provider_plan,
-    provider_root_arg, provider_root_option, provider_spec, read_bounded_text, read_recipe,
-    reproducible_step_env, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
-    validate_recipe_name, validate_request, validate_scheduler_release, workdir,
+    OpenRegularError, ZeroEpoch, check_unique, open_regular, parse_debian_version,
+    provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, provider_root_option, provider_spec,
+    read_bounded_text, read_recipe, reproducible_step_env, select_changes_file, staged_recipe_dir,
+    valid_package_name, validate_bare_filename, validate_distro_settings, validate_recipe_name,
+    validate_request, validate_scheduler_release, workdir,
 };
 
 /// The Debian backend.
@@ -227,19 +228,6 @@ fn requires_build_essential(entry: &str) -> bool {
         && rest.starts_with('(')
         && rest.ends_with(')')
         && !rest[1..rest.len() - 1].contains(['(', ')', '|', '[', '<'])
-}
-
-/// A Debian package name: at least two characters, starting
-/// lowercase alphanumeric, then lowercase alphanumeric or
-/// `+`, `-`, `.`. Shared with the `.changes` converter.
-pub fn valid_package_name(name: &str) -> bool {
-    if name.len() < 2 {
-        return false;
-    }
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
-        && chars
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
 }
 
 /// A concrete Debian architecture: lowercase alphanumeric
@@ -467,25 +455,6 @@ fn required_field(paragraph: &Paragraph, field: &str) -> Result<String, BackendE
 /// in the upstream part only when a Debian revision follows
 /// it (`1.0--1`); a trailing hyphen with no revision is the
 /// empty-revision form dpkg rejects.
-fn parse_debian_version(version: &str) -> Option<debversion::Version> {
-    let parsed = version.parse::<debversion::Version>().ok()?;
-    let modelled = parsed
-        .upstream_version
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
-        && (parsed.epoch.is_some() || !parsed.upstream_version.contains(':'))
-        && (parsed.debian_revision.is_some() || !parsed.upstream_version.ends_with('-'));
-    modelled.then_some(parsed)
-}
-
-/// Whether `version` is a modelled Debian version, by the
-/// same narrowed `debversion` judging declaration uses.
-/// Shared with the `.changes` converter.
-pub fn valid_debian_version(version: &str) -> bool {
-    parse_debian_version(version).is_some()
-}
-
 /// The version without its epoch, as dpkg-source names the
 /// tarball and dpkg names the binary packages.
 fn version_without_epoch(version: &str) -> Option<String> {
@@ -2383,70 +2352,6 @@ fn beside_input(
         )));
     }
     Ok(path)
-}
-
-/// Stock `changelog2spec` `.changes` selection
-/// (`map_changes`): the file the converter reads for a
-/// recipe stem among the `.changes` names beside it.
-/// Several files are the flavour shape (one recipe per
-/// flavour sharing a directory), not an ambiguity: the
-/// stem is tried as `<stem>.changes`, then with its last
-/// `-`/`.` component stripped, repeatedly, keeping the
-/// names containing that spelling; the shortest remaining
-/// name (then alphabetical) wins, and with no match at
-/// any strip the shortest name overall wins. A
-/// `_service:<service>:` prefix is stripped for matching
-/// on both sides and the original name returned. `None`
-/// only when no candidate exists.
-pub fn select_changes_file(stem: &str, candidates: &[String]) -> Option<String> {
-    fn stripped(name: &str) -> &str {
-        match name.strip_prefix("_service:") {
-            Some(rest) => match rest.rfind(':') {
-                Some(index) => &rest[index + 1..],
-                None => name,
-            },
-            None => name,
-        }
-    }
-    fn by_length_then_name(a: &&str, b: &&str) -> std::cmp::Ordering {
-        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-    }
-    // Stock builds a hash keyed by the stripped name over
-    // the length-sorted candidates, so a later original
-    // with the same stripped name replaces an earlier one.
-    let mut sorted: Vec<&String> = candidates.iter().collect();
-    sorted.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-    let mut by_key: BTreeMap<&str, &String> = BTreeMap::new();
-    for name in sorted {
-        by_key.insert(stripped(name), name);
-    }
-    let mut keys: Vec<&str> = by_key.keys().copied().collect();
-    keys.sort_by(by_length_then_name);
-    if keys.is_empty() {
-        return None;
-    }
-    let mut remaining = keys.clone();
-    if keys.len() > 1 {
-        let mut file = stripped(stem).to_owned();
-        while !file.is_empty() {
-            let needle = format!("{file}.changes");
-            let matched: Vec<&str> = keys
-                .iter()
-                .copied()
-                .filter(|key| key.contains(&needle))
-                .collect();
-            if !matched.is_empty() {
-                remaining = matched;
-                break;
-            }
-            match file.rfind(['-', '.']) {
-                Some(index) => file.truncate(index),
-                None => break,
-            }
-        }
-    }
-    remaining.sort_by(by_length_then_name);
-    by_key.get(remaining[0]).map(|name| (*name).clone())
 }
 
 /// Wall bound for one host `zstd` conversion: the

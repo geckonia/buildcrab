@@ -26,7 +26,7 @@ top level and package bodies, naming the variable.
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
 | deb | `debian/control`, `debian.control`, or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | both forms build source-inclusive with `-sa`, stamped or not; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` and the rebuilt source set optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source names, all required, `*.buildinfo` optional |
-| arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: typed tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
+| arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` when present; names, relations, arch and pkgrel judged by the narrow validators in `arch.rs` | stock shape: typed tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with typed host tar extraction (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
 Host-side tar extraction (the Arch and apk bootstrap
@@ -67,7 +67,7 @@ absent; an unjudged extraction is never substituted.
 
 Arch honours the `release` request field as a pkgrel stamp:
 only the concrete `<CI_CNT>.<B_CNT>` form OBS substitutes from
-its release template, judged by the alpm `PackageRelease`
+its release template, judged by the `PackageRelease`
 parser in canonical spelling; any other shape refuses at
 init naming the field. makepkg has no supported pkgrel
 override (a trailing `pkgrel=` argument and a `pkgrel`
@@ -77,7 +77,7 @@ beside the untouched original and makepkg reads it through
 `-p`. The copy rewrites exactly one literal top-level
 `pkgrel=` line, before any function definition and outside
 any conditional block, subshell, group, pipeline, or list,
-whose value equals the `.SRCINFO` pkgrel, alone on its
+whose value equals the declared pkgrel, alone on its
 line but for a trailing semicolon or comment. The
 modelled shape is an allowlist: the dedicated bash
 parser (`tree-sitter-bash`) parses the recipe without
@@ -804,7 +804,3 @@ groups. The per-step container executor is a library and
 test shape only. The live
 e2e corpus checks install-then-build under this executor
 per corpus backend.
-
-The parser crates pull a large transitive tree (alpm-srcinfo
-includes its PKGBUILD bridge, unused here); that is the price
-of the official Arch parser and is stated, not hidden.

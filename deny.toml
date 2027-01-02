@@ -19,10 +19,6 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 
-[[licenses.exceptions]]
-allow = ["MPL-2.0"]
-name = "colored"
-
 # The opensuse-source-validator dependency tree (pgp
 # signature verification) carries this permissive licence,
 # excepted by package rather than allowed tree-wide.
